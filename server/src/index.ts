@@ -12,6 +12,7 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
 import { resolve } from "node:path";
+import { Gateway } from "smithers-orchestrator";
 
 import { resolveConfig } from "./config.js";
 import { resolveInstancePath } from "./instance.js";
@@ -19,7 +20,8 @@ import { initDatabase, closeDatabase } from "./domain/db/client.js";
 import { migrateDatabase } from "./domain/db/migrate.js";
 import { createApiApp } from "./api/app.js";
 import { initSecrets } from "./secrets/index.js";
-import { createWorkflowGateway, gatewayPortForConfig } from "./workflows/gateway.js";
+import { createWorkflowGateway, gatewayPortForConfig, INTERNAL_GATEWAY_TOKEN } from "./workflows/gateway.js";
+import { paperclipUnified } from "./workflows/index.js";
 import {
   closeLiveEventsSocket,
   handleLiveEventsUpgrade,
@@ -28,8 +30,14 @@ import {
   pongLiveEventsSocket,
 } from "./events/live-events.js";
 import { attachGatewayLiveEventBridge } from "./events/compatibility-translator.js";
+import { serveProductMcpServer } from "./mcp/server.js";
 
 async function main() {
+  if (process.argv.includes("--mcp")) {
+    await startMcpMode();
+    return;
+  }
+
   const config = resolveConfig();
   const instancePath = resolveInstancePath(config);
   const dbPath = resolve(instancePath, "paperclip.db");
@@ -104,6 +112,63 @@ async function main() {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+}
+
+async function startMcpMode() {
+  const config = resolveConfig();
+  const instancePath = resolveInstancePath(config);
+  const dbPath = resolve(instancePath, "paperclip.db");
+
+  console.error(`[paperclip-smithers] starting MCP server...`);
+  console.error(`  instance: ${instancePath}`);
+  console.error(`  database: ${dbPath}`);
+  console.error(`  mode:     ${config.deploymentMode}`);
+
+  const db = initDatabase({ path: dbPath });
+  await migrateDatabase(db);
+  initSecrets(instancePath);
+
+  const gateway = createMcpWorkflowGateway();
+  attachGatewayLiveEventBridge(gateway);
+  const gatewayPort = gatewayPortForConfig(config);
+  await gateway.listen({ port: gatewayPort });
+  console.error(`[paperclip-smithers] gateway ready on port ${gatewayPort}`);
+
+  const mcpServer = await serveProductMcpServer({ config });
+  console.error(`[paperclip-smithers] MCP stdio server ready`);
+
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[paperclip-smithers] shutting down MCP server...`);
+    void mcpServer.close().finally(() => {
+      void gateway.close().finally(() => {
+        closeDatabase();
+        process.exit(0);
+      });
+    });
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.stdin.on("end", shutdown);
+}
+
+function createMcpWorkflowGateway(): Gateway {
+  const gateway = new Gateway({
+    auth: {
+      mode: "token",
+      tokens: {
+        [INTERNAL_GATEWAY_TOKEN]: {
+          role: "operator",
+          scopes: ["*"],
+          userId: "paperclip-server",
+        },
+      },
+    },
+  });
+  gateway.register("paperclip.unified", paperclipUnified);
+  return gateway;
 }
 
 main().catch((err) => {

@@ -214,6 +214,40 @@ export function enrichRow(row: any, entityType?: string): any {
     out.spentMonthlyCents = Math.round(Number(out.spentMonthlyCents ?? 0));
   }
 
+  if (entityType === "issue" || out.issueNumber !== undefined || out.identifier !== undefined) {
+    if (!("assigneeAgentId" in out) && "agentAssigneeId" in out) {
+      out.assigneeAgentId = out.agentAssigneeId ?? null;
+    }
+    if (!("assigneeUserId" in out) && "humanAssigneeId" in out) {
+      out.assigneeUserId = out.humanAssigneeId ?? null;
+    }
+    if (!("assigneeAdapterOverrides" in out) && "assigneeRuntimeOverrides" in out) {
+      out.assigneeAdapterOverrides = out.assigneeRuntimeOverrides ?? null;
+    }
+    if (!("executionAgentNameKey" in out) && "executionAgentKey" in out) {
+      out.executionAgentNameKey = out.executionAgentKey ?? null;
+    }
+    if (!("executionLockedAt" in out) && "executionLockAt" in out) {
+      out.executionLockedAt = out.executionLockAt ?? null;
+    }
+    if (!("createdByAgentId" in out)) {
+      out.createdByAgentId = out.creatorType === "agent" ? out.creatorId ?? null : null;
+    }
+    if (!("createdByUserId" in out)) {
+      out.createdByUserId = out.creatorType !== "agent" ? out.creatorId ?? null : null;
+    }
+    if (!("executionWorkspaceSettings" in out)) {
+      out.executionWorkspaceSettings = null;
+    }
+    out.assigneeAgentId = out.assigneeAgentId ?? null;
+    out.assigneeUserId = out.assigneeUserId ?? null;
+    out.assigneeAdapterOverrides = out.assigneeAdapterOverrides ?? null;
+    out.executionAgentNameKey = out.executionAgentNameKey ?? null;
+    out.executionLockedAt = out.executionLockedAt ?? null;
+    out.executionWorkspaceId = out.executionWorkspaceId ?? null;
+    out.executionWorkspacePreference = out.executionWorkspacePreference ?? null;
+  }
+
   // Convert epoch timestamps to ISO strings for the UI
   const timestampFields = [
     "createdAt", "updatedAt", "pausedAt", "startedAt", "completedAt",

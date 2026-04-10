@@ -1,4 +1,12 @@
-import { expect, type APIResponse, type Page } from "@playwright/test";
+import {
+  expect,
+  type APIRequestContext,
+  type APIResponse,
+  type Page,
+} from "@playwright/test";
+
+export const APP_BASE_URL = process.env.E2E_BROWSER_BASE_URL ?? "http://localhost:5173";
+export const API_BASE_URL = process.env.E2E_BROWSER_API_URL ?? "http://localhost:3100/api";
 
 export type CreatedCompany = {
   id: string;
@@ -9,12 +17,17 @@ export type CreatedCompany = {
 export type CreatedAgent = {
   id: string;
   name: string;
+  role: string;
+  status: string;
+  title?: string | null;
+  urlKey?: string | null;
 };
 
 export type CreatedIssue = {
   id: string;
   title: string;
   identifier?: string | null;
+  status?: string;
 };
 
 export function uniqueName(prefix: string): string {
@@ -22,6 +35,7 @@ export function uniqueName(prefix: string): string {
 }
 
 export async function resetBrowserState(page: Page): Promise<void> {
+  await page.context().clearCookies();
   await page.addInitScript(() => {
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -49,6 +63,102 @@ function isApiPost(response: APIResponse, pathPattern: RegExp): boolean {
   return response.request().method() === "POST" && pathPattern.test(url.pathname);
 }
 
+export async function expectApiOk(response: APIResponse): Promise<void> {
+  expect(response.ok(), await responseBodyForMessage(response)).toBeTruthy();
+}
+
+export async function apiData<T>(response: APIResponse): Promise<T> {
+  await expectApiOk(response);
+  return responseData<T>(response);
+}
+
+export async function createCompanyViaApi(
+  request: APIRequestContext,
+  name = uniqueName("Browser Company"),
+): Promise<CreatedCompany> {
+  const response = await request.post(`${API_BASE_URL}/companies`, {
+    data: { name, description: `Created by browser E2E for ${name}` },
+  });
+  expect(response.status(), await responseBodyForMessage(response)).toBe(201);
+
+  const company = await responseData<CreatedCompany>(response);
+  expect(company.id).toBeTruthy();
+  expect(company.name).toBe(name);
+  expect(company.issuePrefix).toMatch(/^[A-Z]{3}$/);
+  return company;
+}
+
+export async function createAgentViaApi(
+  request: APIRequestContext,
+  company: Pick<CreatedCompany, "id">,
+  overrides: Partial<CreatedAgent> & {
+    runtimeType?: string;
+    adapterType?: string;
+    adapterConfig?: Record<string, unknown>;
+  } = {},
+): Promise<CreatedAgent> {
+  const response = await request.post(`${API_BASE_URL}/companies/${company.id}/agents`, {
+    data: {
+      name: overrides.name ?? uniqueName("Browser Agent"),
+      role: overrides.role ?? "engineer",
+      title: overrides.title ?? "Browser E2E Agent",
+      runtimeType: overrides.runtimeType ?? "claude_local",
+      adapterType: overrides.adapterType,
+      adapterConfig: overrides.adapterConfig,
+    },
+  });
+  expect(response.status(), await responseBodyForMessage(response)).toBe(201);
+
+  const agent = await responseData<CreatedAgent>(response);
+  expect(agent.id).toBeTruthy();
+  expect(agent.name).toBe(overrides.name ?? agent.name);
+  return agent;
+}
+
+export async function createIssueViaApi(
+  request: APIRequestContext,
+  company: Pick<CreatedCompany, "id">,
+  overrides: Partial<CreatedIssue> & {
+    description?: string;
+    priority?: string;
+    agentAssigneeId?: string;
+  } = {},
+): Promise<CreatedIssue> {
+  const title = overrides.title ?? uniqueName("Browser API issue");
+  const response = await request.post(`${API_BASE_URL}/companies/${company.id}/issues`, {
+    data: {
+      title,
+      description: overrides.description ?? `Created by browser E2E for ${title}`,
+      status: overrides.status ?? "todo",
+      priority: overrides.priority ?? "medium",
+      agentAssigneeId: overrides.agentAssigneeId,
+    },
+  });
+  expect(response.status(), await responseBodyForMessage(response)).toBe(201);
+
+  const issue = await responseData<CreatedIssue>(response);
+  expect(issue.id).toBeTruthy();
+  expect(issue.title).toBe(title);
+  return issue;
+}
+
+export async function expectReactAppLoaded(page: Page): Promise<void> {
+  const root = page.locator("#root");
+  await expect(root).toBeAttached();
+  await expect(root).not.toBeEmpty({ timeout: 15_000 });
+
+  await expect.poll(async () => {
+    return root.evaluate((element) => {
+      const rootElement = element as HTMLElement;
+      const rect = rootElement.getBoundingClientRect();
+      return rootElement.childElementCount > 0 &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        (rootElement.textContent?.trim().length ?? 0) > 0;
+    });
+  }, { timeout: 15_000 }).toBe(true);
+}
+
 export async function openOnboarding(page: Page): Promise<void> {
   await page.goto("/onboarding");
 
@@ -66,12 +176,10 @@ export async function openOnboarding(page: Page): Promise<void> {
   await expect(companyHeading).toBeVisible();
 }
 
-export async function createCompanyThroughOnboarding(
+export async function submitCompanyStepThroughOnboarding(
   page: Page,
   name = uniqueName("Browser Company"),
 ): Promise<CreatedCompany> {
-  await openOnboarding(page);
-
   const createResponse = page.waitForResponse((response) =>
     isApiPost(response, /^\/api\/companies$/),
   );
@@ -94,6 +202,14 @@ export async function createCompanyThroughOnboarding(
   return company;
 }
 
+export async function createCompanyThroughOnboarding(
+  page: Page,
+  name = uniqueName("Browser Company"),
+): Promise<CreatedCompany> {
+  await openOnboarding(page);
+  return submitCompanyStepThroughOnboarding(page, name);
+}
+
 export async function closeOnboarding(page: Page): Promise<void> {
   const closeButton = page.getByRole("button", { name: "Close" }).first();
   if (await closeButton.isVisible({ timeout: 1_000 }).catch(() => false)) {
@@ -114,6 +230,10 @@ export async function gotoCompanyPage(
   path: string,
 ): Promise<void> {
   await page.goto(`/${company.issuePrefix}/${path.replace(/^\/+/, "")}`);
+}
+
+export function appSidebar(page: Page) {
+  return page.locator("aside").first();
 }
 
 export async function completeAgentStep(
@@ -183,6 +303,23 @@ export function metricCard(page: Page, label: string) {
   return page.locator("a").filter({ has: page.getByText(label, { exact: true }) }).first();
 }
 
+export async function expectDashboardRenders(page: Page): Promise<void> {
+  await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+  await expect(metricCard(page, "Agents Enabled")).toBeVisible();
+  await expect(metricCard(page, "Tasks In Progress")).toBeVisible();
+  await expect(metricCard(page, "Pending Approvals")).toBeVisible();
+}
+
+export async function expectMetricCardValue(
+  page: Page,
+  label: string,
+  value: string,
+): Promise<void> {
+  const card = metricCard(page, label);
+  await expect(card).toBeVisible();
+  await expect(card.locator("p").first()).toHaveText(value);
+}
+
 export async function createIssueThroughUi(
   page: Page,
   title = uniqueName("Browser UI issue"),
@@ -204,6 +341,7 @@ export async function createIssueThroughUi(
   expect(response.ok(), await responseBodyForMessage(response)).toBeTruthy();
   const issue = await responseData<CreatedIssue>(response);
 
-  await expect(page.getByRole("link", { name: new RegExp(escapeRegExp(title)) })).toBeVisible();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("link", { name: new RegExp(escapeRegExp(title)) }).first()).toBeVisible();
   return issue;
 }

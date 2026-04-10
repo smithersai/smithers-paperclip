@@ -29,6 +29,12 @@ import {
   AgentInstructionServiceError,
   agentInstructionService,
 } from "../../domain/services/agent-instruction-service.js";
+import {
+  clearAgentMemory,
+  listAgentMemoryFacts,
+  searchAgentMemory,
+  setAgentMemoryFact,
+} from "../../agents/memory.js";
 
 type HeartbeatSource = "timer" | "assignment" | "on_demand" | "automation";
 
@@ -159,6 +165,26 @@ export function agentRoutes(config: ServerConfig) {
     enriched._activeSessions = activeSessions.map((s) => toJson(enrichRow(s, "agentTaskSession")));
 
     return c.json(toJson(enriched));
+  });
+
+  // GET /:id/memory/search?q=... — semantic search agent memory
+  app.get("/:id/memory/search", (c) => {
+    return searchAgentMemoryRoute(c, c.req.param("companyId") as string);
+  });
+
+  // GET /:id/memory — list working memory facts
+  app.get("/:id/memory", (c) => {
+    return listAgentMemoryRoute(c, c.req.param("companyId") as string);
+  });
+
+  // POST /:id/memory — create/update working memory facts
+  app.post("/:id/memory", (c) => {
+    return saveAgentMemoryRoute(c, c.req.param("companyId") as string);
+  });
+
+  // DELETE /:id/memory — clear agent memory
+  app.delete("/:id/memory", (c) => {
+    return clearAgentMemoryRoute(c, c.req.param("companyId") as string);
   });
 
   // PATCH /:id — update agent
@@ -573,6 +599,26 @@ export function agentRoutes(config: ServerConfig) {
 export function agentTopLevelRoutes(config: ServerConfig) {
   const app = new Hono<AppEnv>();
 
+  // GET /agents/:id/memory/search?q=...&companyId=... — semantic search agent memory
+  app.get("/agents/:id/memory/search", (c) => {
+    return searchAgentMemoryRoute(c);
+  });
+
+  // GET /agents/:id/memory?companyId=... — list working memory facts
+  app.get("/agents/:id/memory", (c) => {
+    return listAgentMemoryRoute(c);
+  });
+
+  // POST /agents/:id/memory?companyId=... — create/update working memory facts
+  app.post("/agents/:id/memory", (c) => {
+    return saveAgentMemoryRoute(c);
+  });
+
+  // DELETE /agents/:id/memory?companyId=... — clear agent memory
+  app.delete("/agents/:id/memory", (c) => {
+    return clearAgentMemoryRoute(c);
+  });
+
   // GET /agents/:id/instructions-bundle?companyId=... — UI compatibility route
   app.get("/agents/:id/instructions-bundle", (c) => {
     return getInstructionsBundle(c, config);
@@ -604,6 +650,108 @@ export function agentTopLevelRoutes(config: ServerConfig) {
   });
 
   return app;
+}
+
+function listAgentMemoryRoute(
+  c: Context<AppEnv>,
+  routeCompanyId?: string,
+) {
+  const resolved = resolveMemoryRouteAgent(c, routeCompanyId);
+  if ("response" in resolved) return resolved.response;
+
+  const facts = listAgentMemoryFacts(resolved.agent.company_id, resolved.agent.id);
+  return c.json(facts);
+}
+
+async function saveAgentMemoryRoute(
+  c: Context<AppEnv>,
+  routeCompanyId?: string,
+) {
+  const resolved = resolveMemoryRouteAgent(c, routeCompanyId);
+  if ("response" in resolved) return resolved.response;
+
+  const rawBody = await c.req.json().catch(() => ({}));
+  const body = rawBody && typeof rawBody === "object" ? rawBody as any : {};
+  const candidates = Array.isArray(body.facts)
+    ? body.facts
+    : [{ key: body.key, value: "value" in body ? body.value : body.content }];
+  const facts: any[] = [];
+
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "object" || typeof candidate.key !== "string" || !candidate.key.trim()) {
+      continue;
+    }
+    const value = "value" in candidate ? candidate.value : candidate.content;
+    facts.push(await setAgentMemoryFact(
+      resolved.agent.company_id,
+      resolved.agent.id,
+      candidate.key.trim(),
+      value ?? null,
+    ));
+  }
+
+  if (!facts.length) {
+    return httpError(c, 400, "VALIDATION", "key is required");
+  }
+
+  return c.json(facts.length === 1 ? facts[0] : { facts }, 201);
+}
+
+function clearAgentMemoryRoute(
+  c: Context<AppEnv>,
+  routeCompanyId?: string,
+) {
+  const resolved = resolveMemoryRouteAgent(c, routeCompanyId);
+  if ("response" in resolved) return resolved.response;
+
+  clearAgentMemory(resolved.agent.company_id, resolved.agent.id);
+  return c.body(null, 204);
+}
+
+async function searchAgentMemoryRoute(
+  c: Context<AppEnv>,
+  routeCompanyId?: string,
+) {
+  const resolved = resolveMemoryRouteAgent(c, routeCompanyId);
+  if ("response" in resolved) return resolved.response;
+
+  const query = c.req.query("q") || c.req.query("query");
+  if (!query?.trim()) {
+    return httpError(c, 400, "VALIDATION", "q is required");
+  }
+
+  const topK = parseInt(c.req.query("topK") || "5", 10);
+  const results = await searchAgentMemory(
+    resolved.agent.company_id,
+    resolved.agent.id,
+    query.trim(),
+    Number.isFinite(topK) && topK > 0 ? topK : 5,
+  );
+  return c.json({ query, results });
+}
+
+function resolveMemoryRouteAgent(
+  c: Context<AppEnv>,
+  routeCompanyId?: string,
+): { response: Response } | { agent: any } {
+  const id = c.req.param("id") as string;
+  if (!id) {
+    return { response: httpError(c, 400, "VALIDATION", "Agent id is required") as unknown as Response };
+  }
+
+  const requestedCompanyId = routeCompanyId || c.req.query("companyId");
+  const db = getSqlite();
+  const agent = resolveAgent(db, id, requestedCompanyId);
+  if (!agent) {
+    return { response: httpError(c, 404, "NOT_FOUND", "Agent not found") as unknown as Response };
+  }
+
+  const actor = c.get("actor") as Actor | undefined;
+  if (actor && actor.type !== "none" && !actor.companyIds.includes(agent.company_id)) {
+    return { response: httpError(c, 403, "FORBIDDEN", "Access to this company is denied") as unknown as Response };
+  }
+
+  return { agent };
 }
 
 function getInstructionsBundle(

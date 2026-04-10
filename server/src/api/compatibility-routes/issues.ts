@@ -28,9 +28,10 @@ import {
 const ALLOWED_TRANSITIONS: Record<string, string[]> = {
   backlog: ["todo", "in_progress", "cancelled"],
   todo: ["backlog", "in_progress", "cancelled"],
-  in_progress: ["in_review", "todo", "backlog", "cancelled"],
-  in_review: ["in_progress", "done", "cancelled"],
+  in_progress: ["in_review", "todo", "backlog", "blocked", "cancelled"],
+  in_review: ["in_progress", "blocked", "done", "cancelled"],
   done: ["backlog", "todo"],
+  blocked: ["backlog", "todo", "in_progress", "in_review", "cancelled"],
   cancelled: ["backlog", "todo"],
 };
 
@@ -46,22 +47,45 @@ export function issueRoutes() {
     const { limit, offset } = paginate(c);
 
     const status = c.req.query("status");
-    const assignee = c.req.query("assignee");
-    const projectId = c.req.query("project");
-    const parentId = c.req.query("parent");
+    const assignee =
+      c.req.query("assigneeAgentId") ??
+      c.req.query("agentAssigneeId") ??
+      c.req.query("assignee");
+    const assigneeUserId =
+      c.req.query("assigneeUserId") ??
+      c.req.query("humanAssigneeId");
+    const participantAgentId = c.req.query("participantAgentId");
+    const projectId = c.req.query("projectId") ?? c.req.query("project");
+    const parentId = c.req.query("parentId") ?? c.req.query("parent");
     const label = c.req.query("label");
-    const search = c.req.query("search");
+    const labelId = c.req.query("labelId");
+    const executionWorkspaceId = c.req.query("executionWorkspaceId");
+    const originKind = c.req.query("originKind");
+    const originId = c.req.query("originId");
+    const touchedByUserId = c.req.query("touchedByUserId");
+    const inboxArchivedByUserId = c.req.query("inboxArchivedByUserId");
+    const unreadForUserId = c.req.query("unreadForUserId");
+    const search = c.req.query("q") ?? c.req.query("search");
 
     let query = "SELECT i.* FROM issues i WHERE i.company_id = ?";
     const params: any[] = [companyId];
 
-    if (status) {
-      query += " AND i.status = ?";
-      params.push(status);
+    const statuses = csvValues(status);
+    if (statuses.length > 0) {
+      query += ` AND i.status IN (${placeholders(statuses.length)})`;
+      params.push(...statuses);
     }
     if (assignee) {
       query += " AND i.agent_assignee_id = ?";
       params.push(assignee);
+    }
+    if (assigneeUserId) {
+      query += " AND i.human_assignee_id = ?";
+      params.push(assigneeUserId);
+    }
+    if (participantAgentId) {
+      query += " AND (i.agent_assignee_id = ? OR i.creator_id = ?)";
+      params.push(participantAgentId, participantAgentId);
     }
     if (projectId) {
       query += " AND i.project_id = ?";
@@ -71,22 +95,55 @@ export function issueRoutes() {
       query += " AND i.parent_id = ?";
       params.push(parentId);
     }
+    if (executionWorkspaceId) {
+      query += " AND i.execution_workspace_id = ?";
+      params.push(executionWorkspaceId);
+    }
+    if (originKind) {
+      query += " AND i.origin_kind = ?";
+      params.push(originKind);
+    }
+    if (originId) {
+      query += " AND i.origin_id = ?";
+      params.push(originId);
+    }
     if (search) {
-      query += " AND (i.title LIKE ? OR i.identifier LIKE ?)";
+      query += " AND (i.title LIKE ? OR i.identifier LIKE ? OR i.description LIKE ?)";
       const term = `%${search}%`;
-      params.push(term, term);
+      params.push(term, term, term);
+    }
+    if (labelId) {
+      query += " AND i.id IN (SELECT il.issue_id FROM issue_labels il WHERE il.label_id = ?)";
+      params.push(labelId);
     }
     if (label) {
       query +=
         " AND i.id IN (SELECT il.issue_id FROM issue_labels il JOIN labels l ON il.label_id = l.id WHERE l.name = ? AND l.company_id = ?)";
       params.push(label, companyId);
     }
+    const touchedUserId = userFilterId(c.get("actor") as Actor | undefined, touchedByUserId);
+    if (touchedUserId) {
+      query +=
+        " AND ((i.creator_type = 'board' AND i.creator_id = ?) OR EXISTS (SELECT 1 FROM comments cmt WHERE cmt.issue_id = i.id AND cmt.author_type = 'board' AND cmt.author_id = ?))";
+      params.push(touchedUserId, touchedUserId);
+    }
+    const archivedUserId = userFilterId(c.get("actor") as Actor | undefined, inboxArchivedByUserId);
+    if (archivedUserId) {
+      query += " AND NOT EXISTS (SELECT 1 FROM inbox_archives ia WHERE ia.issue_id = i.id AND ia.user_id = ?)";
+      params.push(archivedUserId);
+    }
+    const unreadUserId = userFilterId(c.get("actor") as Actor | undefined, unreadForUserId);
+    if (unreadUserId) {
+      query +=
+        " AND NOT EXISTS (SELECT 1 FROM issue_read_states irs WHERE irs.issue_id = i.id AND irs.user_id = ? AND irs.read_at >= i.updated_at)";
+      params.push(unreadUserId);
+    }
 
     query += " ORDER BY i.created_at DESC LIMIT ? OFFSET ?";
     params.push(limit, offset);
 
-    const rows = db.prepare(query).all(...params);
-    return c.json(rows.map((r) => toJson(enrichRow(r, "issue"))));
+    const rows = db.prepare(query).all(...params) as any[];
+    return c.json(rows.map((r) => issueJsonWithLabels(db, r)));
   });
 
   // POST / — create issue
@@ -119,11 +176,16 @@ export function issueRoutes() {
       }
     }
 
+    const agentAssigneeId = body.agentAssigneeId ?? body.assigneeAgentId ?? null;
+    const humanAssigneeId = body.humanAssigneeId ?? body.assigneeUserId ?? null;
+    const assigneeRuntimeOverrides =
+      body.assigneeRuntimeOverrides ?? body.assigneeAdapterOverrides ?? {};
+
     // Validate assignee exists if specified
-    if (body.agentAssigneeId) {
+    if (agentAssigneeId) {
       const agent = db
         .prepare("SELECT id FROM agents WHERE id = ? AND company_id = ?")
-        .get(body.agentAssigneeId, companyId);
+        .get(agentAssigneeId, companyId);
       if (!agent) {
         return httpError(c, 400, "VALIDATION", "Assignee agent not found");
       }
@@ -168,8 +230,8 @@ export function issueRoutes() {
       }
 
       db.prepare(
-        `INSERT INTO issues (id, company_id, project_id, project_workspace_id, goal_id, parent_id, ancestors, title, description, status, priority, agent_assignee_id, human_assignee_id, creator_type, creator_id, issue_number, identifier, origin_kind, origin_id, request_depth, billing_code, execution_policy, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO issues (id, company_id, project_id, project_workspace_id, goal_id, parent_id, ancestors, title, description, status, priority, agent_assignee_id, human_assignee_id, creator_type, creator_id, issue_number, identifier, origin_kind, origin_id, origin_run_id, request_depth, billing_code, assignee_runtime_overrides, execution_policy, execution_state, execution_workspace_id, execution_workspace_preference, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         id,
         companyId,
@@ -182,17 +244,22 @@ export function issueRoutes() {
         body.description ?? null,
         body.status ?? "backlog",
         body.priority ?? "medium",
-        body.agentAssigneeId ?? null,
-        body.humanAssigneeId ?? null,
+        agentAssigneeId,
+        humanAssigneeId,
         actor.type,
         actor.id,
         issueNumber,
         identifier,
         body.originKind ?? "manual",
         body.originId ?? null,
+        body.originRunId ?? null,
         body.requestDepth ?? 0,
         body.billingCode ?? null,
+        JSON.stringify(assigneeRuntimeOverrides ?? {}),
         executionPolicy ? JSON.stringify(executionPolicy) : null,
+        body.executionState ? JSON.stringify(body.executionState) : null,
+        body.executionWorkspaceId ?? null,
+        body.executionWorkspacePreference ?? null,
         now,
         now
       );
@@ -210,7 +277,7 @@ export function issueRoutes() {
 
     const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id) as any;
     publishIssueActivity(companyId, actor, "issue.created", row);
-    return c.json(toJson(enrichRow(row, "issue")), 201);
+    return c.json(issueJsonWithLabels(db, row), 201);
   });
 
   // GET /:id/execution-policy — fetch policy and current execution state
@@ -380,6 +447,7 @@ export function issueRoutes() {
     result.documents = documents.map((r) => toJson(enrichRow(r, "document")));
     result.workProducts = workProducts.map((r) => toJson(enrichRow(r, "workProduct")));
     result.labels = labels.map((r) => toJson(r));
+    result.labelIds = result.labels.map((label: any) => label.id);
     result.attachments = attachments.map((r) => toJson(r));
 
     return c.json(result);
@@ -473,12 +541,23 @@ export function issueRoutes() {
     }
 
     // Validate new assignee if changing
-    if (body.agentAssigneeId && body.agentAssigneeId !== existing.agent_assignee_id) {
+    const patch = { ...body };
+    if ("assigneeAgentId" in body && !("agentAssigneeId" in patch)) {
+      patch.agentAssigneeId = body.assigneeAgentId;
+    }
+    if ("assigneeUserId" in body && !("humanAssigneeId" in patch)) {
+      patch.humanAssigneeId = body.assigneeUserId;
+    }
+    if ("assigneeAdapterOverrides" in body && !("assigneeRuntimeOverrides" in patch)) {
+      patch.assigneeRuntimeOverrides = body.assigneeAdapterOverrides;
+    }
+
+    if (patch.agentAssigneeId && patch.agentAssigneeId !== existing.agent_assignee_id) {
       const agent = db
         .prepare(
           "SELECT id, status FROM agents WHERE id = ? AND company_id = ?"
         )
-        .get(body.agentAssigneeId, companyId) as any;
+        .get(patch.agentAssigneeId, companyId) as any;
       if (!agent) {
         return httpError(c, 400, "VALIDATION", "Assignee agent not found");
       }
@@ -501,21 +580,31 @@ export function issueRoutes() {
       billingCode: "billing_code",
       executionPolicy: "execution_policy",
       executionState: "execution_state",
+      executionWorkspaceId: "execution_workspace_id",
       executionWorkspacePreference: "execution_workspace_preference",
+    };
+    const jsonFields: Record<string, string> = {
+      assigneeRuntimeOverrides: "assignee_runtime_overrides",
     };
 
     const sets: string[] = [];
     const vals: any[] = [];
     for (const [camel, snake] of Object.entries(allowedFields)) {
-      if (camel in body) {
+      if (camel in patch) {
         sets.push(`${snake} = ?`);
         if (camel === "executionPolicy") {
           vals.push(normalizedExecutionPolicy ? JSON.stringify(normalizedExecutionPolicy) : null);
-        } else if (camel === "executionState" && body[camel] && typeof body[camel] === "object") {
-          vals.push(JSON.stringify(body[camel]));
+        } else if (camel === "executionState" && patch[camel] && typeof patch[camel] === "object") {
+          vals.push(JSON.stringify(patch[camel]));
         } else {
-          vals.push(body[camel]);
+          vals.push(patch[camel]);
         }
+      }
+    }
+    for (const [camel, snake] of Object.entries(jsonFields)) {
+      if (camel in patch) {
+        sets.push(`${snake} = ?`);
+        vals.push(JSON.stringify(patch[camel] ?? {}));
       }
     }
 
@@ -558,8 +647,8 @@ export function issueRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id) as any;
-    publishIssueActivity(companyId, actor, "issue.updated", row, buildIssueUpdateDetails(existing, row, body));
-    return c.json(toJson(enrichRow(row, "issue")));
+    publishIssueActivity(companyId, actor, "issue.updated", row, buildIssueUpdateDetails(existing, row, patch));
+    return c.json(issueJsonWithLabels(db, row));
   });
 
   // DELETE /:id — delete issue
@@ -645,7 +734,7 @@ export function issueRoutes() {
       executionRunId: result.runId,
       source: "checkout",
     });
-    return c.json(toJson(enrichRow(row, "issue")));
+    return c.json(issueJsonWithLabels(db, row));
   });
 
   // POST /:id/release — release checkout
@@ -675,7 +764,7 @@ export function issueRoutes() {
       checkoutRunId: null,
       executionRunId: null,
     });
-    return c.json(toJson(enrichRow(row, "issue")));
+    return c.json(issueJsonWithLabels(db, row));
   });
 
   // POST /:id/labels — add label to issue
@@ -757,6 +846,36 @@ export function issueRoutes() {
   return app;
 }
 
+function csvValues(value: string | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function placeholders(count: number): string {
+  return Array.from({ length: count }, () => "?").join(", ");
+}
+
+function userFilterId(actor: Actor | undefined, value: string | undefined): string | null {
+  if (!value) return null;
+  if (value === "me") return actor?.id ?? "__local_board__";
+  return value;
+}
+
+function issueJsonWithLabels(db: ReturnType<typeof getSqlite>, row: any) {
+  const issue = toJson(enrichRow(row, "issue"));
+  const labels = db
+    .prepare(
+      "SELECT l.* FROM labels l JOIN issue_labels il ON il.label_id = l.id WHERE il.issue_id = ? ORDER BY l.name ASC",
+    )
+    .all(row.id)
+    .map((label) => toJson(enrichRow(label, "label")));
+  issue.labelIds = labels.map((label: any) => label.id);
+  issue.labels = labels;
+  return issue;
+}
+
 function issueEventDetails(issue: any, extra: Record<string, unknown> = {}) {
   return {
     identifier: issue?.identifier ?? null,
@@ -808,8 +927,12 @@ function buildIssueUpdateDetails(existing: any, updated: any, body: Record<strin
   if ("priority" in body) details.priority = updated.priority;
   if ("title" in body) details.title = updated.title;
   if ("description" in body) details.description = updated.description;
-  if ("agentAssigneeId" in body) details.assigneeAgentId = updated.agent_assignee_id ?? null;
-  if ("humanAssigneeId" in body) details.assigneeUserId = updated.human_assignee_id ?? null;
+  if ("agentAssigneeId" in body || "assigneeAgentId" in body) {
+    details.assigneeAgentId = updated.agent_assignee_id ?? null;
+  }
+  if ("humanAssigneeId" in body || "assigneeUserId" in body) {
+    details.assigneeUserId = updated.human_assignee_id ?? null;
+  }
   if ("projectId" in body) details.projectId = updated.project_id ?? null;
   if ("goalId" in body) details.goalId = updated.goal_id ?? null;
 

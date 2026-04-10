@@ -1,8 +1,10 @@
 import { expect, test } from "@playwright/test";
 import {
-  createCompanyOnly,
+  createAgentViaApi,
+  createCompanyViaApi,
   createIssueThroughUi,
   escapeRegExp,
+  expectReactAppLoaded,
   gotoCompanyPage,
   resetBrowserState,
   uniqueName,
@@ -13,9 +15,16 @@ test.describe("browser issue CRUD", () => {
     await resetBrowserState(page);
   });
 
-  test("creates an issue from the visible UI and opens its detail page", async ({ page }) => {
-    const company = await createCompanyOnly(page, uniqueName("Browser Issue Co"));
+  test("creates an issue from the visible UI and opens its detail page", async ({ page, request }) => {
+    const company = await createCompanyViaApi(request, uniqueName("Browser Issue Co"));
+    await createAgentViaApi(request, company, {
+      name: uniqueName("Browser Issue Agent"),
+      role: "engineer",
+      title: "Issue E2E Agent",
+    });
+
     await gotoCompanyPage(page, company, "issues");
+    await expectReactAppLoaded(page);
 
     await expect(page.getByRole("heading", { name: "Issues", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: /^(New Issue|Create Issue)$/ }).first()).toBeVisible();
@@ -30,7 +39,7 @@ test.describe("browser issue CRUD", () => {
     const issueRef = issue.identifier ?? issue.id;
     await expect(page).toHaveURL(new RegExp(`/${company.issuePrefix}/issues/${issueRef}`));
     await expect(page.getByText(issueTitle).first()).toBeVisible();
-    await expect(page.getByRole("link", { name: "Issues" })).toBeVisible();
+    await expect(page.getByLabel("breadcrumb").getByRole("link", { name: "Issues" })).toBeVisible();
 
     // Keep failures here browser-facing: a visible create/update error means
     // the UI broke while exercising the real dialog and list, not only an API.

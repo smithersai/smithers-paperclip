@@ -1,6 +1,7 @@
 /** @jsxImportSource smithers-orchestrator */
 import { randomUUID } from "node:crypto";
-import { Approval, Signal, TryCatchFinally } from "smithers-orchestrator";
+import { join } from "node:path";
+import { Approval, Kanban, Poller, Saga, Signal, TryCatchFinally, Worktree, type AgentLike } from "smithers-orchestrator";
 import { resolveConfig } from "../config.js";
 import { fromAgentRecord } from "../agents/factory.js";
 import { getSqlite } from "../domain/db/client.js";
@@ -10,7 +11,13 @@ import {
   type CollisionStrategy,
   type PortabilityInclude,
 } from "../domain/services/portability-service.js";
-import { Workflow, Task, Sequence, Loop, Branch, smithers, outputs } from "./schemas.js";
+import { paperclipProductToolNames, registerTools } from "../tools/registry.js";
+import {
+  heartbeatTaskMemoryConfig,
+  recallHeartbeatMemoryForPrompt,
+  rememberHeartbeatExecution,
+} from "../agents/memory.js";
+import { Workflow, Task, Sequence, Parallel, Branch, smithers, outputs } from "./schemas.js";
 
 type PaperclipTriggerKind =
   | "timer"
@@ -247,6 +254,15 @@ type ParsedCron = {
 
 const ROUTINE_CATCH_UP_CAP = Number.parseInt(process.env.ROUTINE_CATCH_UP_CAP ?? "5", 10) || 5;
 const routineSchemaEnsured = new WeakSet<object>();
+const paperclipProductTools = registerTools();
+const heartbeatAllowTools = [
+  "read",
+  "write",
+  "edit",
+  "grep",
+  "bash",
+  ...paperclipProductToolNames,
+];
 
 export default smithers((ctx: any) => {
   const route = ctx.outputMaybe(outputs.workflowRoute, { nodeId: "route" }) as RouteOutput | undefined;
@@ -278,13 +294,13 @@ export default smithers((ctx: any) => {
             { when: route.name === "agent.create", then: <AgentCreateBranch input={route.payload as AgentCreateInput} /> },
             { when: route.name === "company.create", then: <CompanyCreateBranch input={route.payload as CompanyCreateInput} /> },
             { when: route.name === "routine.dispatch", then: <RoutineDispatchBranch input={route.payload as RoutineDispatchInput} /> },
-            { when: route.name === "routine.schedulerTick", then: <RoutineSchedulerTickBranch /> },
+            { when: route.name === "routine.schedulerTick", then: <RoutineSchedulerTickBranch ctx={ctx} /> },
             { when: route.name === "approval.bridge", then: <ApprovalBridgeBranch ctx={ctx} input={route.payload as ApprovalBridgeInput} /> },
             { when: route.name === "approval.decide", then: <ApprovalDecisionBranch input={route.payload as ApprovalDecisionInput} /> },
             { when: route.name === "budget.evaluate", then: <BudgetEvaluateBranch input={route.payload as BudgetEvalInput} /> },
             { when: route.name === "company.export", then: <CompanyExportBranch input={route.payload as CompanyExportInput} /> },
             { when: route.name === "company.importPreview", then: <CompanyImportPreviewBranch input={route.payload as CompanyImportPreviewInput} /> },
-            { when: route.name === "company.importApply", then: <CompanyImportApplyBranch input={route.payload as CompanyImportApplyInput} /> },
+            { when: route.name === "company.importApply", then: <CompanyImportApplyBranch ctx={ctx} input={route.payload as CompanyImportApplyInput} /> },
           ]}
         />
       ) : null}
@@ -302,6 +318,10 @@ function DecisionTable(props: { rules: Array<{ when: boolean; then: any }>; defa
 }
 
 function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
+  const agentStatusCheck = ctx.outputMaybe(outputs.heartbeatPreflightCheck, { nodeId: "hb.preflight.agent-status" });
+  const budgetCheck = ctx.outputMaybe(outputs.heartbeatPreflightCheck, { nodeId: "hb.preflight.budget" });
+  const concurrencyCheck = ctx.outputMaybe(outputs.heartbeatPreflightCheck, { nodeId: "hb.preflight.concurrency" });
+  const preflightChecksReady = Boolean(agentStatusCheck && budgetCheck && concurrencyCheck);
   const preflight = ctx.outputMaybe(outputs.preflight, { nodeId: "hb.preflight" });
   const checkout = ctx.outputMaybe(outputs.checkout, { nodeId: "hb.checkout" });
   const execution = ctx.outputMaybe(outputs.execution, { nodeId: "hb.execute" });
@@ -310,14 +330,66 @@ function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
   const checkoutFailed = Boolean(checkoutRequired && checkout && !checkout.acquired);
   const shouldExecute = Boolean(preflight && !preflight.blocked && checkoutReady);
   const shouldFinalizeWithoutExecution = Boolean(preflight?.blocked || checkoutFailed);
+  const executionAgent = preflight
+    ? attachProductTools(fromAgentRecord({
+        runtimeType: preflight.runtimeType,
+        runtimeConfig: preflight.runtimeConfig,
+        name: input.agentId,
+      }))
+    : null;
+  const worktreeSpec = shouldExecute ? heartbeatWorktreeSpec(input, preflight) : null;
+  const executionTask = shouldExecute && executionAgent ? (
+    <Task
+      key="hb.execute"
+      id="hb.execute"
+      output={outputs.execution}
+      agent={executionAgent}
+      allowTools={heartbeatAllowTools}
+      timeoutMs={preflight.timeoutMs}
+      memory={heartbeatTaskMemoryConfig({
+        companyId: input.companyId,
+        agentId: input.agentId,
+        issueId: preflight.issueId,
+        source: input.source,
+      })}
+      meta={{
+        budgetAspect: {
+          companyId: input.companyId,
+          agentId: input.agentId,
+          projectId: preflight.projectId,
+          hardStopCheckedAt: new Date().toISOString(),
+        },
+      }}
+    >
+      {buildHeartbeatPrompt(input, preflight, checkout)}
+    </Task>
+  ) : null;
 
   return (
     <TryCatchFinally
       try={
         <Sequence>
-          <Task key="hb.preflight" id="hb.preflight" output={outputs.preflight}>
-            {() => runHeartbeatPreflight(ctx.runId, input)}
-          </Task>
+          <Parallel id="hb.preflight.checks">
+            <Task key="hb.preflight.agent-status" id="hb.preflight.agent-status" output={outputs.heartbeatPreflightCheck}>
+              {() => checkHeartbeatAgentStatusInline(input)}
+            </Task>
+            <Task key="hb.preflight.budget" id="hb.preflight.budget" output={outputs.heartbeatPreflightCheck}>
+              {() => checkHeartbeatBudgetInline(input)}
+            </Task>
+            <Task key="hb.preflight.concurrency" id="hb.preflight.concurrency" output={outputs.heartbeatPreflightCheck}>
+              {() => checkHeartbeatConcurrencyInline(input)}
+            </Task>
+          </Parallel>
+
+          {preflightChecksReady ? (
+            <Task key="hb.preflight" id="hb.preflight" output={outputs.preflight}>
+              {() => runHeartbeatPreflight(ctx.runId, input, {
+                agentStatus: agentStatusCheck,
+                budget: budgetCheck,
+                concurrency: concurrencyCheck,
+              })}
+            </Task>
+          ) : null}
 
           {preflight && !preflight.blocked && preflight.issueId ? (
             <Task key="hb.checkout" id="hb.checkout" output={outputs.checkout}>
@@ -325,29 +397,16 @@ function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
             </Task>
           ) : null}
 
-          {shouldExecute ? (
-            <Task
-              key="hb.execute"
-              id="hb.execute"
-              output={outputs.execution}
-              agent={fromAgentRecord({
-                runtimeType: preflight.runtimeType,
-                runtimeConfig: preflight.runtimeConfig,
-                name: input.agentId,
-              })}
-              timeoutMs={preflight.timeoutMs}
-              meta={{
-                budgetAspect: {
-                  companyId: input.companyId,
-                  agentId: input.agentId,
-                  projectId: preflight.projectId,
-                  hardStopCheckedAt: new Date().toISOString(),
-                },
-              }}
+          {executionTask && worktreeSpec ? (
+            <Worktree
+              id="hb.worktree"
+              path={worktreeSpec.path}
+              branch={worktreeSpec.branch}
+              baseBranch={worktreeSpec.baseBranch}
             >
-              {buildHeartbeatPrompt(input, preflight, checkout)}
-            </Task>
-          ) : null}
+              {executionTask}
+            </Worktree>
+          ) : executionTask}
 
           {shouldFinalizeWithoutExecution ? (
             <Task key="hb.postprocess-blocked" id="hb.postprocess" output={outputs.runResult}>
@@ -394,19 +453,33 @@ function RoutineDispatchBranch({ input }: { input: RoutineDispatchInput }) {
   );
 }
 
-function RoutineSchedulerTickBranch() {
+function RoutineSchedulerTickBranch({ ctx }: { ctx: any }) {
+  const poll = ctx.latest(outputs.routineSchedulerPoll, "routine.scheduler-poller-check");
   return (
-    <Task id="routine.scheduler-tick" output={outputs.routineDispatch}>
-      {() => {
-        const result = dispatchDueScheduleTriggersInline();
-        return {
-          issueId: result.lastIssueId,
-          issueIdentifier: result.lastIssueIdentifier,
-          coalesced: result.coalesced > 0,
-          wakeupQueued: result.wakeupQueued > 0,
-        };
-      }}
-    </Task>
+    <Sequence>
+      <Poller
+        id="routine.scheduler-poller"
+        check={() => pollDueScheduleTriggersInline()}
+        checkOutput={outputs.routineSchedulerPoll}
+        maxAttempts={10}
+        backoff="exponential"
+        intervalMs={250}
+        onTimeout="return-last"
+      >
+        Check the next due routine trigger and stop once no due trigger remains.
+      </Poller>
+
+      {poll ? (
+        <Task id="routine.scheduler-tick" output={outputs.routineDispatch}>
+          {() => ({
+            issueId: poll.lastIssueId,
+            issueIdentifier: poll.lastIssueIdentifier,
+            coalesced: poll.coalesced > 0,
+            wakeupQueued: poll.wakeupQueued > 0,
+          })}
+        </Task>
+      ) : null}
+    </Sequence>
   );
 }
 
@@ -471,20 +544,26 @@ function BudgetEvaluateBranch({ input }: { input: BudgetEvalInput }) {
 
 function IssueExecutionPolicyBranch({ ctx, input }: { ctx: any; input: IssueExecutionPolicyInput }) {
   const initialized = ctx.outputMaybe(outputs.runResult, { nodeId: "policy.initialize" });
-  const prepared = ctx.latest(outputs.runResult, "policy.prepare-stage");
-  const applied = ctx.latest(outputs.runResult, "policy.apply-decision");
-  const stage = parseStageSnapshot(prepared?.summary);
-  const terminal = parseTerminal(applied?.summary) || stage?.terminal === true;
+  const stage = initialized ? currentExecutionPolicyStageSnapshot(input.companyId, input.issueId) : null;
+  const stageTicket = stage && !stage.terminal && stage.stageId
+    ? { id: stage.stageId, ...stage }
+    : null;
+  const stagePreparedNodeId = stageTicket
+    ? `policy.stages-${stage?.stageType === "approval" ? "approve" : "review"}-${stageTicket.id}`
+    : null;
+  const stagePrepared = stagePreparedNodeId
+    ? ctx.outputMaybe(outputs.runResult, { nodeId: stagePreparedNodeId })
+    : undefined;
   const reviewNodeId = stage?.stageType === "review" && stage.stageId
     ? `policy.review-decision-${stage.stageId}`
     : null;
   const approvalNodeId = stage?.stageType === "approval" && stage.stageId
-    ? `policy.approval-${stage.stageId}`
+    ? stage.approvalNodeId ?? `policy.approval-${stage.stageId}`
     : null;
-  const reviewDecision = reviewNodeId
+  const reviewDecision = stagePrepared && reviewNodeId
     ? ctx.outputMaybe(outputs.executionDecision, { nodeId: reviewNodeId })
     : undefined;
-  const approvalDecision = approvalNodeId
+  const approvalDecision = stagePrepared && approvalNodeId
     ? ctx.outputMaybe(outputs.approvalDecision, { nodeId: approvalNodeId })
     : undefined;
 
@@ -505,108 +584,104 @@ function IssueExecutionPolicyBranch({ ctx, input }: { ctx: any; input: IssueExec
         }}
       </Task>
 
-      {initialized ? (
-        <Loop id="policy.stages" until={terminal} maxIterations={25} onMaxReached="fail">
-          <Sequence>
-            <Task id="policy.prepare-stage" output={outputs.runResult}>
-              {() => {
-                const current = getExecutionPolicyInline(input.companyId, input.issueId);
-                const state = parseExecutionState(current?.executionState);
-                const stageId = state?.currentStageId ?? null;
-                const stageType = state?.currentStageType ?? null;
-                const snapshot = prepareExecutionPolicyStageInline(input.companyId, input.issueId, {
-                  workflowRunId: ctx.runId,
-                  approvalNodeId: stageType === "approval" && stageId ? `policy.approval-${stageId}` : null,
-                  approvalIteration: ctx.iteration,
-                  actor: workflowActor(input),
-                });
-                return {
-                  status: snapshot ? "succeeded" as const : "failed" as const,
-                  summary: JSON.stringify(snapshot ?? { terminal: true, status: "none" }),
-                  costCents: 0,
-                  error: snapshot ? null : "Issue not found",
-                };
-              }}
-            </Task>
+      {initialized && stageTicket ? (
+        <Kanban
+          id="policy.stages"
+          columns={[
+            {
+              name: "review",
+              agent: executionPolicyStageAgent("review", ctx, input),
+              output: outputs.runResult,
+              task: { skipIf: stage?.stageType !== "review" },
+            },
+            {
+              name: "approve",
+              agent: executionPolicyStageAgent("approval", ctx, input),
+              output: outputs.runResult,
+              task: { skipIf: stage?.stageType !== "approval" },
+            },
+          ]}
+          useTickets={() => [stageTicket]}
+          maxConcurrency={1}
+          maxIterations={1}
+        />
+      ) : null}
 
-            {stage?.stageType === "review" && stage.stageId && reviewNodeId ? (
-              <Signal
-                id={reviewNodeId}
-                schema={outputs.executionDecision}
-                correlationId={`${input.issueId}:${stage.stageId}`}
-                onTimeout="fail"
-              />
-            ) : null}
+      {stagePrepared && stage?.stageType === "review" && stage.stageId && reviewNodeId ? (
+        <Signal
+          id={reviewNodeId}
+          schema={outputs.executionDecision}
+          correlationId={`${input.issueId}:${stage.stageId}`}
+          onTimeout="fail"
+        />
+      ) : null}
 
-            {reviewDecision && stage?.stageId ? (
-              <Task id="policy.apply-decision" output={outputs.runResult}>
-                {() => {
-                  const result = recordExecutionDecisionInline(input.companyId, input.issueId, {
-                    outcome: reviewDecision.outcome,
-                    note: reviewDecision.note,
-                    actor: {
-                      actorType: reviewDecision.actorType ?? "agent",
-                      actorId: reviewDecision.actorId ?? reviewDecision.actorAgentId ?? reviewDecision.actorUserId ?? null,
-                      agentId: reviewDecision.actorAgentId ?? null,
-                      userId: reviewDecision.actorUserId ?? null,
-                      runId: ctx.runId,
-                    },
-                  });
-                  return {
-                    status: "succeeded" as const,
-                    summary: JSON.stringify(result?.snapshot ?? { terminal: true, status: "none" }),
-                    costCents: 0,
-                    error: null,
-                  };
-                }}
-              </Task>
-            ) : null}
+      {reviewDecision && stage?.stageId ? (
+        <Task id={`policy.apply-decision-${stage.stageId}`} output={outputs.runResult}>
+          {() => {
+            const result = recordExecutionDecisionInline(input.companyId, input.issueId, {
+              outcome: reviewDecision.outcome,
+              note: reviewDecision.note,
+              actor: {
+                actorType: reviewDecision.actorType ?? "agent",
+                actorId: reviewDecision.actorId ?? reviewDecision.actorAgentId ?? reviewDecision.actorUserId ?? null,
+                agentId: reviewDecision.actorAgentId ?? null,
+                userId: reviewDecision.actorUserId ?? null,
+                runId: ctx.runId,
+              },
+            });
+            return {
+              status: "succeeded" as const,
+              summary: JSON.stringify(result?.snapshot ?? { terminal: true, status: "none" }),
+              costCents: 0,
+              error: null,
+            };
+          }}
+        </Task>
+      ) : null}
 
-            {stage?.stageType === "approval" && stage.stageId && approvalNodeId ? (
-              <Approval
-                id={approvalNodeId}
-                output={outputs.approvalDecision}
-                request={{
-                  title: "Approve issue completion",
-                  summary: "Execution policy approval is required before the issue can move to done.",
-                  metadata: {
-                    companyId: input.companyId,
-                    issueId: input.issueId,
-                    stageId: stage.stageId,
-                    approvalId: stage.approvalId,
-                    participantType: stage.participantType,
-                    participantId: stage.participantId,
-                  },
-                }}
-                onDeny="continue"
-              />
-            ) : null}
+      {stagePrepared && stage?.stageType === "approval" && stage.stageId && approvalNodeId ? (
+        <Approval
+          id={approvalNodeId}
+          output={outputs.approvalDecision}
+          request={{
+            title: "Approve issue completion",
+            summary: "Execution policy approval is required before the issue can move to done.",
+            metadata: {
+              companyId: input.companyId,
+              issueId: input.issueId,
+              stageId: stage.stageId,
+              approvalId: stage.approvalId,
+              participantType: stage.participantType,
+              participantId: stage.participantId,
+            },
+          }}
+          onDeny="continue"
+        />
+      ) : null}
 
-            {approvalDecision && stage?.stageId ? (
-              <Task id="policy.apply-decision" output={outputs.runResult}>
-                {() => {
-                  const result = recordExecutionDecisionInline(input.companyId, input.issueId, {
-                    outcome: approvalDecision.approved ? "approved" : "changes_requested",
-                    note: approvalDecision.note ?? (approvalDecision.approved ? "Approved" : "Changes requested"),
-                    actor: {
-                      actorType: "user",
-                      actorId: approvalDecision.decidedBy ?? stage.participantId ?? null,
-                      agentId: stage.participantType === "agent" ? stage.participantId : null,
-                      userId: stage.participantType === "user" ? stage.participantId : approvalDecision.decidedBy ?? null,
-                      runId: ctx.runId,
-                    },
-                  });
-                  return {
-                    status: "succeeded" as const,
-                    summary: JSON.stringify(result?.snapshot ?? { terminal: true, status: "none" }),
-                    costCents: 0,
-                    error: null,
-                  };
-                }}
-              </Task>
-            ) : null}
-          </Sequence>
-        </Loop>
+      {approvalDecision && stage?.stageId ? (
+        <Task id={`policy.apply-decision-${stage.stageId}`} output={outputs.runResult}>
+          {() => {
+            const result = recordExecutionDecisionInline(input.companyId, input.issueId, {
+              outcome: approvalDecision.approved ? "approved" : "changes_requested",
+              note: approvalDecision.note ?? (approvalDecision.approved ? "Approved" : "Changes requested"),
+              actor: {
+                actorType: "user",
+                actorId: approvalDecision.decidedBy ?? stage.participantId ?? null,
+                agentId: stage.participantType === "agent" ? stage.participantId : null,
+                userId: stage.participantType === "user" ? stage.participantId : approvalDecision.decidedBy ?? null,
+                runId: ctx.runId,
+              },
+            });
+            return {
+              status: "succeeded" as const,
+              summary: JSON.stringify(result?.snapshot ?? { terminal: true, status: "none" }),
+              costCents: 0,
+              error: null,
+            };
+          }}
+        </Task>
       ) : null}
     </Sequence>
   );
@@ -709,20 +784,168 @@ function CompanyImportPreviewBranch({ input }: { input: CompanyImportPreviewInpu
   );
 }
 
-function CompanyImportApplyBranch({ input }: { input: CompanyImportApplyInput }) {
+function CompanyImportApplyBranch({ ctx, input }: { ctx: any; input: CompanyImportApplyInput }) {
   return (
-    <Task id="company.import-apply" output={outputs.companyImportApply}>
-      {() => {
-        const result = portabilityService.importApply(input);
-        return {
-          valid: result.valid,
-          companyId: result.company?.id ?? null,
-          summary: result.valid ? "Company import applied" : "Company import failed",
-          data: JSON.stringify(result),
-        };
-      }}
-    </Task>
+    <Saga
+      id="company.import-apply.saga"
+      onFailure="compensate-and-fail"
+      steps={[
+        {
+          id: "baseline",
+          action: (
+            <Task id="company.import-baseline" output={outputs.entityResult}>
+              {() => importRollbackBaseline(input)}
+            </Task>
+          ),
+          compensation: (
+            <Task id="company.import-baseline-compensation" output={outputs.runResult}>
+              {() => ({ status: "succeeded" as const, summary: "Import baseline retained", costCents: 0, error: null })}
+            </Task>
+          ),
+        },
+        {
+          id: "apply",
+          action: (
+            <Task id="company.import-apply" output={outputs.companyImportApply}>
+              {() => {
+                const result = portabilityService.importApply(input);
+                return {
+                  valid: result.valid,
+                  companyId: result.company?.id ?? null,
+                  summary: result.valid ? "Company import applied" : "Company import failed",
+                  data: JSON.stringify(result),
+                };
+              }}
+            </Task>
+          ),
+          compensation: (
+            <Task id="company.import-rollback" output={outputs.runResult}>
+              {() => rollbackCompanyImport(ctx, input)}
+            </Task>
+          ),
+        },
+        {
+          id: "verify",
+          action: (
+            <Task id="company.import-verify" output={outputs.runResult}>
+              {() => verifyCompanyImportApply(ctx)}
+            </Task>
+          ),
+          compensation: (
+            <Task id="company.import-verify-compensation" output={outputs.runResult}>
+              {() => ({ status: "succeeded" as const, summary: "Import verification rolled back", costCents: 0, error: null })}
+            </Task>
+          ),
+        },
+      ]}
+    />
   );
+}
+
+function importRollbackBaseline(input: CompanyImportApplyInput) {
+  const targetCompanyId = input.targetCompanyId ?? input.target?.companyId ?? null;
+  const baseline = {
+    targetCompanyId,
+    ids: targetCompanyId ? importEntityIdSnapshot(targetCompanyId) : {},
+  };
+  return entityResult("company_import_baseline", targetCompanyId, baseline, null);
+}
+
+function verifyCompanyImportApply(ctx: any) {
+  const apply = ctx.outputMaybe(outputs.companyImportApply, { nodeId: "company.import-apply" });
+  if (!apply) throw new Error("Import apply output was not produced");
+  if (!apply.valid) throw new Error(apply.summary || "Company import failed");
+  return {
+    status: "succeeded" as const,
+    summary: apply.summary,
+    costCents: 0,
+    error: null,
+  };
+}
+
+function rollbackCompanyImport(ctx: any, _input: CompanyImportApplyInput) {
+  const baseline = ctx.outputMaybe(outputs.entityResult, { nodeId: "company.import-baseline" });
+  const apply = ctx.outputMaybe(outputs.companyImportApply, { nodeId: "company.import-apply" });
+  const baselineData = parseJson(baseline?.data) ?? {};
+  const applyData = parseJson(apply?.data) ?? {};
+  const companyId = asString(apply?.companyId) ?? asString(applyData?.company?.id);
+  if (!companyId) {
+    return { status: "succeeded" as const, summary: "No imported company entities to roll back", costCents: 0, error: null };
+  }
+
+  rollbackCreatedImportEntities(companyId, parseImportBaselineIds(baselineData.ids), applyData?.company?.action === "created");
+  return {
+    status: "succeeded" as const,
+    summary: `Rolled back created entities for import into ${companyId}`,
+    costCents: 0,
+    error: null,
+  };
+}
+
+const importRollbackTables = [
+  "routine_triggers",
+  "routine_runs",
+  "routines",
+  "execution_decisions",
+  "work_products",
+  "comments",
+  "issue_relations",
+  "issue_labels",
+  "issues",
+  "project_workspaces",
+  "projects",
+  "goals",
+  "wakeup_requests",
+  "activity_events",
+  "agents",
+  "company_skills",
+  "labels",
+];
+
+function importEntityIdSnapshot(companyId: string) {
+  const snapshot: Record<string, string[]> = {};
+  for (const table of importRollbackTables) {
+    const columns = tableColumns(table);
+    if (!columns.has("id") || !columns.has("company_id")) continue;
+    const rows = getSqlite().prepare(`SELECT id FROM ${table} WHERE company_id = ?`).all(companyId) as Array<{ id: string }>;
+    snapshot[table] = rows.map((row) => row.id);
+  }
+  return snapshot;
+}
+
+function parseImportBaselineIds(value: unknown): Record<string, string[]> {
+  if (!isRecord(value)) return {};
+  const parsed: Record<string, string[]> = {};
+  for (const [table, ids] of Object.entries(value)) {
+    if (Array.isArray(ids)) parsed[table] = ids.filter((id): id is string => typeof id === "string");
+  }
+  return parsed;
+}
+
+function rollbackCreatedImportEntities(companyId: string, baselineIds: Record<string, string[]>, companyCreated: boolean) {
+  const db = getSqlite();
+  const rollback = db.transaction(() => {
+    for (const table of importRollbackTables) {
+      deleteRowsCreatedAfterBaseline(table, companyId, companyCreated ? [] : baselineIds[table] ?? []);
+    }
+    if (companyCreated) {
+      db.prepare("DELETE FROM companies WHERE id = ?").run(companyId);
+    }
+  });
+  rollback();
+}
+
+function deleteRowsCreatedAfterBaseline(table: string, companyId: string, keepIds: string[]) {
+  const columns = tableColumns(table);
+  if (!columns.has("id") || !columns.has("company_id")) return;
+  if (keepIds.length === 0) {
+    getSqlite().prepare(`DELETE FROM ${table} WHERE company_id = ?`).run(companyId);
+    return;
+  }
+  const placeholders = keepIds.map(() => "?").join(", ");
+  getSqlite()
+    .prepare(`DELETE FROM ${table} WHERE company_id = ? AND id NOT IN (${placeholders})`)
+    .run(companyId, ...keepIds);
 }
 
 function classifyTrigger(input: unknown, auth?: { triggeredBy?: string } | null): RouteOutput {
@@ -888,11 +1111,15 @@ function stripEnvelopeFields(value: Record<string, unknown>) {
   return out;
 }
 
-function runHeartbeatPreflight(runId: string, input: HeartbeatInput) {
+function checkHeartbeatAgentStatusInline(input: HeartbeatInput) {
   const db = getSqlite();
   const agent = db.prepare("SELECT * FROM agents WHERE id = ? AND company_id = ?").get(input.agentId, input.companyId) as any;
   if (!agent) {
-    return blockedPreflight(input, "Agent not found", { runtimeType: "unknown", runtimeConfig: {} });
+    return heartbeatPreflightCheck("agent_status", false, "Agent not found", {
+      runtimeType: "unknown",
+      runtimeConfig: {},
+      projectId: null,
+    });
   }
 
   const config = parseRuntimeConfig(agent.runtime_config);
@@ -900,14 +1127,15 @@ function runHeartbeatPreflight(runId: string, input: HeartbeatInput) {
     ? db.prepare("SELECT id, project_id FROM issues WHERE id = ? AND company_id = ?").get(input.issueId, input.companyId) as any
     : null;
   if (input.issueId && !issue) {
-    return blockedPreflight(input, "Issue not found", {
+    return heartbeatPreflightCheck("agent_status", false, "Issue not found", {
       runtimeType: agent.runtime_type,
       runtimeConfig: config,
+      projectId: null,
     });
   }
 
-  if (["paused", "terminated", "pending_approval", "running"].includes(agent.status)) {
-    return blockedPreflight(input, `Agent is ${agent.status}`, {
+  if (["paused", "terminated", "pending_approval"].includes(agent.status)) {
+    return heartbeatPreflightCheck("agent_status", false, `Agent is ${agent.status}`, {
       projectId: issue?.project_id || null,
       runtimeType: agent.runtime_type,
       runtimeConfig: config,
@@ -916,42 +1144,187 @@ function runHeartbeatPreflight(runId: string, input: HeartbeatInput) {
 
   const company = db.prepare("SELECT status FROM companies WHERE id = ?").get(input.companyId) as any;
   if (!company) {
-    return blockedPreflight(input, "Company not found", {
+    return heartbeatPreflightCheck("agent_status", false, "Company not found", {
       projectId: issue?.project_id || null,
       runtimeType: agent.runtime_type,
       runtimeConfig: config,
     });
   }
   if (company.status === "paused") {
-    return blockedPreflight(input, "Company is paused", {
+    return heartbeatPreflightCheck("agent_status", false, "Company is paused", {
       projectId: issue?.project_id || null,
       runtimeType: agent.runtime_type,
       runtimeConfig: config,
     });
   }
 
+  return heartbeatPreflightCheck("agent_status", true, null, {
+    projectId: issue?.project_id || null,
+    runtimeType: agent.runtime_type,
+    runtimeConfig: config,
+  });
+}
+
+function checkHeartbeatBudgetInline(input: HeartbeatInput) {
+  const issue = input.issueId
+    ? getSqlite().prepare("SELECT project_id FROM issues WHERE id = ? AND company_id = ?").get(input.issueId, input.companyId) as any
+    : null;
   const budget = checkInvocationBudgetInline(input.companyId, input.agentId, issue?.project_id || null);
   if (!budget.allowed) {
-    return blockedPreflight(input, budget.reason ?? "Budget hard stop active", {
+    return heartbeatPreflightCheck("budget", false, budget.reason ?? "Budget hard stop active", {
       projectId: issue?.project_id || null,
-      runtimeType: agent.runtime_type,
-      runtimeConfig: config,
+      incidentId: budget.incidentId ?? null,
+    });
+  }
+  return heartbeatPreflightCheck("budget", true, null, {
+    projectId: issue?.project_id || null,
+  });
+}
+
+function checkHeartbeatConcurrencyInline(input: HeartbeatInput) {
+  const agent = getSqlite()
+    .prepare("SELECT status FROM agents WHERE id = ? AND company_id = ?")
+    .get(input.agentId, input.companyId) as any;
+  if (!agent) {
+    return heartbeatPreflightCheck("concurrency", true, null, {});
+  }
+  if (agent.status === "running") {
+    return heartbeatPreflightCheck("concurrency", false, "Agent is running", {});
+  }
+  return heartbeatPreflightCheck("concurrency", true, null, {});
+}
+
+function runHeartbeatPreflight(
+  runId: string,
+  input: HeartbeatInput,
+  checks: { agentStatus: any; budget: any; concurrency: any },
+) {
+  const db = getSqlite();
+  const agentData = parseJsonObject(checks.agentStatus?.data) ?? {};
+  const budgetData = parseJsonObject(checks.budget?.data) ?? {};
+  const projectId = asString(agentData.projectId) ?? asString(budgetData.projectId) ?? null;
+  const runtimeType = asString(agentData.runtimeType) ?? "unknown";
+  const runtimeConfig = parseJsonObject(agentData.runtimeConfig) ?? {};
+
+  if (!checks.agentStatus?.allowed) {
+    return blockedPreflight(input, checks.agentStatus?.reason ?? "Agent preflight failed", {
+      projectId,
+      runtimeType,
+      runtimeConfig,
+    });
+  }
+  if (!checks.budget?.allowed) {
+    return blockedPreflight(input, checks.budget?.reason ?? "Budget hard stop active", {
+      projectId,
+      runtimeType,
+      runtimeConfig,
+    });
+  }
+  if (!checks.concurrency?.allowed) {
+    return blockedPreflight(input, checks.concurrency?.reason ?? "Agent concurrency limit active", {
+      projectId,
+      runtimeType,
+      runtimeConfig,
     });
   }
 
   const now = nowEpoch();
-  ensureHeartbeatRun(db, runId, input, issue?.project_id || null, now);
-  db.prepare("UPDATE agents SET status = 'running', last_heartbeat_at = ?, updated_at = ? WHERE id = ?").run(now, now, input.agentId);
+  ensureHeartbeatRun(db, runId, input, projectId, now);
+  const claimed = db
+    .prepare(`
+      UPDATE agents
+      SET status = 'running', last_heartbeat_at = ?, updated_at = ?
+      WHERE id = ? AND company_id = ? AND status NOT IN ('paused', 'terminated', 'pending_approval', 'running')
+    `)
+    .run(now, now, input.agentId, input.companyId);
+  if (claimed.changes === 0) {
+    return blockedPreflight(input, "Agent concurrency changed before heartbeat claim", {
+      projectId,
+      runtimeType,
+      runtimeConfig,
+    });
+  }
 
   return {
     blocked: false,
     agentId: input.agentId,
     companyId: input.companyId,
     issueId: input.issueId || null,
-    projectId: issue?.project_id || null,
-    runtimeType: agent.runtime_type,
-    runtimeConfig: config,
-    timeoutMs: typeof config.timeoutMs === "number" ? config.timeoutMs : 30 * 60 * 1000,
+    projectId,
+    runtimeType,
+    runtimeConfig,
+    timeoutMs: typeof runtimeConfig.timeoutMs === "number" ? runtimeConfig.timeoutMs : 30 * 60 * 1000,
+  };
+}
+
+function heartbeatPreflightCheck(
+  check: "agent_status" | "budget" | "concurrency",
+  allowed: boolean,
+  reason: string | null,
+  data: Record<string, unknown>,
+) {
+  return {
+    check,
+    allowed,
+    reason,
+    data: JSON.stringify(data),
+  };
+}
+
+function attachProductTools(agent: AgentLike): AgentLike {
+  Object.defineProperty(agent, "tools", {
+    value: {
+      ...(agent.tools ?? {}),
+      ...paperclipProductTools,
+    },
+    configurable: true,
+    enumerable: true,
+    writable: true,
+  });
+  return agent;
+}
+
+function heartbeatWorktreeSpec(input: HeartbeatInput, preflight: any) {
+  if (!preflight?.issueId) return null;
+  const db = getSqlite();
+  const issue = db
+    .prepare(
+      `SELECT
+        i.id,
+        i.identifier,
+        i.project_id,
+        i.project_workspace_id,
+        i.execution_workspace_id,
+        i.execution_workspace_preference,
+        p.workspace_policy,
+        ew.cwd AS execution_cwd,
+        ew.branch_name AS execution_branch,
+        ew.base_ref AS execution_base_ref,
+        ew.strategy_type AS execution_strategy_type,
+        ew.provider_type AS execution_provider_type,
+        pw.local_cwd AS project_cwd,
+        pw.default_ref AS project_default_ref
+       FROM issues i
+       LEFT JOIN projects p ON p.id = i.project_id AND p.company_id = i.company_id
+       LEFT JOIN execution_workspaces ew ON ew.id = i.execution_workspace_id AND ew.company_id = i.company_id
+       LEFT JOIN project_workspaces pw ON pw.id = i.project_workspace_id AND pw.company_id = i.company_id
+       WHERE i.id = ? AND i.company_id = ?`,
+    )
+    .get(preflight.issueId, input.companyId) as Record<string, any> | undefined;
+  if (!issue) return null;
+
+  const isolated =
+    issue.execution_workspace_preference === "isolated_workspace" ||
+    issue.workspace_policy === "isolated_workspace" ||
+    issue.execution_strategy_type === "git_worktree" ||
+    issue.execution_provider_type === "git_worktree";
+  if (!isolated) return null;
+
+  const safeIssueId = String(issue.identifier ?? issue.id).replace(/[^a-zA-Z0-9._-]/g, "-");
+  return {
+    path: issue.execution_cwd || join(resolveConfig().instanceDir, "worktrees", safeIssueId),
+    branch: issue.execution_branch || `paperclip/${safeIssueId}`,
+    baseBranch: issue.execution_base_ref || issue.project_default_ref || "main",
   };
 }
 
@@ -1007,6 +1380,13 @@ function postprocessExecutedHeartbeat(runId: string, input: HeartbeatInput, pref
   const db = getSqlite();
   const now = nowEpoch();
   const status = execution.error ? "failed" : "succeeded";
+
+  rememberHeartbeatExecution({
+    runId,
+    input,
+    preflight,
+    execution,
+  });
 
   if (execution.costCents > 0) {
     db.prepare(`
@@ -1172,6 +1552,11 @@ function buildHeartbeatPrompt(input: HeartbeatInput, preflight: any, _checkout: 
         for (const comment of comments.reverse()) parts.push(`[${comment.author_type}]: ${comment.body}`);
       }
     }
+  }
+
+  const recalledMemory = recallHeartbeatMemoryForPrompt(input, preflight);
+  if (recalledMemory) {
+    parts.push(recalledMemory);
   }
 
   if (!parts.length) parts.push(input.reason || "Heartbeat check-in. Review your current work and report status.");
@@ -1427,9 +1812,27 @@ function dispatchRoutineInline(request: RoutineDispatchInput) {
   };
 }
 
-function dispatchDueScheduleTriggersInline(now = nowEpoch()) {
+function pollDueScheduleTriggersInline() {
+  const result = dispatchDueScheduleTriggersInline(nowEpoch(), 1);
+  return {
+    satisfied: result.scanned === 0,
+    scanned: result.scanned,
+    dispatched: result.dispatched,
+    coalesced: result.coalesced,
+    skipped: result.skipped,
+    wakeupQueued: result.wakeupQueued,
+    lastIssueId: result.lastIssueId,
+    lastIssueIdentifier: result.lastIssueIdentifier,
+    summary: result.scanned === 0
+      ? "No due routine triggers remain"
+      : `Checked ${result.scanned} due routine trigger`,
+  };
+}
+
+function dispatchDueScheduleTriggersInline(now = nowEpoch(), limit?: number) {
   ensureRoutineSchedulingSchema();
   const db = getSqlite();
+  const limited = typeof limit === "number" && Number.isFinite(limit) && limit > 0;
   const rows = db
     .prepare(
       `SELECT
@@ -1442,9 +1845,11 @@ function dispatchDueScheduleTriggersInline(now = nowEpoch()) {
         AND COALESCE(t.enabled, 1) != 0
         AND COALESCE(t.type, t.kind) = 'schedule'
         AND t.cron_expression IS NOT NULL
-        AND (t.next_run_at IS NULL OR t.next_run_at <= ?)`,
+        AND (t.next_run_at IS NULL OR t.next_run_at <= ?)
+      ORDER BY COALESCE(t.next_run_at, 0) ASC, t.created_at ASC
+      ${limited ? "LIMIT ?" : ""}`,
     )
-    .all(now) as Record<string, any>[];
+    .all(...(limited ? [now, limit] : [now])) as Record<string, any>[];
 
   let dispatched = 0;
   let coalesced = 0;
@@ -1503,7 +1908,7 @@ function dispatchDueScheduleTriggersInline(now = nowEpoch()) {
     markTriggerFiredInline(trigger.id, triggerSkipped ? "skipped" : triggerCoalesced ? "coalesced" : "fired", now);
   }
 
-  return { dispatched, coalesced, skipped, wakeupQueued, lastIssueId, lastIssueIdentifier };
+  return { scanned: rows.length, dispatched, coalesced, skipped, wakeupQueued, lastIssueId, lastIssueIdentifier };
 }
 
 function markTriggerFiredInline(triggerId: string, result: string, firedAt = nowEpoch()) {
@@ -2010,6 +2415,46 @@ function getExecutionPolicyInline(companyId: string, id: string) {
     issueId: id,
     executionPolicy: parseExecutionPolicy(issue.executionPolicy),
     executionState: parseExecutionState(issue.executionState),
+  };
+}
+
+function currentExecutionPolicyStageSnapshot(companyId: string, id: string): StageSnapshot | null {
+  const current = getExecutionPolicyInline(companyId, id);
+  if (!current) return null;
+  return snapshotFromState(current.executionPolicy, current.executionState);
+}
+
+function executionPolicyStageAgent(
+  stageType: ExecutionStageType,
+  ctx: any,
+  input: IssueExecutionPolicyInput,
+): AgentLike {
+  return {
+    id: `policy.${stageType}`,
+    async generate() {
+      const current = getExecutionPolicyInline(input.companyId, input.issueId);
+      const state = parseExecutionState(current?.executionState);
+      const stageId = state?.currentStageId ?? null;
+      const snapshot = state?.currentStageType === stageType
+        ? prepareExecutionPolicyStageInline(input.companyId, input.issueId, {
+            workflowRunId: ctx.runId,
+            approvalNodeId: stageType === "approval" && stageId ? `policy.approval-${stageId}` : null,
+            approvalIteration: 0,
+            actor: workflowActor(input),
+          })
+        : currentExecutionPolicyStageSnapshot(input.companyId, input.issueId);
+      const output = {
+        status: snapshot ? "succeeded" as const : "failed" as const,
+        summary: JSON.stringify(snapshot ?? { terminal: true, status: "none" }),
+        costCents: 0,
+        error: snapshot ? null : "Issue not found",
+      };
+      return {
+        text: JSON.stringify(output),
+        output,
+        usage: { inputTokens: 0, outputTokens: 0 },
+      };
+    },
   };
 }
 

@@ -61,6 +61,12 @@ export const {
     runtimeConfig: z.record(z.unknown()),
     timeoutMs: z.number(),
   }),
+  heartbeatPreflightCheck: z.object({
+    check: z.enum(["agent_status", "budget", "concurrency"]),
+    allowed: z.boolean(),
+    reason: z.string().nullable(),
+    data: z.string(),
+  }),
   checkout: z.object({
     issueId: z.string().nullable(),
     acquired: z.boolean(),
@@ -113,6 +119,17 @@ export const {
     issueIdentifier: z.string(),
     coalesced: z.boolean(),
     wakeupQueued: z.boolean(),
+  }),
+  routineSchedulerPoll: z.object({
+    satisfied: z.boolean(),
+    scanned: z.number(),
+    dispatched: z.number(),
+    coalesced: z.number(),
+    skipped: z.number(),
+    wakeupQueued: z.number(),
+    lastIssueId: z.string(),
+    lastIssueIdentifier: z.string(),
+    summary: z.string().optional(),
   }),
 
   // Budget evaluation outputs

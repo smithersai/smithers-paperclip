@@ -5,7 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, enrichRow, httpError, paginate, nowEpoch, requireCompanyAccess } from "../helpers.js";
+import { toJson, enrichRow, httpError, paginate, nowEpoch, requireCompanyAccess, parseJsonField } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import type { AppEnv } from "../types.js";
 
@@ -18,9 +18,7 @@ export function feedbackRoutes() {
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
-    const issue = db
-      .prepare("SELECT id, company_id FROM issues WHERE id = ?")
-      .get(issueId) as any;
+    const issue = resolveIssue(db, issueId);
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
@@ -31,9 +29,9 @@ export function feedbackRoutes() {
       .prepare(
         "SELECT * FROM feedback_votes WHERE issue_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?"
       )
-      .all(issueId, limit, offset);
+      .all(issue.id, limit, offset);
 
-    return c.json(rows.map((r) => toJson(enrichRow(r, "feedbackVote"))));
+    return c.json(rows.map((r) => feedbackVote(r)));
   });
 
   // POST /issues/:issueId/feedback-votes — create vote
@@ -43,9 +41,7 @@ export function feedbackRoutes() {
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
 
-    const issue = db
-      .prepare("SELECT id, company_id FROM issues WHERE id = ?")
-      .get(issueId) as any;
+    const issue = resolveIssue(db, issueId);
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
@@ -67,23 +63,21 @@ export function feedbackRoutes() {
     const now = nowEpoch();
 
     db.prepare(
-      `INSERT INTO feedback_votes (id, company_id, issue_id, target_type, target_id, author_user_id, vote, reason, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO feedback_votes (id, company_id, issue_id, comment_id, user_id, vote, reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       issue.company_id,
-      issueId,
-      body.targetType,
+      issue.id,
       body.targetId,
       actor.id ?? "__local_board__",
       body.vote,
       body.reason ?? null,
-      now,
       now
     );
 
     const row = db.prepare("SELECT * FROM feedback_votes WHERE id = ?").get(id);
-    return c.json(toJson(enrichRow(row, "feedbackVote")), 201);
+    return c.json(feedbackVote(row), 201);
   });
 
   // GET /issues/:issueId/feedback-traces — list traces
@@ -92,9 +86,7 @@ export function feedbackRoutes() {
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
-    const issue = db
-      .prepare("SELECT id, company_id FROM issues WHERE id = ?")
-      .get(issueId) as any;
+    const issue = resolveIssue(db, issueId);
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
@@ -105,10 +97,76 @@ export function feedbackRoutes() {
       .prepare(
         "SELECT * FROM feedback_traces WHERE issue_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?"
       )
-      .all(issueId, limit, offset);
+      .all(issue.id, limit, offset);
 
-    return c.json(rows.map((r) => toJson(enrichRow(r, "feedbackVote"))));
+    return c.json(rows.map((r) => feedbackTrace(r, issue)));
   });
 
   return app;
+}
+
+function resolveIssue(db: ReturnType<typeof getSqlite>, issueId: string) {
+  return db
+    .prepare("SELECT id, company_id, project_id, identifier, title FROM issues WHERE id = ? OR identifier = ?")
+    .get(issueId, issueId) as any;
+}
+
+function feedbackVote(row: any) {
+  const json = toJson(enrichRow(row, "feedbackVote"));
+  return {
+    ...json,
+    targetType: json.targetType ?? "issue_comment",
+    targetId: json.targetId ?? json.commentId ?? "",
+    authorUserId: json.authorUserId ?? json.userId ?? null,
+    sharedWithLabs: !!json.sharedWithLabs,
+    sharedAt: json.sharedAt ?? null,
+    consentVersion: json.consentVersion ?? null,
+    redactionSummary: json.redactionSummary ?? null,
+    updatedAt: json.updatedAt ?? json.createdAt,
+  };
+}
+
+function feedbackTrace(row: any, issue: any) {
+  const json = toJson(enrichRow(row, "feedbackTrace"));
+  const data = parseJsonField(json.data) ?? {};
+  const targetSummary = data.targetSummary && typeof data.targetSummary === "object"
+    ? data.targetSummary
+    : {};
+  return {
+    ...json,
+    feedbackVoteId: json.feedbackVoteId ?? data.feedbackVoteId ?? "",
+    issueId: issue.id,
+    projectId: issue.project_id ?? null,
+    issueIdentifier: issue.identifier ?? null,
+    issueTitle: issue.title ?? "",
+    authorUserId: json.authorUserId ?? data.authorUserId ?? "",
+    targetType: json.targetType ?? data.targetType ?? "issue_comment",
+    targetId: json.targetId ?? data.targetId ?? "",
+    vote: json.vote ?? data.vote ?? "up",
+    status: json.status ?? (json.redacted ? "local_only" : "pending"),
+    destination: json.destination ?? data.destination ?? null,
+    exportId: json.exportId ?? data.exportId ?? null,
+    consentVersion: json.consentVersion ?? data.consentVersion ?? null,
+    schemaVersion: json.schemaVersion ?? data.schemaVersion ?? "feedback-trace-v1",
+    bundleVersion: json.bundleVersion ?? data.bundleVersion ?? "1",
+    payloadVersion: json.payloadVersion ?? data.payloadVersion ?? "1",
+    payloadDigest: json.payloadDigest ?? data.payloadDigest ?? null,
+    payloadSnapshot: json.payloadSnapshot ?? data.payloadSnapshot ?? null,
+    targetSummary: {
+      label: targetSummary.label ?? "Feedback target",
+      excerpt: targetSummary.excerpt ?? null,
+      authorAgentId: targetSummary.authorAgentId ?? null,
+      authorUserId: targetSummary.authorUserId ?? null,
+      createdAt: targetSummary.createdAt ?? null,
+      documentKey: targetSummary.documentKey ?? null,
+      documentTitle: targetSummary.documentTitle ?? null,
+      revisionNumber: targetSummary.revisionNumber ?? null,
+    },
+    redactionSummary: json.redactionSummary ?? data.redactionSummary ?? null,
+    attemptCount: json.attemptCount ?? data.attemptCount ?? 0,
+    lastAttemptedAt: json.lastAttemptedAt ?? data.lastAttemptedAt ?? null,
+    exportedAt: json.exportedAt ?? data.exportedAt ?? null,
+    failureReason: json.failureReason ?? data.failureReason ?? null,
+    updatedAt: json.updatedAt ?? json.createdAt,
+  };
 }

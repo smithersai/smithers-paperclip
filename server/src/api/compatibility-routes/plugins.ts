@@ -8,6 +8,32 @@ import { getSqlite } from "../../domain/db/client.js";
 import { toJson, enrichRow, httpError, nowEpoch } from "../helpers.js";
 import { requireBoard } from "../middleware/auth.js";
 import type { AppEnv } from "../types.js";
+import { loadPluginFromDirectory, PluginManifestValidationError } from "../../plugins/loader.js";
+import { pluginRegistryService, PluginRegistryError } from "../../plugins/registry.js";
+
+function pluginError(c: any, error: unknown) {
+  if (error instanceof PluginRegistryError) {
+    return httpError(c, error.status, error.code, error.message);
+  }
+  if (error instanceof PluginManifestValidationError) {
+    return httpError(c, 400, error.code, error.message);
+  }
+  throw error;
+}
+
+function installPathFromBody(body: any): string | null {
+  const path =
+    body?.path ??
+    body?.localPath ??
+    body?.pluginPath ??
+    body?.packagePath;
+  return typeof path === "string" && path.trim() !== "" ? path : null;
+}
+
+function pluginConfigColumns(db: ReturnType<typeof getSqlite>): Set<string> {
+  const rows = db.prepare("PRAGMA table_info(plugin_configs)").all() as Array<{ name: string }>;
+  return new Set(rows.map((row) => row.name));
+}
 
 export function pluginRoutes() {
   const app = new Hono<AppEnv>();
@@ -18,12 +44,7 @@ export function pluginRoutes() {
   // GET /plugins — list plugins
   app.get("/plugins", (c) => {
     const db = getSqlite();
-
-    const rows = db
-      .prepare("SELECT * FROM plugins ORDER BY install_order ASC, installed_at ASC")
-      .all();
-
-    return c.json(rows.map((r) => toJson(enrichRow(r, "plugin"))));
+    return c.json(pluginRegistryService.listPlugins(db));
   });
 
   // GET /plugins/ui-contributions — UI contributions from all active plugins
@@ -48,73 +69,31 @@ export function pluginRoutes() {
     const id = c.req.param("id") as string;
     const db = getSqlite();
 
-    const row = db
-      .prepare("SELECT * FROM plugins WHERE id = ?")
-      .get(id) as any;
-    if (!row) {
-      // Try by plugin_key
-      const byKey = db
-        .prepare("SELECT * FROM plugins WHERE plugin_key = ?")
-        .get(id) as any;
-      if (!byKey) {
-        return httpError(c, 404, "NOT_FOUND", "Plugin not found");
-      }
-      return c.json(toJson(enrichRow(byKey, "plugin")));
+    const plugin = pluginRegistryService.getPlugin(db, id);
+    if (!plugin) {
+      return httpError(c, 404, "NOT_FOUND", "Plugin not found");
     }
 
-    return c.json(toJson(enrichRow(row, "plugin")));
+    return c.json(plugin);
   });
 
   // POST /plugins/install — install
   app.post("/plugins/install", async (c) => {
-    const body = await c.req.json();
+    const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
+    const pluginPath = installPathFromBody(body);
 
-    if (!body.pluginKey) {
-      return httpError(c, 400, "VALIDATION", "pluginKey is required");
-    }
-    if (!body.packageName) {
-      return httpError(c, 400, "VALIDATION", "packageName is required");
+    if (!pluginPath) {
+      return httpError(c, 400, "VALIDATION", "path is required");
     }
 
-    // Check for existing plugin
-    const existing = db
-      .prepare("SELECT id FROM plugins WHERE plugin_key = ?")
-      .get(body.pluginKey);
-    if (existing) {
-      return httpError(c, 409, "DUPLICATE", "Plugin already installed");
+    try {
+      const loaded = await loadPluginFromDirectory(pluginPath);
+      const plugin = pluginRegistryService.installPlugin(db, loaded);
+      return c.json(plugin, 201);
+    } catch (error) {
+      return pluginError(c, error);
     }
-
-    // Get next install order
-    const maxOrder = (
-      db
-        .prepare("SELECT MAX(install_order) as max_order FROM plugins")
-        .get() as { max_order: number | null }
-    ).max_order;
-    const installOrder = (maxOrder ?? 0) + 1;
-
-    const id = randomUUID();
-    const now = nowEpoch();
-
-    db.prepare(
-      `INSERT INTO plugins (id, plugin_key, package_name, version, api_version, categories, manifest_json, status, install_order, package_path, installed_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'installed', ?, ?, ?, ?)`
-    ).run(
-      id,
-      body.pluginKey,
-      body.packageName,
-      body.version ?? "0.0.0",
-      body.apiVersion ?? 1,
-      body.categories ? JSON.stringify(body.categories) : "[]",
-      body.manifest ? JSON.stringify(body.manifest) : "{}",
-      installOrder,
-      body.packagePath ?? null,
-      now,
-      now
-    );
-
-    const row = db.prepare("SELECT * FROM plugins WHERE id = ?").get(id);
-    return c.json(toJson(enrichRow(row, "plugin")), 201);
   });
 
   // DELETE /plugins/:id — uninstall
@@ -122,46 +101,25 @@ export function pluginRoutes() {
     const id = c.req.param("id") as string;
     const db = getSqlite();
 
-    const existing = db
-      .prepare("SELECT id FROM plugins WHERE id = ? OR plugin_key = ?")
-      .get(id, id) as any;
-    if (!existing) {
-      return httpError(c, 404, "NOT_FOUND", "Plugin not found");
+    try {
+      pluginRegistryService.uninstallPlugin(db, id);
+      return c.body(null, 204);
+    } catch (error) {
+      return pluginError(c, error);
     }
-
-    const pluginId = existing.id;
-    const now = nowEpoch();
-
-    db.prepare(
-      "UPDATE plugins SET status = 'uninstalled', updated_at = ? WHERE id = ?"
-    ).run(now, pluginId);
-
-    return c.body(null, 204);
   });
 
   // POST /plugins/:id/enable — enable
-  app.post("/plugins/:id/enable", (c) => {
+  app.post("/plugins/:id/enable", async (c) => {
     const id = c.req.param("id") as string;
     const db = getSqlite();
 
-    const existing = db
-      .prepare("SELECT * FROM plugins WHERE id = ? OR plugin_key = ?")
-      .get(id, id) as any;
-    if (!existing) {
-      return httpError(c, 404, "NOT_FOUND", "Plugin not found");
+    try {
+      const plugin = await pluginRegistryService.enablePlugin(db, id);
+      return c.json(plugin);
+    } catch (error) {
+      return pluginError(c, error);
     }
-
-    if (existing.status === "uninstalled") {
-      return httpError(c, 400, "INVALID_STATE", "Cannot enable an uninstalled plugin");
-    }
-
-    const now = nowEpoch();
-    db.prepare(
-      "UPDATE plugins SET status = 'ready', last_error = NULL, updated_at = ? WHERE id = ?"
-    ).run(now, existing.id);
-
-    const row = db.prepare("SELECT * FROM plugins WHERE id = ?").get(existing.id);
-    return c.json(toJson(enrichRow(row, "plugin")));
   });
 
   // POST /plugins/:id/disable — disable
@@ -169,44 +127,38 @@ export function pluginRoutes() {
     const id = c.req.param("id") as string;
     const db = getSqlite();
 
-    const existing = db
-      .prepare("SELECT * FROM plugins WHERE id = ? OR plugin_key = ?")
-      .get(id, id) as any;
-    if (!existing) {
-      return httpError(c, 404, "NOT_FOUND", "Plugin not found");
+    try {
+      const plugin = pluginRegistryService.disablePlugin(db, id);
+      return c.json(plugin);
+    } catch (error) {
+      return pluginError(c, error);
     }
-
-    const now = nowEpoch();
-    db.prepare(
-      "UPDATE plugins SET status = 'disabled', updated_at = ? WHERE id = ?"
-    ).run(now, existing.id);
-
-    const row = db.prepare("SELECT * FROM plugins WHERE id = ?").get(existing.id);
-    return c.json(toJson(enrichRow(row, "plugin")));
   });
 
   // GET /plugins/:id/health — health check
-  app.get("/plugins/:id/health", (c) => {
+  app.get("/plugins/:id/health", async (c) => {
     const id = c.req.param("id") as string;
     const db = getSqlite();
 
-    const existing = db
-      .prepare("SELECT * FROM plugins WHERE id = ? OR plugin_key = ?")
-      .get(id, id) as any;
-    if (!existing) {
-      return httpError(c, 404, "NOT_FOUND", "Plugin not found");
+    try {
+      const health = await pluginRegistryService.getPluginHealth(db, id);
+      return c.json(health);
+    } catch (error) {
+      return pluginError(c, error);
     }
+  });
 
-    const isHealthy = ["ready", "installed"].includes(existing.status);
+  // GET /plugins/:id/tools — list plugin tools
+  app.get("/plugins/:id/tools", async (c) => {
+    const id = c.req.param("id") as string;
+    const db = getSqlite();
 
-    return c.json({
-        pluginId: existing.id,
-        pluginKey: existing.plugin_key,
-        status: existing.status,
-        healthy: isHealthy,
-        lastError: existing.last_error,
-        updatedAt: existing.updated_at,
-      });
+    try {
+      const tools = await pluginRegistryService.listPluginTools(db, id);
+      return c.json(tools);
+    } catch (error) {
+      return pluginError(c, error);
+    }
   });
 
   // GET /plugins/:id/config — get config
@@ -214,27 +166,31 @@ export function pluginRoutes() {
     const id = c.req.param("id") as string;
     const db = getSqlite();
 
-    const existing = db
-      .prepare("SELECT id FROM plugins WHERE id = ? OR plugin_key = ?")
-      .get(id, id) as any;
-    if (!existing) {
+    const plugin = pluginRegistryService.getPlugin(db, id);
+    if (!plugin) {
       return httpError(c, 404, "NOT_FOUND", "Plugin not found");
     }
 
-    const config = db
-      .prepare("SELECT * FROM plugin_configs WHERE plugin_id = ?")
-      .get(existing.id) as any;
+    const columns = pluginConfigColumns(db);
+    const config = columns.has("config_json")
+      ? db
+          .prepare("SELECT * FROM plugin_configs WHERE plugin_id = ?")
+          .get(plugin.id) as any
+      : db
+          .prepare("SELECT * FROM plugin_configs WHERE plugin_id = ? AND key = ?")
+          .get(plugin.id, "default") as any;
 
     if (!config) {
-      return c.json({ pluginId: existing.id, config: {} });
+      return c.json({ pluginId: plugin.id, config: {} });
     }
 
+    const configValue = columns.has("config_json") ? config.config_json : config.value;
     return c.json({
-        pluginId: existing.id,
-        config: typeof config.config_json === "string"
-          ? JSON.parse(config.config_json)
-          : config.config_json ?? {},
-        lastError: config.last_error,
+        pluginId: plugin.id,
+        config: typeof configValue === "string"
+          ? JSON.parse(configValue)
+          : configValue ?? {},
+        lastError: config.last_error ?? null,
         updatedAt: config.updated_at,
       });
   });
@@ -245,32 +201,47 @@ export function pluginRoutes() {
     const body = await c.req.json();
     const db = getSqlite();
 
-    const existing = db
-      .prepare("SELECT id FROM plugins WHERE id = ? OR plugin_key = ?")
-      .get(id, id) as any;
-    if (!existing) {
+    const plugin = pluginRegistryService.getPlugin(db, id);
+    if (!plugin) {
       return httpError(c, 404, "NOT_FOUND", "Plugin not found");
     }
 
     const now = nowEpoch();
     const configJson = JSON.stringify(body.config ?? body);
+    const columns = pluginConfigColumns(db);
 
-    const existingConfig = db
-      .prepare("SELECT id FROM plugin_configs WHERE plugin_id = ?")
-      .get(existing.id);
+    const existingConfig = columns.has("config_json")
+      ? db
+          .prepare("SELECT id FROM plugin_configs WHERE plugin_id = ?")
+          .get(plugin.id)
+      : db
+          .prepare("SELECT id FROM plugin_configs WHERE plugin_id = ? AND key = ?")
+          .get(plugin.id, "default");
 
     if (existingConfig) {
-      db.prepare(
-        "UPDATE plugin_configs SET config_json = ?, last_error = NULL, updated_at = ? WHERE plugin_id = ?"
-      ).run(configJson, now, existing.id);
+      if (columns.has("config_json")) {
+        db.prepare(
+          "UPDATE plugin_configs SET config_json = ?, last_error = NULL, updated_at = ? WHERE plugin_id = ?"
+        ).run(configJson, now, plugin.id);
+      } else {
+        db.prepare(
+          "UPDATE plugin_configs SET value = ?, updated_at = ? WHERE plugin_id = ? AND key = ?"
+        ).run(configJson, now, plugin.id, "default");
+      }
     } else {
-      db.prepare(
-        "INSERT INTO plugin_configs (id, plugin_id, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)"
-      ).run(randomUUID(), existing.id, configJson, now, now);
+      if (columns.has("config_json")) {
+        db.prepare(
+          "INSERT INTO plugin_configs (id, plugin_id, config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)"
+        ).run(randomUUID(), plugin.id, configJson, now, now);
+      } else {
+        db.prepare(
+          "INSERT INTO plugin_configs (id, plugin_id, key, value, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+        ).run(randomUUID(), plugin.id, "default", configJson, now, now);
+      }
     }
 
     return c.json({
-        pluginId: existing.id,
+        pluginId: plugin.id,
         config: body.config ?? body,
         updatedAt: now,
       });

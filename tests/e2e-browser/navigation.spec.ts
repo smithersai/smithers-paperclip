@@ -1,8 +1,11 @@
 import { expect, test } from "@playwright/test";
 import {
-  createCompanyOnly,
+  appSidebar,
+  createCompanyViaApi,
   createIssueThroughUi,
   escapeRegExp,
+  expectDashboardRenders,
+  expectReactAppLoaded,
   gotoCompanyPage,
   resetBrowserState,
   uniqueName,
@@ -13,15 +16,16 @@ test.describe("browser navigation", () => {
     await resetBrowserState(page);
   });
 
-  test("uses sidebar navigation, company rail switching, and breadcrumbs", async ({ page }) => {
-    const firstCompany = await createCompanyOnly(page, uniqueName("Alpha Browser Nav Co"));
-    const secondCompany = await createCompanyOnly(page, uniqueName("Beta Browser Nav Co"));
+  test("uses sidebar navigation, company rail switching, and breadcrumbs", async ({ page, request }) => {
+    const firstCompany = await createCompanyViaApi(request, uniqueName("Alpha Browser Nav Co"));
+    const secondCompany = await createCompanyViaApi(request, uniqueName("Beta Browser Nav Co"));
 
     await gotoCompanyPage(page, secondCompany, "dashboard");
-    await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
-    await expect(page.locator("aside")).toContainText(secondCompany.name);
+    await expectReactAppLoaded(page);
+    await expectDashboardRenders(page);
+    await expect(appSidebar(page)).toContainText(secondCompany.name);
 
-    await page.getByRole("link", { name: "Issues" }).click();
+    await appSidebar(page).getByRole("link", { name: "Issues" }).click();
     await expect(page).toHaveURL(new RegExp(`/${secondCompany.issuePrefix}/issues$`));
     await expect(page.getByRole("heading", { name: "Issues", exact: true })).toBeVisible();
 
@@ -31,14 +35,14 @@ test.describe("browser navigation", () => {
     await expect(page.getByRole("link", { name: "Issues" })).toBeVisible();
     await expect(page.getByText(issueTitle).first()).toBeVisible();
 
-    await page.getByRole("link", { name: "Issues" }).click();
+    await page.getByLabel("breadcrumb").getByRole("link", { name: "Issues" }).click();
     await expect(page.getByRole("heading", { name: "Issues", exact: true })).toBeVisible();
 
     // The mounted company switcher is the left company rail. It should switch
     // company context and navigate to the remembered page for that company.
     await page.locator(`a[href="/${firstCompany.issuePrefix}/dashboard"]`).click();
     await expect(page).toHaveURL(new RegExp(`/${firstCompany.issuePrefix}/dashboard$`));
-    await expect(page.locator("aside")).toContainText(firstCompany.name);
+    await expect(appSidebar(page)).toContainText(firstCompany.name);
     await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
 
     await page.getByRole("link", { name: "Dashboard" }).click();

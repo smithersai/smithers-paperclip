@@ -12,7 +12,7 @@ test.describe.serial("Documents and Work Products", () => {
       data: { name: "Doc Co" },
     });
     expect(companyRes.status()).toBe(201);
-    companyId = (await companyRes.json()).data.id;
+    companyId = (await companyRes.json()).id;
 
     const issueRes = await request.post(
       `/api/companies/${companyId}/issues`,
@@ -21,7 +21,7 @@ test.describe.serial("Documents and Work Products", () => {
       }
     );
     expect(issueRes.status()).toBe(201);
-    issueId = (await issueRes.json()).data.id;
+    issueId = (await issueRes.json()).id;
   });
 
   test("create a document with key 'plan'", async ({ request }) => {
@@ -125,7 +125,7 @@ test.describe.serial("Documents and Work Products", () => {
     expect(res.ok()).toBeTruthy();
     const body = await res.json();
     expect(body.length).toBe(1);
-    expect(body.data[0].key).toBe("plan");
+    expect(body[0].key).toBe("plan");
   });
 
   test("create a work product", async ({ request }) => {

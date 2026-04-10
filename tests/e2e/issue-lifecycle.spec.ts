@@ -15,8 +15,8 @@ test.describe.serial("Issue Lifecycle", () => {
     });
     expect(companyRes.status()).toBe(201);
     const companyBody = await companyRes.json();
-    companyId = companyBody.data.id;
-    issuePrefix = companyBody.data.issuePrefix;
+    companyId = companyBody.id;
+    issuePrefix = companyBody.issuePrefix;
 
     const agentRes = await request.post(
       `/api/companies/${companyId}/agents`,
@@ -25,7 +25,7 @@ test.describe.serial("Issue Lifecycle", () => {
       }
     );
     expect(agentRes.status()).toBe(201);
-    agentId = (await agentRes.json()).data.id;
+    agentId = (await agentRes.json()).id;
   });
 
   test("create an issue with title, description, priority", async ({

@@ -128,7 +128,7 @@ test.describe.serial("Company Lifecycle", () => {
     expect(body.bootstrapStatus).toBe("ready");
 
     // Clean up
-    const cid = (await create.json()).data.id;
+    const cid = (await create.json()).id;
     await request.delete(`/api/companies/${cid}`);
   });
 });

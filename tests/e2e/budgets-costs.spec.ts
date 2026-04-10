@@ -10,7 +10,7 @@ test.describe.serial("Budgets and Costs", () => {
       data: { name: "Budget Co" },
     });
     expect(companyRes.status()).toBe(201);
-    companyId = (await companyRes.json()).data.id;
+    companyId = (await companyRes.json()).id;
 
     const agentRes = await request.post(
       `/api/companies/${companyId}/agents`,
@@ -19,7 +19,7 @@ test.describe.serial("Budgets and Costs", () => {
       }
     );
     expect(agentRes.status()).toBe(201);
-    agentId = (await agentRes.json()).data.id;
+    agentId = (await agentRes.json()).id;
   });
 
   test("create a budget policy: company scope, hard stop at 1000 cents", async ({
@@ -63,7 +63,7 @@ test.describe.serial("Budgets and Costs", () => {
     );
     expect(res.ok()).toBeTruthy();
     const body = await res.json();
-    expect(body.data).toEqual([]);
+    expect(body).toEqual([]);
   });
 
   test("get cost summary - should be zero", async ({ request }) => {
@@ -82,7 +82,7 @@ test.describe.serial("Budgets and Costs", () => {
     );
     expect(res.ok()).toBeTruthy();
     const body = await res.json();
-    expect(body.data).toEqual([]);
+    expect(body).toEqual([]);
   });
 
   test("get costs by model - should be empty", async ({ request }) => {
@@ -91,7 +91,7 @@ test.describe.serial("Budgets and Costs", () => {
     );
     expect(res.ok()).toBeTruthy();
     const body = await res.json();
-    expect(body.data).toEqual([]);
+    expect(body).toEqual([]);
   });
 
   test("get cost events - should be empty", async ({ request }) => {
@@ -100,7 +100,7 @@ test.describe.serial("Budgets and Costs", () => {
     );
     expect(res.ok()).toBeTruthy();
     const body = await res.json();
-    expect(body.data).toEqual([]);
+    expect(body).toEqual([]);
   });
 
   test("update budget policy amount", async ({ request }) => {

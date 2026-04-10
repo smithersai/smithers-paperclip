@@ -13,7 +13,7 @@ test.describe.serial("Routines", () => {
       data: { name: "Routine Co" },
     });
     expect(companyRes.status()).toBe(201);
-    companyId = (await companyRes.json()).data.id;
+    companyId = (await companyRes.json()).id;
 
     const agentRes = await request.post(
       `/api/companies/${companyId}/agents`,
@@ -22,7 +22,7 @@ test.describe.serial("Routines", () => {
       }
     );
     expect(agentRes.status()).toBe(201);
-    agentId = (await agentRes.json()).data.id;
+    agentId = (await agentRes.json()).id;
   });
 
   test("create a routine with schedule trigger", async ({ request }) => {
@@ -225,7 +225,7 @@ test.describe.serial("Routines", () => {
       `/api/companies/${companyId}/routines`,
       { data: { title: "Temp Routine" } }
     );
-    const tempRoutineId = (await routineRes.json()).data.id;
+    const tempRoutineId = (await routineRes.json()).id;
 
     const res = await request.post(
       `/api/companies/${companyId}/routines/${tempRoutineId}/triggers`,

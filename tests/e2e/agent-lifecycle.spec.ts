@@ -11,7 +11,7 @@ test.describe.serial("Agent Lifecycle", () => {
       data: { name: "Agent Test Co" },
     });
     expect(res.status()).toBe(201);
-    companyId = (await res.json()).data.id;
+    companyId = (await res.json()).id;
   });
 
   test("create CEO agent with claude_local runtime", async ({ request }) => {

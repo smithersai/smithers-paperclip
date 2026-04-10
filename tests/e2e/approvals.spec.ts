@@ -9,7 +9,7 @@ test.describe.serial("Approvals", () => {
       data: { name: "Approvals Co" },
     });
     expect(res.status()).toBe(201);
-    companyId = (await res.json()).data.id;
+    companyId = (await res.json()).id;
   });
 
   test("create a hire_agent approval", async ({ request }) => {
@@ -81,7 +81,7 @@ test.describe.serial("Approvals", () => {
     expect(res.ok()).toBeTruthy();
     const body = await res.json();
     expect(body.length).toBeGreaterThanOrEqual(1);
-    expect(body.data[0].body).toBe(
+    expect(body[0].body).toBe(
       "Looks good, but can we clarify the budget?"
     );
   });

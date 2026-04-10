@@ -12,7 +12,7 @@ test.describe.serial("Goals and Projects", () => {
       data: { name: "Goals Projects Co" },
     });
     expect(res.status()).toBe(201);
-    companyId = (await res.json()).data.id;
+    companyId = (await res.json()).id;
   });
 
   test("create a company-level goal", async ({ request }) => {

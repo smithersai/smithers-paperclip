@@ -173,6 +173,8 @@ test.describe.serial("Routines", () => {
   });
 
   test("delete webhook trigger", async ({ request }) => {
+    await ensureWebhookTrigger(request);
+
     const res = await request.delete(
       `/api/companies/${companyId}/routines/${routineId}/triggers/${webhookTrigId}`
     );
@@ -241,4 +243,44 @@ test.describe.serial("Routines", () => {
     const res = await request.delete(`/api/companies/${companyId}`);
     expect(res.ok()).toBeTruthy();
   });
+
+  async function ensureWebhookTrigger(request: any) {
+    if (companyId && routineId && webhookTrigId) return;
+
+    if (!companyId) {
+      const companyRes = await request.post("/api/companies", {
+        data: { name: "Routine Co" },
+      });
+      expect(companyRes.status()).toBe(201);
+      companyId = (await companyRes.json()).id;
+    }
+
+    if (!agentId) {
+      const agentRes = await request.post(`/api/companies/${companyId}/agents`, {
+        data: { name: "Standup Bot", runtimeType: "claude_local" },
+      });
+      expect(agentRes.status()).toBe(201);
+      agentId = (await agentRes.json()).id;
+    }
+
+    if (!routineId) {
+      const routineRes = await request.post(`/api/companies/${companyId}/routines`, {
+        data: {
+          title: "Daily Standup",
+          description: "Runs every morning at 9am",
+          assigneeId: agentId,
+          priority: "medium",
+        },
+      });
+      expect(routineRes.status()).toBe(201);
+      routineId = (await routineRes.json()).id;
+    }
+
+    const triggerRes = await request.post(
+      `/api/companies/${companyId}/routines/${routineId}/triggers`,
+      { data: { type: "webhook" } }
+    );
+    expect(triggerRes.status()).toBe(201);
+    webhookTrigId = (await triggerRes.json()).id;
+  }
 });

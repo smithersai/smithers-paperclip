@@ -823,16 +823,25 @@ async function invokeHeartbeat(
 
   try {
     await invokeWorkflowRun(config, {
-      workflow: "agent.heartbeat",
+      workflow: "paperclip.unified",
       runId,
       input: {
-        companyId: agent.company_id,
-        agentId: agent.id,
-        issueId,
-        source,
-        triggerDetail: body.triggerDetail ?? "manual",
-        reason: body.reason ?? "Manual heartbeat",
-        wakeupRequestId: body.wakeupRequestId ?? null,
+        route: "agent.heartbeat",
+        trigger: {
+          kind: source === "timer" ? "timer" : source === "assignment" ? "assignment" : "manual",
+          source,
+          detail: body.triggerDetail ?? "manual",
+          idempotencyKey: body.wakeupRequestId ?? null,
+        },
+        payload: {
+          companyId: agent.company_id,
+          agentId: agent.id,
+          issueId,
+          source,
+          triggerDetail: body.triggerDetail ?? "manual",
+          reason: body.reason ?? "Manual heartbeat",
+          wakeupRequestId: body.wakeupRequestId ?? null,
+        },
       },
     });
   } catch (error) {

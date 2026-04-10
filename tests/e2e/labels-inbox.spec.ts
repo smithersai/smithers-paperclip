@@ -113,6 +113,8 @@ test.describe.serial("Labels and Inbox", () => {
   });
 
   test("remove label from issue", async ({ request }) => {
+    await ensureAssignedLabel(request);
+
     const res = await request.delete(
       `/api/companies/${companyId}/issues/${issueId}/labels/${labelId1}`
     );
@@ -265,4 +267,38 @@ test.describe.serial("Labels and Inbox", () => {
     const res = await request.delete(`/api/companies/${companyId}`);
     expect(res.ok()).toBeTruthy();
   });
+
+  async function ensureAssignedLabel(request: any) {
+    if (companyId && issueId && labelId1) return;
+
+    if (!companyId) {
+      const companyRes = await request.post("/api/companies", {
+        data: { name: "Label Inbox Co" },
+      });
+      expect(companyRes.status()).toBe(201);
+      companyId = (await companyRes.json()).id;
+    }
+
+    if (!issueId) {
+      const issueRes = await request.post(`/api/companies/${companyId}/issues`, {
+        data: { title: "Label test issue", priority: "medium" },
+      });
+      expect(issueRes.status()).toBe(201);
+      issueId = (await issueRes.json()).id;
+    }
+
+    if (!labelId1) {
+      const labelRes = await request.post(`/api/companies/${companyId}/labels`, {
+        data: { name: "bug", color: "#FF0000" },
+      });
+      expect(labelRes.status()).toBe(201);
+      labelId1 = (await labelRes.json()).id;
+    }
+
+    const assignRes = await request.post(
+      `/api/companies/${companyId}/issues/${issueId}/labels`,
+      { data: { labelId: labelId1 } }
+    );
+    expect([201, 409]).toContain(assignRes.status());
+  }
 });

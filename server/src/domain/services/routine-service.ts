@@ -1114,7 +1114,7 @@ async syncGatewayCronForTrigger(triggerId: string) {
 
     try {
       await gatewayRpc("cron.add", {
-        workflow: "routine.scheduler-tick",
+        workflow: "paperclip.unified",
         pattern: trigger.cron_expression,
         cronId,
         enabled: true,

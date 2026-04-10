@@ -13,6 +13,42 @@ export const {
   Workflow, Task, Sequence, Parallel, Loop, Branch,
   smithers, outputs,
 } = createSmithers({
+  workflowRoute: z.object({
+    name: z.enum([
+      "agent.heartbeat",
+      "issue.create",
+      "issue.update",
+      "issue.checkout",
+      "issue.executionPolicy",
+      "agent.create",
+      "company.create",
+      "routine.dispatch",
+      "routine.schedulerTick",
+      "approval.bridge",
+      "approval.decide",
+      "budget.evaluate",
+      "company.export",
+      "company.importPreview",
+      "company.importApply",
+    ]),
+    triggerKind: z.enum([
+      "timer",
+      "assignment",
+      "webhook",
+      "manual",
+      "cron",
+      "api",
+      "cost_event",
+      "approval",
+      "signal",
+      "system",
+    ]),
+    source: z.string().nullable(),
+    detail: z.string().nullable(),
+    idempotencyKey: z.string().nullable(),
+    payload: z.record(z.unknown()),
+  }),
+
   // Heartbeat workflow outputs
   preflight: z.object({
     blocked: z.boolean(),
@@ -45,11 +81,30 @@ export const {
     error: z.string().nullable(),
   }),
 
+  entityResult: z.object({
+    status: z.enum(["succeeded", "failed", "cancelled"]),
+    entityType: z.string(),
+    entityId: z.string().nullable(),
+    summary: z.string().optional(),
+    data: z.string(),
+    error: z.string().nullable(),
+  }),
+
   // Approval workflow outputs
   approvalDecision: z.object({
     approved: z.boolean(),
     note: z.string().nullable(),
     decidedBy: z.string().nullable(),
+    decidedAt: z.string().nullable().optional(),
+  }),
+
+  executionDecision: z.object({
+    outcome: z.enum(["approved", "changes_requested"]),
+    note: z.string(),
+    actorType: z.string().nullable(),
+    actorId: z.string().nullable(),
+    actorAgentId: z.string().nullable(),
+    actorUserId: z.string().nullable(),
   }),
 
   // Routine dispatch outputs
@@ -80,6 +135,12 @@ export const {
     valid: z.boolean(),
     warnings: z.array(z.string()),
     entityCounts: z.record(z.number()),
+  }),
+  companyImportApply: z.object({
+    valid: z.boolean(),
+    companyId: z.string().nullable(),
+    summary: z.string(),
+    data: z.string(),
   }),
 }, {
   dbPath: smithersDbPath,

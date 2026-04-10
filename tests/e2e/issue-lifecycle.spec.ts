@@ -143,6 +143,8 @@ test.describe.serial("Issue Lifecycle", () => {
   });
 
   test("checkout issue (assign to agent)", async ({ request }) => {
+    await ensureCheckoutReadyIssue(request);
+
     const res = await request.post(
       `/api/companies/${companyId}/issues/${issueId1}/checkout`,
       {
@@ -256,4 +258,47 @@ test.describe.serial("Issue Lifecycle", () => {
     const res = await request.delete(`/api/companies/${companyId}`);
     expect(res.ok()).toBeTruthy();
   });
+
+  async function ensureCheckoutReadyIssue(request: any) {
+    if (!companyId) {
+      const companyRes = await request.post("/api/companies", {
+        data: { name: "Issue Test Co" },
+      });
+      expect(companyRes.status()).toBe(201);
+      const companyBody = await companyRes.json();
+      companyId = companyBody.id;
+      issuePrefix = companyBody.issuePrefix;
+    }
+
+    if (!agentId) {
+      const agentRes = await request.post(`/api/companies/${companyId}/agents`, {
+        data: { name: "Worker Agent", runtimeType: "claude_local" },
+      });
+      expect(agentRes.status()).toBe(201);
+      agentId = (await agentRes.json()).id;
+    }
+
+    if (!issueId1) {
+      const issueRes = await request.post(`/api/companies/${companyId}/issues`, {
+        data: {
+          title: "Design the API schema",
+          description: "We need a solid REST API",
+          priority: "high",
+        },
+      });
+      expect(issueRes.status()).toBe(201);
+      issueId1 = (await issueRes.json()).id;
+    }
+
+    const issueRes = await request.get(`/api/companies/${companyId}/issues/${issueId1}`);
+    expect(issueRes.ok()).toBeTruthy();
+    const issue = await issueRes.json();
+    if (issue.status === "backlog") {
+      const updateRes = await request.patch(
+        `/api/companies/${companyId}/issues/${issueId1}`,
+        { data: { status: "todo" } }
+      );
+      expect(updateRes.ok()).toBeTruthy();
+    }
+  }
 });

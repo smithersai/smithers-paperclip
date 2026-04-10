@@ -295,19 +295,15 @@ export function issueRoutes() {
         } else {
           await gatewayRpc("signals.send", {
             runId: workflowRunId,
-            signalName: "issue.execution-decision",
+            signalName: `policy.review-decision-${state.currentStageId}`,
             correlationId: `${id}:${state.currentStageId}`,
             data: {
-              status: outcome === "approved" ? "succeeded" : "failed",
-              summary: JSON.stringify({
-                note,
-                actorType: body.actorType ?? actor.type,
-                actorId: body.actorId ?? actor.id ?? null,
-                actorAgentId: body.actorAgentId ?? actor.agentId ?? null,
-                actorUserId: body.actorUserId ?? null,
-              }),
-              costCents: 0,
-              error: outcome === "approved" ? null : "changes_requested",
+              outcome,
+              note,
+              actorType: body.actorType ?? actor.type,
+              actorId: body.actorId ?? actor.id ?? null,
+              actorAgentId: body.actorAgentId ?? actor.agentId ?? null,
+              actorUserId: body.actorUserId ?? null,
             },
           });
         }
@@ -864,15 +860,23 @@ async function startIssueExecutionWorkflow(
 
   try {
     await invokeWorkflowRun(resolveConfig(), {
-      workflow: "issue.execution-policy",
+      workflow: "paperclip.unified",
       runId,
       input: {
-        companyId,
-        issueId,
-        actorType: workflowActor.actorType,
-        actorId: workflowActor.actorId,
-        actorAgentId: workflowActor.agentId,
-        actorUserId: workflowActor.userId,
+        route: "issue.executionPolicy",
+        trigger: {
+          kind: "manual",
+          source: "issue",
+          detail: "execution-policy",
+        },
+        payload: {
+          companyId,
+          issueId,
+          actorType: workflowActor.actorType,
+          actorId: workflowActor.actorId,
+          actorAgentId: workflowActor.agentId,
+          actorUserId: workflowActor.userId,
+        },
       },
     });
   } catch (error) {

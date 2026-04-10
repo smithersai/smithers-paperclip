@@ -169,6 +169,9 @@ export function goalRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Goal not found");
     }
 
+    db.prepare("UPDATE issues SET goal_id = NULL WHERE goal_id = ?").run(id);
+    db.prepare("UPDATE routines SET goal_id = NULL WHERE goal_id = ?").run(id);
+    db.prepare("DELETE FROM project_goals WHERE goal_id = ?").run(id);
     db.prepare("DELETE FROM goals WHERE id = ?").run(id);
     return c.json({ data: { id, deleted: true } });
   });

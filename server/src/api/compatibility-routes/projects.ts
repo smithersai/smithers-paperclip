@@ -192,6 +192,11 @@ export function projectRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Project not found");
     }
 
+    // Nullify references in issues before deleting
+    db.prepare("UPDATE issues SET project_id = NULL WHERE project_id = ?").run(id);
+    db.prepare("UPDATE routines SET project_id = NULL WHERE project_id = ?").run(id);
+    db.prepare("DELETE FROM project_workspaces WHERE project_id = ?").run(id);
+    db.prepare("DELETE FROM project_goals WHERE project_id = ?").run(id);
     db.prepare("DELETE FROM projects WHERE id = ?").run(id);
     return c.json({ data: { id, deleted: true } });
   });

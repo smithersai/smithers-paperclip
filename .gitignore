@@ -28,6 +28,12 @@ server/src/**/*.d.ts.map
 # Playwright
 tests/e2e/test-results/
 tests/e2e/playwright-report/
+playwright-report/
+test-results/
+
+# Test instance data
+.paperclip-test/
+server/.paperclip-test/
 
 .claude/worktrees/
 .paperclip/

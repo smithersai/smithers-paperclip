@@ -14,10 +14,13 @@
     "typecheck": "pnpm -r typecheck",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:e2e": "rm -rf server/.paperclip-test && playwright test",
+    "test:e2e:headed": "rm -rf server/.paperclip-test && playwright test --headed",
     "lint": "echo 'TODO: add linter'",
-    "clean": "pnpm -r clean"
+    "clean": "pnpm -r clean && rm -rf server/.paperclip-test"
   },
   "devDependencies": {
+    "@playwright/test": "^1.59.1",
     "typescript": "^5.7.3",
     "vitest": "^3.0.5"
   }

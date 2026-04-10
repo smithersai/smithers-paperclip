@@ -17,23 +17,23 @@ export function authRoutes() {
     const actor = c.get("actor") as Actor;
 
     if (!actor || actor.type === "none") {
-      return c.json({ data: { authenticated: false, user: null } });
+      return c.json(null, 401);
     }
 
     const db = getSqlite();
 
     if (actor.type === "board" && actor.id === "__local_board__") {
       return c.json({
-        data: {
-          authenticated: true,
-          user: {
-            id: "__local_board__",
-            email: "local@localhost",
-            name: "Local Board",
-            isInstanceAdmin: true,
-          },
-          companyIds: actor.companyIds,
+        session: {
+          id: "__local_session__",
+          userId: "__local_board__",
         },
+        user: {
+          id: "__local_board__",
+          email: "local@localhost",
+          name: "Local Board",
+        },
+        companyIds: actor.companyIds,
       });
     }
 
@@ -42,22 +42,26 @@ export function authRoutes() {
         .prepare("SELECT id, email, name, is_instance_admin FROM users WHERE id = ?")
         .get(actor.id) as any;
       if (user) {
+        const session = db
+          .prepare("SELECT id, user_id FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1")
+          .get(actor.id) as { id: string; user_id: string } | undefined;
+
         return c.json({
-          data: {
-            authenticated: true,
-            user: {
-              id: user.id,
-              email: user.email,
-              name: user.name,
-              isInstanceAdmin: !!user.is_instance_admin,
-            },
-            companyIds: actor.companyIds,
+          session: {
+            id: session?.id ?? actor.id,
+            userId: session?.user_id ?? user.id,
           },
+          user: {
+            id: user.id,
+            email: user.email,
+            name: user.name,
+          },
+          companyIds: actor.companyIds,
         });
       }
     }
 
-    return c.json({ data: { authenticated: false, user: null } });
+    return c.json(null, 401);
   });
 
   // POST /auth/sign-in/email — sign in

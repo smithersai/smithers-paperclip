@@ -544,8 +544,14 @@ async function invokeHeartbeat(
   routeCompanyId?: string,
 ) {
   const id = c.req.param("id");
+  if (!id) {
+    return httpError(c, 400, "VALIDATION", "Agent id is required");
+  }
   const body = await c.req.json().catch(() => ({})) as Record<string, any>;
-  const requestedCompanyId = routeCompanyId || c.req.query("companyId") || body.companyId;
+  const requestedCompanyId =
+    routeCompanyId ||
+    c.req.query("companyId") ||
+    (typeof body.companyId === "string" ? body.companyId : undefined);
   const db = getSqlite();
   const agent = resolveAgent(db, id, requestedCompanyId);
 

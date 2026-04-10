@@ -38,6 +38,7 @@ export async function invokeWorkflowRun(
     method: "POST",
     headers: {
       "Authorization": `Bearer ${INTERNAL_GATEWAY_TOKEN}`,
+      "Connection": "close",
       "Content-Type": "application/json",
     },
     body: JSON.stringify({

@@ -20,7 +20,7 @@ export async function main() {
   const workspace = mkdtempSync(join(tmpdir(), "smithers-heartbeat-"));
   process.chdir(workspace);
 
-  let gateway: { close: () => Promise<void> } | null = null;
+  let gateway: { listen: (options: { port: number }) => Promise<unknown>; close: () => Promise<void> } | null = null;
   let apiServer: ReturnType<typeof Bun.serve> | null = null;
 
   try {
@@ -48,7 +48,7 @@ export async function main() {
       },
       logDir: null,
       rootDir: workspace,
-      onProgress: (event) => directEvents.push(event),
+      onProgress: (event: SmithersEvent) => directEvents.push(event),
     });
 
     assert(directResult.status === "finished", `Direct workflow status was ${directResult.status}`);
@@ -67,8 +67,9 @@ export async function main() {
     };
 
     const { createWorkflowGateway, gatewayPortForConfig } = await import("../gateway.js");
-    gateway = createWorkflowGateway();
-    await gateway.listen({ port: gatewayPortForConfig(config) });
+    const workflowGateway = createWorkflowGateway();
+    gateway = workflowGateway;
+    await workflowGateway.listen({ port: gatewayPortForConfig(config) });
 
     const { createApiApp } = await import("../../api/app.js");
     const root = new Hono();
@@ -118,7 +119,12 @@ export async function main() {
     console.log("heartbeat invoke API run: ok");
   } finally {
     apiServer?.stop(true);
-    await gateway?.close();
+    if (gateway) {
+      await Promise.race([
+        gateway.close(),
+        new Promise((resolve) => setTimeout(resolve, 1_000)),
+      ]);
+    }
     closeDatabase();
     process.chdir(originalCwd);
     rmSync(workspace, { recursive: true, force: true });
@@ -255,8 +261,10 @@ function assert(condition: unknown, message: string): asserts condition {
 }
 
 if (import.meta.main) {
-  main().catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
+  main()
+    .then(() => process.exit(0))
+    .catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });
 }

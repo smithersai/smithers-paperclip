@@ -16,7 +16,7 @@ type HeartbeatInput = {
   wakeupRequestId?: string | null;
 };
 
-export default smithers((ctx) => {
+export default smithers((ctx: any) => {
   const input = ctx.input as HeartbeatInput;
   const preflight = ctx.outputMaybe(outputs.preflight, { nodeId: "preflight" });
   const checkout = ctx.outputMaybe(outputs.checkout, { nodeId: "checkout" });
@@ -33,7 +33,7 @@ export default smithers((ctx) => {
         try={
           <Sequence>
             {/* Step 1: Preflight — verify agent status, budget, concurrency */}
-            <Task id="preflight" output={outputs.preflight}>
+            <Task key="preflight" id="preflight" output={outputs.preflight}>
               {() => {
                 const db = getSqlite();
                 const agent = db.prepare("SELECT * FROM agents WHERE id = ? AND company_id = ?").get(input.agentId, input.companyId) as any;
@@ -109,7 +109,7 @@ export default smithers((ctx) => {
 
             {/* Step 2: Issue checkout (only if not blocked and issue specified) */}
             {preflight && !preflight.blocked && preflight.issueId ? (
-              <Task id="checkout" output={outputs.checkout}>
+              <Task key="checkout" id="checkout" output={outputs.checkout}>
                 {() => {
                   const db = getSqlite();
                   const now = Math.floor(Date.now() / 1000);
@@ -133,6 +133,7 @@ export default smithers((ctx) => {
             {/* Step 3: Execute agent */}
             {shouldExecute ? (
               <Task
+                key="execute"
                 id="execute"
                 output={outputs.execution}
                 agent={fromAgentRecord({
@@ -148,7 +149,7 @@ export default smithers((ctx) => {
 
             {/* Step 4: Post-process — record costs, update state */}
             {shouldFinalizeWithoutExecution ? (
-              <Task id="postprocess" output={outputs.runResult}>
+              <Task key="postprocess-blocked" id="postprocess" output={outputs.runResult}>
                 {() => {
                   const db = getSqlite();
                   const now = Math.floor(Date.now() / 1000);
@@ -180,7 +181,7 @@ export default smithers((ctx) => {
                 }}
               </Task>
             ) : execution ? (
-              <Task id="postprocess" output={outputs.runResult}>
+              <Task key="postprocess" id="postprocess" output={outputs.runResult}>
                 {() => {
                   const db = getSqlite();
                   const now = Math.floor(Date.now() / 1000);
@@ -225,7 +226,7 @@ export default smithers((ctx) => {
             ) : null}
           </Sequence>
         }
-        catch={(error) => (
+        catch={(error: any) => (
           <Task id="handle-error" output={outputs.runResult}>
             {() => {
               // Ensure agent returns to active on failure

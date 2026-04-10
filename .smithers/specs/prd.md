@@ -12,6 +12,12 @@ The product is a control plane for autonomous AI companies. A user creates one o
 
 The product is not a general chat application and not an agent framework. Agents can run through many runtimes, but the product owns the company model, governance model, work model, observability model, and safety controls.
 
+### 1.1 Product Compatibility Requirement
+
+The clone should preserve Paperclip's user-visible behavior wherever these requirements describe the same workflow. Existing Paperclip navigation concepts, onboarding flow, dashboards, issue detail views, comment timelines, run transcripts, approvals, inbox, org chart, settings, and company administration surfaces are product compatibility targets.
+
+Compatibility does not require preserving Paperclip's internal server modules, adapter abstractions, persistence layout, queue implementation, or route implementation strategy. Product behavior is authoritative; implementation details are replaceable.
+
 The product must answer these questions at a glance:
 
 - What companies exist in this instance?
@@ -32,11 +38,11 @@ The product must answer these questions at a glance:
 3. Make agent autonomy visible and governable instead of opaque.
 4. Support local-first operation with low setup friction.
 5. Support authenticated private/public deployment without changing the product model.
-6. Support multiple agent runtimes through adapter configuration.
+6. Support multiple agent runtimes through agent runtime configuration.
 7. Enforce budget hard stops before hidden token spend continues.
 8. Preserve a durable audit trail for all important mutations and execution events.
 9. Make agent output first-class: documents, attachments, work products, branches, commits, pull requests, preview URLs, and runtime services.
-10. Keep extensions additive. Plugins and external adapters may add surfaces, tools, jobs, and connectors, but core governance invariants remain owned by the product.
+10. Keep extensions additive. Plugins and external runtimes may add surfaces, tools, jobs, and connectors, but core governance invariants remain owned by the product.
 
 ## 3. Non-Goals
 
@@ -70,7 +76,7 @@ An installed extension with declared capabilities. Plugins may add tools, jobs, 
 
 ### External Service
 
-An outside system that interacts through webhooks, HTTP adapters, storage providers, secret providers, or plugin integrations.
+An outside system that interacts through webhooks, HTTP runtime connectors, storage providers, secret providers, or plugin integrations.
 
 ## 5. Deployment and Access Modes
 
@@ -104,7 +110,7 @@ An instance is one deployment of the product. One instance can contain many comp
 
 - General settings such as log redaction, keyboard shortcuts, feedback data sharing preference, and backup retention.
 - Experimental settings such as isolated execution workspaces and guarded dev-server auto-restart.
-- Adapter manager settings.
+- Runtime manager settings.
 - Plugin manager settings.
 - Auth bootstrap and board claim state.
 - CLI auth state.
@@ -148,7 +154,7 @@ The onboarding flow must:
 1. Create a company.
 2. Define the company mission or goal.
 3. Create at least one agent, usually a CEO.
-4. Configure the agent adapter.
+4. Configure the agent runtime.
 5. Optionally seed starter tasks, projects, skills, instructions, and workspace settings.
 6. Offer a first heartbeat or starter issue so the user sees real agent activity.
 
@@ -169,8 +175,8 @@ Each agent has:
 - Status: active, paused, idle, running, error, pending approval, or terminated.
 - Optional manager through `reportsTo`.
 - Capabilities description.
-- Adapter type.
-- Adapter configuration.
+- Runtime type.
+- Runtime configuration.
 - Runtime configuration.
 - Monthly budget.
 - Current month spend.
@@ -195,7 +201,7 @@ Org behavior:
 Agent lifecycle:
 
 - Create.
-- Update profile, role, manager, capabilities, adapter config, runtime config, budget, and metadata.
+- Update profile, role, manager, capabilities, runtime config, budget, and metadata.
 - Pause with reason.
 - Resume from pause.
 - Terminate irreversibly.
@@ -205,13 +211,13 @@ Agent lifecycle:
 - Reset runtime session state.
 - View and roll back configuration revisions.
 - Manage instruction bundles and editable instruction files.
-- Sync and inspect skills when supported by the adapter.
+- Sync and inspect skills when supported by the runtime.
 
-## 10. Adapter Model
+## 10. Agent Runtime Model
 
-Adapters define how an agent runs.
+Agent runtimes define how an agent runs. This is a product configuration concept, not a requirement to preserve Paperclip's internal adapter implementation.
 
-Built-in adapter types include:
+Built-in runtime types include:
 
 - Claude local.
 - Codex local.
@@ -222,18 +228,18 @@ Built-in adapter types include:
 - OpenClaw gateway.
 - Process.
 - HTTP.
-- Additional external adapters registered through the adapter/plugin manager.
+- Additional external runtimes registered through extension mechanisms when supported.
 
-Adapter behavior:
+Runtime behavior:
 
-- Adapter configuration is stored as structured JSON.
+- Runtime configuration is stored as structured JSON.
 - Runtime configuration is separated from stable identity/configuration where appropriate.
 - Secret values are referenced through secret bindings, not stored inline.
-- Local coding adapters can preserve session state across runs.
-- Adapters can expose models, environment tests, skills, config schemas, UI parsers, quota windows, and session codecs.
-- Process adapters run configured commands.
-- HTTP adapters call external URLs or services.
-- External adapters can be installed, disabled, overridden, reloaded, or removed through the adapter manager.
+- Local coding runtimes can preserve session state across runs.
+- Runtimes can expose models, environment tests, skills, config schemas, UI parsers, quota windows, and session codecs.
+- Process runtimes run configured commands where enabled.
+- HTTP runtimes call external URLs or services where enabled.
+- External runtimes can be installed, disabled, overridden, reloaded, or removed through the extension manager when the deployment supports external runtime extension.
 
 ## 11. Goals
 
@@ -286,7 +292,7 @@ Project workspace behavior:
 - Workspaces track repo URL, refs, default ref, local cwd, setup command, cleanup command, runtime config, visibility, provider metadata, and whether it is primary.
 - A project can start, stop, or manage runtime services tied to a workspace.
 - Environment bindings from a project are merged into agent execution environments with secrets resolved at runtime.
-- Project-level workspace policy controls whether issues use shared workspaces, isolated workspaces, operator branches, adapter defaults, or reuse existing workspaces.
+- Project-level workspace policy controls whether issues use shared workspaces, isolated workspaces, operator branches, runtime defaults, or reuse existing workspaces.
 
 ## 13. Issues
 
@@ -316,7 +322,7 @@ Each issue has:
 - Origin ID and origin run ID.
 - Request depth.
 - Billing code.
-- Assignee adapter overrides.
+- Assignee runtime overrides.
 - Execution policy and execution state.
 - Execution workspace assignment and preference.
 - Started, completed, cancelled, hidden, created, and updated timestamps.
@@ -472,7 +478,7 @@ Heartbeat behavior:
 3. A heartbeat run is queued.
 4. The run becomes active.
 5. The product resolves secrets, project environment, workspace, agent instructions, session state, and issue context.
-6. The adapter is invoked.
+6. The agent runtime is invoked.
 7. Logs and structured events stream while the run executes.
 8. Usage and result data are captured.
 9. Costs are recorded and budgets evaluated.
@@ -487,17 +493,17 @@ Heartbeat constraints:
 - Timer heartbeats respect per-agent heartbeat policy.
 - On-demand wakes respect wake-on-demand policy.
 - Per-agent run concurrency is bounded.
-- Active run cancellation must attempt graceful shutdown before forceful termination when the adapter supports it.
+- Active run cancellation must attempt graceful shutdown before forceful termination when the runtime supports it.
 - Orphaned or detached process runs must be recoverable or marked failed with clear diagnostics.
 
 ## 18. Runtime State and Sessions
 
-Stateful adapters can preserve continuity across runs.
+Stateful runtimes can preserve continuity across runs.
 
 The product tracks:
 
 - Agent runtime state.
-- Adapter type.
+- Runtime type.
 - Session ID.
 - Session display ID.
 - Session parameters.
@@ -623,7 +629,7 @@ Cost views:
 - Finance by biller.
 - Finance by kind.
 - Finance event list.
-- Quota windows where supported by adapters.
+- Quota windows where supported by runtimes.
 
 Budget policies:
 
@@ -712,7 +718,7 @@ Instruction behavior:
 Skill behavior:
 
 - Companies can have skills.
-- Adapters can list and sync skills when supported.
+- Runtimes can list and sync skills when supported.
 - Agents can request and resolve skill keys.
 - Company import/export includes portable skill declarations without leaking local-only paths or secrets.
 
@@ -808,7 +814,7 @@ The product provides CLI support for:
 - Database migration and backup.
 - Auth bootstrap.
 - CLI auth challenges.
-- Plugin and adapter operations where available.
+- Plugin and runtime operations where available.
 - Smoke and release workflows for maintainers.
 
 Local development behavior:
@@ -842,7 +848,7 @@ Local development behavior:
 1. User opens an empty instance.
 2. User starts onboarding.
 3. User creates a company and mission.
-4. User creates a CEO agent and chooses an adapter.
+4. User creates a CEO agent and chooses a runtime.
 5. Product creates default goal, agent, starter issue, and optional instructions.
 6. User invokes the CEO.
 7. Run events stream.
@@ -857,7 +863,7 @@ Local development behavior:
 4. Heartbeat run starts.
 5. Agent checks out the issue.
 6. Product prepares workspace, secrets, context, and session.
-7. Adapter runs the agent.
+7. Runtime runs the agent.
 8. Logs and events stream.
 9. Agent comments, updates work products, and reports cost.
 10. Budget policies are evaluated.
@@ -935,7 +941,7 @@ The product exposes health and status information for:
 - Database connectivity.
 - Storage provider readiness.
 - Secret provider readiness.
-- Adapter diagnostics.
+- Runtime diagnostics.
 - Dev server status when running in development.
 - Plugin worker health.
 
@@ -965,7 +971,7 @@ The clone is product-complete when:
 1. A user can create and switch among multiple companies.
 2. A company can have goals, projects, agents, issues, comments, documents, attachments, work products, budgets, approvals, routines, and activity.
 3. Agents form a strict org tree and can be paused, resumed, terminated, configured, and invoked.
-4. Agent adapters can run local CLI agents, process commands, and HTTP callbacks.
+4. Agent runtimes can run local CLI agents, process commands, and HTTP callbacks.
 5. Assigned issues can be checked out atomically and conflict correctly under concurrent attempts.
 6. Heartbeat runs stream logs/events, persist run state, update sessions, and record costs.
 7. Budget hard stops pause affected scopes and block new invocations.
@@ -973,7 +979,7 @@ The clone is product-complete when:
 9. Routines can create work from schedule, webhook, API, and manual triggers.
 10. Execution workspaces and work products make outputs visible.
 11. Secrets are redacted in all non-runtime surfaces.
-12. The dashboard, inbox, activity, run transcript, costs, approvals, org chart, agent detail, project detail, issue detail, plugin manager, adapter manager, and settings surfaces work from live data.
+12. The dashboard, inbox, activity, run transcript, costs, approvals, org chart, agent detail, project detail, issue detail, plugin manager, runtime manager, and settings surfaces work from live data.
 13. Company import/export supports preview, apply, and portable markdown packages.
 14. Plugins can be installed, configured, disabled, and observed.
 15. The product runs locally with persistent data and supports authenticated deployment mode.

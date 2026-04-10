@@ -1,0 +1,111 @@
+/**
+ * Document domain service.
+ *
+ * Manages keyed markdown documents on issues with append-only
+ * revision history and restore capability.
+ */
+
+import { randomUUID } from "node:crypto";
+import { getSqlite } from "../db/client.js";
+import { toCamel, toCamelArray, nowEpoch } from "./helpers.js";
+
+function db() {
+  return getSqlite();
+}
+
+export const documentService = {
+  list(companyId: string, issueId: string) {
+    const rows = db()
+      .prepare(
+        "SELECT * FROM documents WHERE company_id = ? AND issue_id = ? ORDER BY created_at DESC",
+      )
+      .all(companyId, issueId) as Record<string, any>[];
+    return toCamelArray(rows);
+  },
+
+  getByKey(companyId: string, issueId: string, key: string) {
+    const row = db()
+      .prepare(
+        "SELECT * FROM documents WHERE company_id = ? AND issue_id = ? AND key = ?",
+      )
+      .get(companyId, issueId, key) as Record<string, any> | undefined;
+    return row ? toCamel(row) : null;
+  },
+
+  upsert(companyId: string, issueId: string, key: string, body: string, changedBy?: string) {
+    const now = nowEpoch();
+
+    const existing = db()
+      .prepare("SELECT id FROM documents WHERE issue_id = ? AND key = ?")
+      .get(issueId, key) as { id: string } | undefined;
+
+    let docId: string;
+
+    if (existing) {
+      docId = existing.id;
+      db()
+        .prepare("UPDATE documents SET body = ?, updated_at = ? WHERE id = ?")
+        .run(body, now, docId);
+    } else {
+      docId = randomUUID();
+      db()
+        .prepare(
+          "INSERT INTO documents (id, company_id, issue_id, key, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(docId, companyId, issueId, key, body, now, now);
+    }
+
+    // Always create a revision
+    const revId = randomUUID();
+    db()
+      .prepare(
+        "INSERT INTO document_revisions (id, document_id, body, changed_by, created_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(revId, docId, body, changedBy ?? null, now);
+
+    return this.getByKey(companyId, issueId, key);
+  },
+
+  getRevisions(companyId: string, issueId: string, key: string) {
+    const doc = db()
+      .prepare("SELECT id FROM documents WHERE company_id = ? AND issue_id = ? AND key = ?")
+      .get(companyId, issueId, key) as { id: string } | undefined;
+    if (!doc) return [];
+
+    const rows = db()
+      .prepare(
+        "SELECT * FROM document_revisions WHERE document_id = ? ORDER BY created_at DESC",
+      )
+      .all(doc.id) as Record<string, any>[];
+    return toCamelArray(rows);
+  },
+
+  restoreRevision(companyId: string, issueId: string, key: string, revisionId: string) {
+    const doc = db()
+      .prepare("SELECT id FROM documents WHERE company_id = ? AND issue_id = ? AND key = ?")
+      .get(companyId, issueId, key) as { id: string } | undefined;
+    if (!doc) throw new Error("Document not found");
+
+    const revision = db()
+      .prepare("SELECT body FROM document_revisions WHERE id = ? AND document_id = ?")
+      .get(revisionId, doc.id) as { body: string } | undefined;
+    if (!revision) throw new Error("Revision not found");
+
+    const now = nowEpoch();
+
+    // Update document with revision body
+    db()
+      .prepare("UPDATE documents SET body = ?, updated_at = ? WHERE id = ?")
+      .run(revision.body, now, doc.id);
+
+    // Create a new revision recording the restore
+    const newRevId = randomUUID();
+    db()
+      .prepare(
+        "INSERT INTO document_revisions (id, document_id, body, change_summary, created_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(newRevId, doc.id, revision.body, `Restored from revision ${revisionId}`, now);
+
+    return this.getByKey(companyId, issueId, key);
+  },
+};

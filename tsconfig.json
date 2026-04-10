@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.base.json",
+  "references": [
+    { "path": "packages/shared" },
+    { "path": "packages/adapters/adapter-utils" },
+    { "path": "server" },
+    { "path": "ui" }
+  ],
+  "files": []
+}

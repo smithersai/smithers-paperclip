@@ -1,0 +1,154 @@
+/**
+ * Approval domain service.
+ *
+ * Manages hire approvals, budget override approvals, strategy approvals,
+ * and general board approval requests. Integrates with Smithers
+ * <Approval>/<ApprovalGate>/<HumanTask> workflow primitives.
+ */
+
+import { randomUUID } from "node:crypto";
+import { getSqlite } from "../db/client.js";
+import { toCamel, toCamelArray, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
+
+function db() {
+  return getSqlite();
+}
+
+function hydrateApproval(row: Record<string, any>): Record<string, any> {
+  const approval = toCamel(row);
+  approval.payload = parseJson(row.payload);
+  return approval;
+}
+
+export const approvalService = {
+  list(companyId: string, filters?: { status?: string; type?: string; requesterId?: string }) {
+    let sql = "SELECT * FROM approvals WHERE company_id = ?";
+    const params: any[] = [companyId];
+
+    if (filters?.status) {
+      sql += " AND status = ?";
+      params.push(filters.status);
+    }
+    if (filters?.type) {
+      sql += " AND type = ?";
+      params.push(filters.type);
+    }
+    if (filters?.requesterId) {
+      sql += " AND requester_id = ?";
+      params.push(filters.requesterId);
+    }
+
+    sql += " ORDER BY created_at DESC";
+    const rows = db().prepare(sql).all(...params) as Record<string, any>[];
+    return rows.map(hydrateApproval);
+  },
+
+  getById(companyId: string, id: string) {
+    const row = db()
+      .prepare("SELECT * FROM approvals WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as Record<string, any> | undefined;
+    return row ? hydrateApproval(row) : null;
+  },
+
+  create(
+    companyId: string,
+    data: {
+      type: string;
+      title: string;
+      description?: string;
+      payload?: any;
+      requesterId: string;
+      requesterType: string;
+      linkedIssueId?: string;
+    },
+  ) {
+    const id = randomUUID();
+    const now = nowEpoch();
+
+    db()
+      .prepare(
+        `INSERT INTO approvals (id, company_id, type, title, description, payload, requester_id, requester_type,
+         status, linked_issue_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        companyId,
+        data.type,
+        data.title,
+        data.description ?? null,
+        data.payload ? JSON.stringify(data.payload) : "{}",
+        data.requesterId,
+        data.requesterType,
+        data.linkedIssueId ?? null,
+        now,
+        now,
+      );
+
+    return this.getById(companyId, id);
+  },
+
+  approve(companyId: string, id: string, userId: string, note?: string) {
+    const existing = db()
+      .prepare("SELECT status FROM approvals WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as { status: string } | undefined;
+    if (!existing) throw new Error("Approval not found");
+
+    // Idempotent if already approved
+    if (existing.status === "approved") return this.getById(companyId, id);
+
+    const now = nowEpoch();
+    db()
+      .prepare(
+        `UPDATE approvals SET status = 'approved', decision_note = ?, decision_user_id = ?, decision_at = ?, updated_at = ?
+         WHERE id = ? AND company_id = ?`,
+      )
+      .run(note ?? null, userId, now, now, id, companyId);
+
+    return this.getById(companyId, id);
+  },
+
+  reject(companyId: string, id: string, userId: string, note?: string) {
+    const existing = db()
+      .prepare("SELECT status FROM approvals WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as { status: string } | undefined;
+    if (!existing) throw new Error("Approval not found");
+
+    // Idempotent if already rejected
+    if (existing.status === "rejected") return this.getById(companyId, id);
+
+    const now = nowEpoch();
+    db()
+      .prepare(
+        `UPDATE approvals SET status = 'rejected', decision_note = ?, decision_user_id = ?, decision_at = ?, updated_at = ?
+         WHERE id = ? AND company_id = ?`,
+      )
+      .run(note ?? null, userId, now, now, id, companyId);
+
+    return this.getById(companyId, id);
+  },
+
+  requestRevision(companyId: string, id: string, userId: string, note?: string) {
+    const now = nowEpoch();
+    db()
+      .prepare(
+        `UPDATE approvals SET status = 'revision_requested', decision_note = ?, decision_user_id = ?, decision_at = ?, updated_at = ?
+         WHERE id = ? AND company_id = ?`,
+      )
+      .run(note ?? null, userId, now, now, id, companyId);
+
+    return this.getById(companyId, id);
+  },
+
+  resubmit(companyId: string, id: string) {
+    const now = nowEpoch();
+    db()
+      .prepare(
+        `UPDATE approvals SET status = 'pending', decision_note = NULL, decision_user_id = NULL, decision_at = NULL, updated_at = ?
+         WHERE id = ? AND company_id = ?`,
+      )
+      .run(now, id, companyId);
+
+    return this.getById(companyId, id);
+  },
+};

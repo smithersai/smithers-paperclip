@@ -1,0 +1,232 @@
+/**
+ * Agent domain service.
+ *
+ * Handles agent CRUD, status transitions, org hierarchy validation,
+ * shortname collision checks, API key management, permissions,
+ * runtime config, and budget assignment.
+ */
+
+import { randomUUID } from "node:crypto";
+import { getSqlite } from "../db/client.js";
+import { toCamel, toCamelArray, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
+
+function db() {
+  return getSqlite();
+}
+
+function hydrateAgent(row: Record<string, any>): Record<string, any> {
+  const agent = toCamel(row);
+  agent.capabilities = parseJson(row.capabilities);
+  agent.runtimeConfig = parseJson(row.runtime_config);
+  agent.permissions = parseJson(row.permissions);
+  agent.metadata = parseJson(row.metadata);
+  return agent;
+}
+
+export const agentService = {
+  list(companyId: string) {
+    const rows = db()
+      .prepare("SELECT * FROM agents WHERE company_id = ? ORDER BY created_at DESC")
+      .all(companyId) as Record<string, any>[];
+    return rows.map(hydrateAgent);
+  },
+
+  getById(companyId: string, id: string) {
+    const row = db()
+      .prepare("SELECT * FROM agents WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as Record<string, any> | undefined;
+    return row ? hydrateAgent(row) : null;
+  },
+
+  create(
+    companyId: string,
+    data: {
+      name: string;
+      role?: string;
+      title?: string;
+      icon?: string;
+      reportsTo?: string;
+      capabilities?: any;
+      runtimeType?: string;
+      runtimeConfig?: any;
+      monthlyBudget?: number;
+      permissions?: any;
+      metadata?: any;
+    },
+  ) {
+    const id = randomUUID();
+    const now = nowEpoch();
+    const urlKey = this.generateUrlKey(data.name);
+
+    // Validate urlKey uniqueness within company
+    const existing = db()
+      .prepare("SELECT id FROM agents WHERE company_id = ? AND url_key = ?")
+      .get(companyId, urlKey);
+    if (existing) {
+      throw new Error(`Agent with url_key "${urlKey}" already exists in this company`);
+    }
+
+    // Validate reportsTo: must be in same company and no cycles
+    if (data.reportsTo) {
+      const manager = db()
+        .prepare("SELECT id FROM agents WHERE id = ? AND company_id = ?")
+        .get(data.reportsTo, companyId);
+      if (!manager) {
+        throw new Error("reportsTo agent not found in same company");
+      }
+      // No cycle possible since this agent doesn't exist yet
+    }
+
+    db()
+      .prepare(
+        `INSERT INTO agents (id, company_id, name, url_key, role, title, icon, status, reports_to,
+         capabilities, runtime_type, runtime_config, monthly_budget, current_month_spend,
+         permissions, metadata, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        companyId,
+        data.name,
+        urlKey,
+        data.role ?? "general",
+        data.title ?? null,
+        data.icon ?? null,
+        data.reportsTo ?? null,
+        data.capabilities ? JSON.stringify(data.capabilities) : null,
+        data.runtimeType ?? "claude_local",
+        data.runtimeConfig ? JSON.stringify(data.runtimeConfig) : "{}",
+        data.monthlyBudget ?? null,
+        data.permissions ? JSON.stringify(data.permissions) : "{}",
+        data.metadata ? JSON.stringify(data.metadata) : "{}",
+        now,
+        now,
+      );
+
+    return this.getById(companyId, id);
+  },
+
+  update(
+    companyId: string,
+    id: string,
+    data: Record<string, any>,
+  ) {
+    // If urlKey is changing, validate uniqueness
+    if (data.name !== undefined) {
+      const newUrlKey = this.generateUrlKey(data.name);
+      const existing = db()
+        .prepare("SELECT id FROM agents WHERE company_id = ? AND url_key = ? AND id != ?")
+        .get(companyId, newUrlKey, id);
+      if (existing) {
+        throw new Error(`Agent with url_key "${newUrlKey}" already exists in this company`);
+      }
+      data.urlKey = newUrlKey;
+    }
+
+    // If reportsTo is changing, validate
+    if (data.reportsTo !== undefined && data.reportsTo !== null) {
+      const manager = db()
+        .prepare("SELECT id FROM agents WHERE id = ? AND company_id = ?")
+        .get(data.reportsTo, companyId);
+      if (!manager) {
+        throw new Error("reportsTo agent not found in same company");
+      }
+      this.validateNoCycles(companyId, id, data.reportsTo);
+    }
+
+    // Serialize JSON fields
+    const toSerialize = ["capabilities", "runtimeConfig", "permissions", "metadata"];
+    for (const key of toSerialize) {
+      if (key in data && data[key] !== null && typeof data[key] === "object") {
+        data[key] = JSON.stringify(data[key]);
+      }
+    }
+
+    const { clause, params } = buildSetClause(data, [
+      "name",
+      "urlKey",
+      "role",
+      "title",
+      "icon",
+      "reportsTo",
+      "capabilities",
+      "runtimeType",
+      "runtimeConfig",
+      "monthlyBudget",
+      "permissions",
+      "metadata",
+    ]);
+    if (!clause) return this.getById(companyId, id);
+
+    const now = nowEpoch();
+    db()
+      .prepare(`UPDATE agents SET ${clause}, updated_at = ? WHERE id = ? AND company_id = ?`)
+      .run(...params, now, id, companyId);
+
+    return this.getById(companyId, id);
+  },
+
+  pause(companyId: string, id: string, reason?: string) {
+    const now = nowEpoch();
+    db()
+      .prepare(
+        "UPDATE agents SET status = 'paused', pause_reason = ?, paused_at = ?, updated_at = ? WHERE id = ? AND company_id = ?",
+      )
+      .run(reason ?? null, now, now, id, companyId);
+    return this.getById(companyId, id);
+  },
+
+  resume(companyId: string, id: string) {
+    const now = nowEpoch();
+    db()
+      .prepare(
+        "UPDATE agents SET status = 'active', pause_reason = NULL, paused_at = NULL, updated_at = ? WHERE id = ? AND company_id = ?",
+      )
+      .run(now, id, companyId);
+    return this.getById(companyId, id);
+  },
+
+  terminate(companyId: string, id: string) {
+    const agent = this.getById(companyId, id);
+    if (agent && agent.status === "terminated") {
+      return agent; // already terminated, idempotent
+    }
+    const now = nowEpoch();
+    db()
+      .prepare(
+        "UPDATE agents SET status = 'terminated', updated_at = ? WHERE id = ? AND company_id = ?",
+      )
+      .run(now, id, companyId);
+    return this.getById(companyId, id);
+  },
+
+  delete(companyId: string, id: string) {
+    db().prepare("DELETE FROM agents WHERE id = ? AND company_id = ?").run(id, companyId);
+  },
+
+  validateNoCycles(companyId: string, agentId: string, newManagerId: string) {
+    // Walk from newManagerId up the chain. If we ever reach agentId, there's a cycle.
+    let current: string | null = newManagerId;
+    const visited = new Set<string>();
+    while (current) {
+      if (current === agentId) {
+        throw new Error("Cycle detected in reporting chain");
+      }
+      if (visited.has(current)) break; // already visited, no cycle involving agentId
+      visited.add(current);
+      const row = db()
+        .prepare("SELECT reports_to FROM agents WHERE id = ? AND company_id = ?")
+        .get(current, companyId) as { reports_to: string | null } | undefined;
+      current = row?.reports_to ?? null;
+    }
+  },
+
+  generateUrlKey(name: string): string {
+    return name
+      .toLowerCase()
+      .replace(/\s+/g, "-")
+      .replace(/[^a-z0-9-]/g, "")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+  },
+};

@@ -1,1 +1,33 @@
 paperclip/
+
+node_modules/
+dist/
+.env
+*.tsbuildinfo
+.vite/
+coverage/
+.DS_Store
+data/
+.paperclip/
+.pnpm-store/
+tmp-*
+tmp/
+
+# Build artifacts in src directories
+server/src/**/*.js
+server/src/**/*.js.map
+server/src/**/*.d.ts
+server/src/**/*.d.ts.map
+
+# Editor / tool temp files
+*.tmp
+.vscode/
+.claude/settings.local.json
+/.idea/
+
+# Playwright
+tests/e2e/test-results/
+tests/e2e/playwright-report/
+
+.claude/worktrees/
+.paperclip/

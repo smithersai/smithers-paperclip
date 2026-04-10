@@ -58,26 +58,24 @@ export function workProductRoutes() {
     const now = nowEpoch();
 
     db.prepare(
-      `INSERT INTO work_products (id, company_id, project_id, issue_id, execution_workspace_id, runtime_service_id, type, provider, external_id, title, url, status, review_state, is_primary, summary, metadata, created_by_run_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO work_products (id, company_id, issue_id, type, provider, external_id, title, url, status, review_state, health, is_primary, summary, metadata, creator_run_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       issue.company_id,
-      issue.project_id ?? null,
       issueId,
-      body.executionWorkspaceId ?? null,
-      body.runtimeServiceId ?? null,
-      body.type,
-      body.provider,
+      body.type ?? null,
+      body.provider || "paperclip",
       body.externalId ?? null,
       body.title,
       body.url ?? null,
       body.status ?? "active",
       body.reviewState ?? "none",
+      body.health ?? "unknown",
       body.isPrimary ? 1 : 0,
       body.summary ?? null,
-      body.metadata ? JSON.stringify(body.metadata) : null,
-      body.createdByRunId ?? null,
+      body.metadata ? JSON.stringify(body.metadata) : "{}",
+      body.creatorRunId ?? null,
       now,
       now
     );

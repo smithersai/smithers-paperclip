@@ -18,12 +18,12 @@ test.describe("browser navigation", () => {
     const secondCompany = await createCompanyOnly(page, uniqueName("Beta Browser Nav Co"));
 
     await gotoCompanyPage(page, secondCompany, "dashboard");
-    await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
     await expect(page.locator("aside")).toContainText(secondCompany.name);
 
     await page.getByRole("link", { name: "Issues" }).click();
     await expect(page).toHaveURL(new RegExp(`/${secondCompany.issuePrefix}/issues$`));
-    await expect(page.getByRole("heading", { name: "Issues" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Issues", exact: true })).toBeVisible();
 
     const issueTitle = uniqueName("Browser navigation breadcrumb issue");
     await createIssueThroughUi(page, issueTitle);
@@ -32,16 +32,16 @@ test.describe("browser navigation", () => {
     await expect(page.getByText(issueTitle).first()).toBeVisible();
 
     await page.getByRole("link", { name: "Issues" }).click();
-    await expect(page.getByRole("heading", { name: "Issues" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Issues", exact: true })).toBeVisible();
 
     // The mounted company switcher is the left company rail. It should switch
     // company context and navigate to the remembered page for that company.
     await page.locator(`a[href="/${firstCompany.issuePrefix}/dashboard"]`).click();
     await expect(page).toHaveURL(new RegExp(`/${firstCompany.issuePrefix}/dashboard$`));
     await expect(page.locator("aside")).toContainText(firstCompany.name);
-    await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
 
     await page.getByRole("link", { name: "Dashboard" }).click();
-    await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
   });
 });

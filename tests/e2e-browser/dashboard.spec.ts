@@ -16,7 +16,7 @@ test.describe("browser dashboard", () => {
     const company = await createCompanyOnly(page, uniqueName("Browser Dashboard Co"));
 
     await gotoCompanyPage(page, company, "dashboard");
-    await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
     await expect(page.locator("aside")).toContainText(company.name);
 
     await expect(metricCard(page, "Agents Enabled").locator("p").first()).toHaveText("0");

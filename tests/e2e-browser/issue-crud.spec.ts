@@ -17,7 +17,7 @@ test.describe("browser issue CRUD", () => {
     const company = await createCompanyOnly(page, uniqueName("Browser Issue Co"));
     await gotoCompanyPage(page, company, "issues");
 
-    await expect(page.getByRole("heading", { name: "Issues" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Issues", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: /^(New Issue|Create Issue)$/ }).first()).toBeVisible();
 
     const issueTitle = uniqueName("Browser created issue");

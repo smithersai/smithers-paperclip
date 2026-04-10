@@ -8,9 +8,10 @@ import { getSqlite } from "../../domain/db/client.js";
 import { toJson, httpError, nowEpoch } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
+import type { AppEnv } from "../types.js";
 
 export function accessRoutes() {
-  const app = new Hono();
+  const app = new Hono<AppEnv>();
 
   // POST /companies/:companyId/invites — create invite
   app.post(

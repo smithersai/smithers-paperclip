@@ -10,11 +10,12 @@ import { getSqlite } from "../../domain/db/client.js";
 import { toJson, httpError, nowEpoch } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
+import type { AppEnv } from "../types.js";
 
 const ASSETS_DIR = join(process.cwd(), ".paperclip", "assets");
 
 export function assetRoutes() {
-  const app = new Hono();
+  const app = new Hono<AppEnv>();
 
   // POST /companies/:companyId/assets/images — upload image (handle FormData)
   app.post(

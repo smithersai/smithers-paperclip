@@ -1,50 +1,22 @@
 /**
- * WebSocket live events endpoint.
+ * Live events endpoint.
  *
- * Provides /companies/:companyId/events/ws for real-time updates.
- * Falls back to SSE at /companies/:companyId/events/sse.
+ * Will use Smithers Gateway WebSocket/SSE for real-time updates.
+ * See design spec §24.
+ *
+ * TODO: wire to Gateway event stream once smithers-orchestrator is installed
  */
 
 import { Hono } from "hono";
-import { streamSSE } from "hono/streaming";
-import { liveEventBus } from "../../events/live-events.js";
-import { translateToUiEvent } from "../../events/compatibility-translator.js";
 
 const app = new Hono();
 
-/** SSE endpoint for live events */
+// Placeholder — Gateway owns the live event stream
 app.get("/companies/:companyId/events/sse", (c) => {
-  const companyId = c.req.param("companyId");
-
-  return streamSSE(c, async (stream) => {
-    let eventId = 0;
-
-    const unsubscribe = liveEventBus.subscribe(companyId, (event) => {
-      const uiEvent = translateToUiEvent(event);
-      stream.writeSSE({
-        id: String(++eventId),
-        event: uiEvent.type,
-        data: JSON.stringify(uiEvent.data),
-      });
-    });
-
-    // Keep connection alive with heartbeat
-    const heartbeat = setInterval(() => {
-      stream.writeSSE({
-        id: String(++eventId),
-        event: "ping",
-        data: JSON.stringify({ time: Date.now() }),
-      });
-    }, 30000);
-
-    // Clean up on close
-    stream.onAbort(() => {
-      unsubscribe();
-      clearInterval(heartbeat);
-    });
-
-    // Keep the stream open
-    await new Promise(() => {});
+  return c.text("data: {\"type\":\"ping\"}\n\n", 200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
   });
 });
 

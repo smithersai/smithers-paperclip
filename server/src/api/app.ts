@@ -9,6 +9,7 @@ import { Hono } from "hono";
 import type { AppDatabase } from "../domain/db/client.js";
 import type { ServerConfig } from "../config.js";
 import { authMiddleware, requireAuth, requireBoard } from "./middleware/auth.js";
+import type { AppEnv } from "./types.js";
 
 // Route factories
 import { healthRoutes } from "./compatibility-routes/health.js";
@@ -26,26 +27,30 @@ import { costRoutes } from "./compatibility-routes/costs.js";
 import { budgetRoutes } from "./compatibility-routes/budgets.js";
 import { activityRoutes } from "./compatibility-routes/activity.js";
 import { dashboardRoutes } from "./compatibility-routes/dashboard.js";
-import { inboxRoutes } from "./compatibility-routes/inbox.js";
-import { labelRoutes } from "./compatibility-routes/labels.js";
+import { inboxRoutes, inboxActionRoutes } from "./compatibility-routes/inbox.js";
+import { labelRoutes, labelTopLevelRoutes } from "./compatibility-routes/labels.js";
 import { settingsRoutes } from "./compatibility-routes/settings.js";
 import { runRoutes } from "./compatibility-routes/runs.js";
 import { assetRoutes } from "./compatibility-routes/assets.js";
 import { secretRoutes } from "./compatibility-routes/secrets.js";
 import { workProductRoutes } from "./compatibility-routes/work-products.js";
 import { webhookRoutes } from "./compatibility-routes/webhooks.js";
+import { authRoutes } from "./compatibility-routes/auth-routes.js";
+import { accessRoutes } from "./compatibility-routes/access.js";
+import { pluginRoutes } from "./compatibility-routes/plugins.js";
+import { skillRoutes } from "./compatibility-routes/skills.js";
+import { feedbackRoutes } from "./compatibility-routes/feedback.js";
+import { executionWorkspaceRoutes } from "./compatibility-routes/execution-workspaces.js";
+import { wsEventsRoutes } from "./compatibility-routes/ws-events.js";
 
-export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono {
-  const app = new Hono();
+export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEnv> {
+  const app = new Hono<AppEnv>();
 
   // ── Auth middleware (runs on all routes) ──────────────────────────
   app.use("*", authMiddleware(config));
 
   // ── Public routes ─────────────────────────────────────────────────
   app.route("/health", healthRoutes(config));
-
-  // Webhooks are public (they have their own signature verification)
-  app.route("/webhooks", webhookRoutes());
 
   // ── Authenticated routes ──────────────────────────────────────────
   // For local_trusted mode, all requests pass through as board.
@@ -54,13 +59,10 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono {
   // Instance settings
   app.route("/instance", settingsRoutes());
 
-  // Asset management
-  app.route("/assets", assetRoutes());
-
   // Company CRUD (top-level)
   app.route("/companies", companyRoutes());
 
-  // Company-scoped routes
+  // Company-scoped routes (use relative paths within their Hono instances)
   app.route("/companies/:companyId/agents", agentRoutes());
   app.route("/companies/:companyId/goals", goalRoutes());
   app.route("/companies/:companyId/projects", projectRoutes());
@@ -68,7 +70,6 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono {
   app.route("/companies/:companyId/issues/:issueId/comments", commentRoutes());
   app.route("/companies/:companyId/issues/:issueId/documents", documentRoutes());
   app.route("/companies/:companyId/issues/:issueId/attachments", attachmentRoutes());
-  app.route("/companies/:companyId/issues/:issueId/work-products", workProductRoutes());
   app.route("/companies/:companyId/approvals", approvalRoutes());
   app.route("/companies/:companyId/routines", routineRoutes());
   app.route("/companies/:companyId/costs", costRoutes());
@@ -77,8 +78,28 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono {
   app.route("/companies/:companyId/dashboard", dashboardRoutes());
   app.route("/companies/:companyId/inbox", inboxRoutes());
   app.route("/companies/:companyId/labels", labelRoutes());
-  app.route("/companies/:companyId/runs", runRoutes());
-  app.route("/companies/:companyId/secrets", secretRoutes());
+
+  // Routes with full internal paths — mount at root
+  app.route("/", runRoutes());
+  app.route("/", assetRoutes());
+  app.route("/", secretRoutes());
+  app.route("/", workProductRoutes());
+  app.route("/", webhookRoutes());
+  app.route("/", feedbackRoutes());
+  app.route("/", executionWorkspaceRoutes());
+  app.route("/", skillRoutes());
+  app.route("/", accessRoutes());
+  app.route("/", inboxActionRoutes());
+  app.route("/", labelTopLevelRoutes());
+
+  // Auth routes (public — no requireAuth guard)
+  app.route("/", authRoutes());
+
+  // Plugin routes (instance-level, not company-scoped)
+  app.route("/", pluginRoutes());
+
+  // WebSocket / SSE live events
+  app.route("/", wsEventsRoutes);
 
   // ── 404 catch-all ─────────────────────────────────────────────────
   app.all("*", (c) => {

@@ -6,9 +6,10 @@ import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js";
+import type { AppEnv } from "../types.js";
 
 export function workProductRoutes() {
-  const app = new Hono();
+  const app = new Hono<AppEnv>();
 
   // GET /issues/:issueId/work-products — list
   app.get("/issues/:issueId/work-products", (c) => {

@@ -1,60 +1,53 @@
 /**
  * Database client.
  *
- * Creates and manages the SQLite database connection using Drizzle ORM.
- * Supports both local file-based and in-memory databases.
+ * Uses Bun's built-in SQLite for zero-dependency local persistence.
  */
 
-import Database from "better-sqlite3";
-import { drizzle } from "drizzle-orm/better-sqlite3";
+import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-let _db: ReturnType<typeof drizzle> | null = null;
-let _sqlite: Database.Database | null = null;
+let _db: Database | null = null;
 
 export interface DbOptions {
   /** Path to SQLite file, or ":memory:" for in-memory */
   path: string;
-  /** Enable WAL mode for better concurrent reads (default true) */
-  wal?: boolean;
 }
 
-export function initDatabase(opts: DbOptions) {
+export function initDatabase(opts: DbOptions): Database {
   if (_db) return _db;
 
   if (opts.path !== ":memory:") {
     mkdirSync(dirname(opts.path), { recursive: true });
   }
 
-  _sqlite = new Database(opts.path);
+  _db = new Database(opts.path);
 
   // Performance pragmas
-  _sqlite.pragma("journal_mode = WAL");
-  _sqlite.pragma("synchronous = NORMAL");
-  _sqlite.pragma("foreign_keys = ON");
-  _sqlite.pragma("busy_timeout = 5000");
+  _db.exec("PRAGMA journal_mode = WAL");
+  _db.exec("PRAGMA synchronous = NORMAL");
+  _db.exec("PRAGMA foreign_keys = ON");
+  _db.exec("PRAGMA busy_timeout = 5000");
 
-  _db = drizzle(_sqlite);
   return _db;
 }
 
-export function getDb() {
+export function getDb(): Database {
   if (!_db) throw new Error("Database not initialized. Call initDatabase() first.");
   return _db;
 }
 
-export function getSqlite() {
-  if (!_sqlite) throw new Error("Database not initialized. Call initDatabase() first.");
-  return _sqlite;
+/** Alias for getDb() — used by services and routes */
+export function getSqlite(): Database {
+  return getDb();
 }
 
 export function closeDatabase() {
-  if (_sqlite) {
-    _sqlite.close();
-    _sqlite = null;
+  if (_db) {
+    _db.close();
     _db = null;
   }
 }
 
-export type AppDatabase = ReturnType<typeof drizzle>;
+export type AppDatabase = Database;

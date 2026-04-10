@@ -1,28 +1,18 @@
 /**
  * Event compatibility translator.
  *
- * Translates internal events into the shapes expected by
- * the Paperclip UI's live event handlers.
+ * Translates Smithers Gateway events/progress into the shapes
+ * expected by the copied Paperclip UI's live event handlers.
+ *
+ * Smithers is the event source — this is just a shape mapper.
+ * See design spec §24.
  */
 
-import type { LiveEvent } from "./live-events.js";
-
-export interface UiLiveEvent {
-  type: string;
-  data: Record<string, unknown>;
-}
-
-/**
- * Translate an internal live event to the UI-compatible shape.
- * The Paperclip UI expects events on the WebSocket with a `type` and `data` payload.
- */
-export function translateToUiEvent(event: LiveEvent): UiLiveEvent {
-  return {
-    type: event.type,
-    data: {
-      ...event.payload,
-      companyId: event.companyId,
-      timestamp: new Date(event.timestamp).toISOString(),
-    },
-  };
-}
+// TODO: implement when Gateway WebSocket/SSE is wired in
+// Maps:
+//   Smithers RunStarted/RunFinished/RunFailed -> heartbeat.run.status
+//   Smithers NodeOutput -> live transcript chunks
+//   Smithers ApprovalRequested/Decided -> approval badge events
+//   Smithers TokenUsageReported -> cost update events
+//   Agent status change -> agent.status
+//   Issue update/comment -> activity.logged

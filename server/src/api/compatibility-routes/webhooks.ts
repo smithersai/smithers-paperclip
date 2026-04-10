@@ -6,9 +6,10 @@ import { Hono } from "hono";
 import { randomUUID, createHmac, timingSafeEqual } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import { toJson, enrichRow, httpError, nowEpoch } from "../helpers.js";
+import type { AppEnv } from "../types.js";
 
 export function webhookRoutes() {
-  const app = new Hono();
+  const app = new Hono<AppEnv>();
 
   // POST /webhooks/routines/:publicTriggerId — fire a routine webhook
   app.post("/webhooks/routines/:publicTriggerId", async (c) => {

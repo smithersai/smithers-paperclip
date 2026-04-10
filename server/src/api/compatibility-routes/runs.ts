@@ -12,9 +12,10 @@ import {
   nowEpoch,
 } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
+import type { AppEnv } from "../types.js";
 
 export function runRoutes() {
-  const app = new Hono();
+  const app = new Hono<AppEnv>();
 
   // GET /companies/:companyId/heartbeat-runs — list runs with filters
   app.get("/companies/:companyId/heartbeat-runs", companyScopeMiddleware(), (c) => {

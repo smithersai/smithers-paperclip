@@ -432,7 +432,7 @@ export function issueRoutes() {
     const result = checkout();
     if ("error" in result) {
       const status = result.error === "NOT_FOUND" ? 404 : 409;
-      return httpError(c, status, result.error, result.message);
+      return httpError(c, status, result.error as string, result.message as string);
     }
 
     const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id);

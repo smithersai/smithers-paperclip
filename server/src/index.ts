@@ -2,13 +2,12 @@
  * Paperclip-Smithers Server
  *
  * Main entry point. Bootstraps:
- * - SQLite database with Drizzle ORM
+ * - SQLite database (bun:sqlite)
  * - Hono HTTP API with Paperclip-compatible routes
+ * - Smithers Gateway for workflows, cron, approvals, and live events
  * - Local instance directory and config resolution
- * - WebSocket support for live events
  */
 
-import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
@@ -19,6 +18,9 @@ import { resolveInstancePath } from "./instance.js";
 import { initDatabase, closeDatabase } from "./domain/db/client.js";
 import { migrateDatabase } from "./domain/db/migrate.js";
 import { createApiApp } from "./api/app.js";
+import { initSecrets } from "./secrets/index.js";
+import { Gateway } from "smithers-orchestrator";
+import { registerWorkflows } from "./workflows/index.js";
 
 async function main() {
   const config = resolveConfig();
@@ -36,6 +38,18 @@ async function main() {
   await migrateDatabase(db);
   console.log(`[paperclip-smithers] database ready`);
 
+  // Initialize secrets
+  initSecrets(instancePath);
+
+  // Initialize Smithers Gateway
+  const gateway = new Gateway({
+    auth: { mode: "token", tokens: { "internal": { role: "operator", scopes: ["*"] } } },
+  });
+  registerWorkflows(gateway);
+  // Gateway listens on port+1 for workflow RPC
+  await gateway.listen({ port: config.port + 1 });
+  console.log(`[paperclip-smithers] gateway ready on port ${config.port + 1}`);
+
   // Create Hono app
   const app = new Hono();
 
@@ -52,24 +66,28 @@ async function main() {
   const apiApp = createApiApp(db, config);
   app.route("/api", apiApp);
 
-  // Start server
-  const server = serve({
-    fetch: app.fetch,
+  // Start server using Bun.serve
+  const server = Bun.serve({
     port: config.port,
     hostname: config.host,
-  }, (info) => {
-    console.log(`[paperclip-smithers] listening on http://localhost:${info.port}`);
+    fetch: app.fetch,
   });
 
+  console.log(`[paperclip-smithers] listening on http://localhost:${server.port}`);
+
   // Graceful shutdown
-  const shutdown = () => {
+  process.on("SIGINT", () => {
     console.log(`[paperclip-smithers] shutting down...`);
     closeDatabase();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000);
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+    server.stop();
+    process.exit(0);
+  });
+  process.on("SIGTERM", () => {
+    console.log(`[paperclip-smithers] shutting down...`);
+    closeDatabase();
+    server.stop();
+    process.exit(0);
+  });
 }
 
 main().catch((err) => {

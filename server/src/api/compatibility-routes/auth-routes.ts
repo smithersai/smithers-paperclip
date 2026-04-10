@@ -7,9 +7,10 @@ import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import { toJson, httpError, nowEpoch } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
+import type { AppEnv } from "../types.js";
 
 export function authRoutes() {
-  const app = new Hono();
+  const app = new Hono<AppEnv>();
 
   // GET /auth/get-session — get current session
   app.get("/auth/get-session", (c) => {

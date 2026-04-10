@@ -166,5 +166,192 @@ export function inboxRoutes() {
     return c.json({ data: { issueId, archived: false } });
   });
 
+  // DELETE /:issueId/read — mark issue as unread
+  app.delete("/:issueId/read", (c) => {
+    const companyId = c.req.param("companyId");
+    const issueId = c.req.param("issueId");
+    const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+    const userId = actor.id ?? "__local_board__";
+
+    const issue = db
+      .prepare("SELECT id FROM issues WHERE id = ? AND company_id = ?")
+      .get(issueId, companyId);
+    if (!issue) {
+      return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    }
+
+    db.prepare("DELETE FROM issue_read_states WHERE issue_id = ? AND user_id = ?").run(
+      issueId,
+      userId
+    );
+
+    return c.json({ data: { issueId, unread: true } });
+  });
+
+  return app;
+}
+
+/**
+ * Sidebar badge counts and top-level inbox actions.
+ * These routes are mounted at the API root level.
+ */
+export function inboxActionRoutes() {
+  const app = new Hono<AppEnv>();
+
+  // GET /companies/:companyId/sidebar-badges — sidebar badge counts
+  app.get("/companies/:companyId/sidebar-badges", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId");
+    const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+    const userId = actor.id ?? "__local_board__";
+
+    // Count unread inbox items
+    const unreadCount = (
+      db
+        .prepare(
+          `SELECT COUNT(*) as cnt FROM issues i
+           LEFT JOIN issue_read_states irs ON irs.issue_id = i.id AND irs.user_id = ?
+           LEFT JOIN inbox_archives ia ON ia.issue_id = i.id AND ia.user_id = ?
+           WHERE i.company_id = ?
+             AND i.status NOT IN ('done', 'cancelled')
+             AND ia.id IS NULL
+             AND (irs.read_at IS NULL OR irs.read_at < i.updated_at)`
+        )
+        .get(userId, userId, companyId) as { cnt: number }
+    ).cnt;
+
+    // Count pending approvals
+    const pendingApprovals = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM approvals WHERE company_id = ? AND status = 'pending'"
+        )
+        .get(companyId) as { cnt: number }
+    ).cnt;
+
+    // Count active runs
+    const activeRuns = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM heartbeat_runs WHERE company_id = ? AND status IN ('queued', 'running')"
+        )
+        .get(companyId) as { cnt: number }
+    ).cnt;
+
+    // Count open issues
+    const openIssues = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM issues WHERE company_id = ? AND status NOT IN ('done', 'cancelled')"
+        )
+        .get(companyId) as { cnt: number }
+    ).cnt;
+
+    return c.json({
+      data: {
+        inbox: unreadCount,
+        approvals: pendingApprovals,
+        activeRuns,
+        openIssues,
+      },
+    });
+  });
+
+  // POST /issues/:issueId/read — mark issue read (top-level)
+  app.post("/issues/:issueId/read", (c) => {
+    const issueId = c.req.param("issueId");
+    const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+    const userId = actor.id ?? "__local_board__";
+
+    const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId);
+    if (!issue) {
+      return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    }
+
+    const now = nowEpoch();
+    const existing = db
+      .prepare("SELECT id FROM issue_read_states WHERE issue_id = ? AND user_id = ?")
+      .get(issueId, userId) as { id: string } | undefined;
+
+    if (existing) {
+      db.prepare("UPDATE issue_read_states SET read_at = ? WHERE id = ?").run(now, existing.id);
+    } else {
+      db.prepare(
+        "INSERT INTO issue_read_states (id, issue_id, user_id, read_at) VALUES (?, ?, ?, ?)"
+      ).run(randomUUID(), issueId, userId, now);
+    }
+
+    return c.json({ data: { issueId, readAt: now } });
+  });
+
+  // DELETE /issues/:issueId/read — mark issue unread (top-level)
+  app.delete("/issues/:issueId/read", (c) => {
+    const issueId = c.req.param("issueId");
+    const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+    const userId = actor.id ?? "__local_board__";
+
+    const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId);
+    if (!issue) {
+      return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    }
+
+    db.prepare("DELETE FROM issue_read_states WHERE issue_id = ? AND user_id = ?").run(
+      issueId,
+      userId
+    );
+
+    return c.json({ data: { issueId, unread: true } });
+  });
+
+  // POST /issues/:issueId/inbox-archive — archive
+  app.post("/issues/:issueId/inbox-archive", (c) => {
+    const issueId = c.req.param("issueId");
+    const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+    const userId = actor.id ?? "__local_board__";
+
+    const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId);
+    if (!issue) {
+      return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    }
+
+    const existing = db
+      .prepare("SELECT id FROM inbox_archives WHERE issue_id = ? AND user_id = ?")
+      .get(issueId, userId);
+    if (existing) {
+      return c.json({ data: { issueId, archived: true } });
+    }
+
+    const now = nowEpoch();
+    db.prepare(
+      "INSERT INTO inbox_archives (id, issue_id, user_id, archived_at) VALUES (?, ?, ?, ?)"
+    ).run(randomUUID(), issueId, userId, now);
+
+    return c.json({ data: { issueId, archived: true, archivedAt: now } });
+  });
+
+  // DELETE /issues/:issueId/inbox-archive — unarchive
+  app.delete("/issues/:issueId/inbox-archive", (c) => {
+    const issueId = c.req.param("issueId");
+    const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+    const userId = actor.id ?? "__local_board__";
+
+    const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId);
+    if (!issue) {
+      return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    }
+
+    db.prepare("DELETE FROM inbox_archives WHERE issue_id = ? AND user_id = ?").run(
+      issueId,
+      userId
+    );
+
+    return c.json({ data: { issueId, archived: false } });
+  });
+
   return app;
 }

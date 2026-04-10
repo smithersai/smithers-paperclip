@@ -69,14 +69,16 @@ export function slugify(name: string): string {
 }
 
 /** Enrich a DB row by parsing known JSON text columns into objects. */
-export function enrichRow(row: any): any {
+export function enrichRow(row: any, entityType?: string): any {
   if (!row) return row;
   const jsonFields = [
-    "capabilities", "runtime_config", "permissions", "metadata",
-    "env_bindings", "payload", "variables", "details", "config",
-    "schema", "categories", "mentioned_agents", "mentioned_projects",
-    "ancestors", "refs", "runtime_config", "session_params",
-    "default_grants", "assignee_runtime_overrides",
+    "capabilities", "runtimeConfig", "permissions", "metadata",
+    "envBindings", "payload", "variables", "details", "config",
+    "schema", "categories", "mentionedAgents", "mentionedProjects",
+    "ancestors", "refs", "sessionParams",
+    "defaultGrants", "assigneeRuntimeOverrides", "executionPolicy",
+    "executionState", "providerMeta", "configSchema",
+    "triggerPayload", "bundleData", "logs", "result",
   ];
   const out = { ...row };
   for (const field of jsonFields) {
@@ -84,5 +86,58 @@ export function enrichRow(row: any): any {
       out[field] = parseJsonField(out[field]);
     }
   }
+
+  // Map DB field names to UI-expected field names
+  if (entityType === "company" || out.issuePrefix !== undefined) {
+    // Company: monthlyBudget (real) -> budgetMonthlyCents (cents integer)
+    if ("monthlyBudget" in out) {
+      out.budgetMonthlyCents = out.monthlyBudget ? Math.round(out.monthlyBudget * 100) : 0;
+    }
+    if ("currentMonthSpend" in out) {
+      out.spentMonthlyCents = out.currentMonthSpend ? Math.round(out.currentMonthSpend * 100) : 0;
+    }
+    if ("requireBoardApproval" in out) {
+      out.requireBoardApprovalForNewAgents = !!out.requireBoardApproval;
+    }
+    if ("feedbackSharing" in out) {
+      out.feedbackDataSharingEnabled = !!out.feedbackSharing;
+      out.feedbackDataSharingConsentAt = out.consentAt ? new Date(out.consentAt * 1000).toISOString() : null;
+      out.feedbackDataSharingConsentByUserId = out.consentByUserId || null;
+      out.feedbackDataSharingTermsVersion = out.termsVersion || null;
+    }
+    if ("logoAssetId" in out) {
+      out.logoUrl = out.logoAssetId ? `/api/assets/${out.logoAssetId}/content` : null;
+    }
+  }
+
+  if (entityType === "agent" || out.runtimeType !== undefined) {
+    // Agent: runtimeType -> adapterType, runtimeConfig -> adapterConfig
+    if ("runtimeType" in out) {
+      out.adapterType = out.runtimeType;
+      out.adapterConfig = out.runtimeConfig || {};
+    }
+    if ("monthlyBudget" in out) {
+      out.budgetMonthlyCents = out.monthlyBudget ? Math.round(out.monthlyBudget * 100) : 0;
+    }
+    if ("currentMonthSpend" in out) {
+      out.spentMonthlyCents = out.currentMonthSpend ? Math.round(out.currentMonthSpend * 100) : 0;
+    }
+  }
+
+  // Convert epoch timestamps to ISO strings for the UI
+  const timestampFields = [
+    "createdAt", "updatedAt", "pausedAt", "startedAt", "completedAt",
+    "cancelledAt", "hiddenAt", "lastHeartbeatAt", "finishedAt",
+    "expiresAt", "claimedAt", "revokedAt", "decidedAt", "decisionAt",
+    "archivedAt", "stoppedAt", "lastTriggeredAt", "lastEnqueuedAt",
+    "lastRunAt", "lastDeliveryAt", "lastInvokedAt", "occurredAt",
+    "resolvedAt", "readAt",
+  ];
+  for (const field of timestampFields) {
+    if (field in out && typeof out[field] === "number" && out[field] > 0) {
+      out[field] = new Date(out[field] * 1000).toISOString();
+    }
+  }
+
   return out;
 }

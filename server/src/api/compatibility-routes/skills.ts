@@ -7,9 +7,10 @@ import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import { toJson, enrichRow, httpError, paginate, nowEpoch, slugify } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
+import type { AppEnv } from "../types.js";
 
 export function skillRoutes() {
-  const app = new Hono();
+  const app = new Hono<AppEnv>();
 
   // GET /companies/:companyId/skills — list company skills
   app.get(

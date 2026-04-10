@@ -75,3 +75,29 @@ export function labelRoutes() {
 
   return app;
 }
+
+/**
+ * Top-level label routes for non-company-scoped operations.
+ * Mounted at API root level.
+ */
+export function labelTopLevelRoutes() {
+  const app = new Hono<AppEnv>();
+
+  // DELETE /labels/:id — delete label (top-level)
+  app.delete("/labels/:id", (c) => {
+    const id = c.req.param("id");
+    const db = getSqlite();
+
+    const existing = db
+      .prepare("SELECT id FROM labels WHERE id = ?")
+      .get(id);
+    if (!existing) {
+      return httpError(c, 404, "NOT_FOUND", "Label not found");
+    }
+
+    db.prepare("DELETE FROM labels WHERE id = ?").run(id);
+    return c.json({ data: { id, deleted: true } });
+  });
+
+  return app;
+}

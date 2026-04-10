@@ -1,21 +1,16 @@
 /**
  * Database migration.
  *
- * Creates all tables from the Drizzle schema on a fresh database.
- * Uses Drizzle's push approach for local/dev — no migration files needed.
+ * Creates all tables via raw SQL. Idempotent — safe to call on startup.
  */
 
-import { sql } from "drizzle-orm";
-import type { AppDatabase } from "./client.js";
-import * as schema from "./schema.js";
+import type { Database } from "bun:sqlite";
 
 /** Push all tables to the database. Idempotent — safe to call on startup. */
-export async function migrateDatabase(db: AppDatabase) {
-  // We use raw SQL CREATE TABLE IF NOT EXISTS statements derived from our schema.
-  // This is simpler than drizzle-kit push for embedded local-first use.
+export async function migrateDatabase(db: Database) {
   const tables = getCreateTableStatements();
   for (const stmt of tables) {
-    db.run(sql.raw(stmt));
+    db.exec(stmt);
   }
 }
 

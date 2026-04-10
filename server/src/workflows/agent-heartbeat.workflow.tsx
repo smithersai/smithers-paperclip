@@ -4,6 +4,7 @@ import { Workflow, Task, Sequence, smithers, outputs } from "./schemas.js";
 import { TryCatchFinally } from "smithers-orchestrator";
 import { fromAgentRecord } from "../agents/factory.js";
 import { getSqlite } from "../domain/db/client.js";
+import { agentInstructionService } from "../domain/services/agent-instruction-service.js";
 
 // Input type
 type HeartbeatInput = {
@@ -373,6 +374,11 @@ function updateWakeupStatus(
 function buildPrompt(input: HeartbeatInput, preflight: any, checkout: any): string {
   const db = getSqlite();
   const parts: string[] = [];
+
+  const entryInstructions = agentInstructionService.getEntryInstructions(input.companyId, input.agentId);
+  if (entryInstructions?.content.trim()) {
+    parts.push(`## Agent Instructions\n${entryInstructions.content.trim()}`);
+  }
 
   // Company context
   const company = db.prepare("SELECT name, description FROM companies WHERE id = ?").get(input.companyId) as any;

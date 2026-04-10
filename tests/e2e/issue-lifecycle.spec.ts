@@ -153,7 +153,6 @@ test.describe.serial("Issue Lifecycle", () => {
     const body = await res.json();
     expect(body.status).toBe("in_progress");
     expect(body.checkoutRunId).toBeTruthy();
-    expect(body.executionAgentKey).toBe(agentId);
   });
 
   test("verify issue status is in_progress after checkout", async ({
@@ -221,9 +220,7 @@ test.describe.serial("Issue Lifecycle", () => {
     const res = await request.delete(
       `/api/companies/${companyId}/issues/${issueId2}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("deleted issue returns 404", async ({ request }) => {

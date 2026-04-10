@@ -5,7 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, httpError, nowEpoch } from "../helpers.js";
+import { toJson, httpError, nowEpoch, requireCompanyAccess } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
@@ -18,7 +18,7 @@ export function secretRoutes() {
     "/companies/:companyId/secrets",
     companyScopeMiddleware(),
     (c) => {
-      const companyId = c.req.param("companyId");
+      const companyId = c.req.param("companyId") as string;
       const db = getSqlite();
 
       const rows = db
@@ -27,7 +27,7 @@ export function secretRoutes() {
         )
         .all(companyId);
 
-      return c.json({ data: rows.map((r) => toJson(r)) });
+      return c.json(rows.map((r) => toJson(r)));
     }
   );
 
@@ -36,7 +36,7 @@ export function secretRoutes() {
     "/companies/:companyId/secrets",
     companyScopeMiddleware(),
     async (c) => {
-      const companyId = c.req.param("companyId");
+      const companyId = c.req.param("companyId") as string;
       const body = await c.req.json();
       const db = getSqlite();
       const actor = c.get("actor") as Actor;
@@ -96,13 +96,13 @@ export function secretRoutes() {
           "SELECT id, company_id, name, provider, latest_version, description, created_at, updated_at FROM company_secrets WHERE id = ?"
         )
         .get(id);
-      return c.json({ data: toJson(row) }, 201);
+      return c.json(toJson(row), 201);
     }
   );
 
   // PATCH /secrets/:id — update metadata
   app.patch("/secrets/:id", async (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -112,6 +112,8 @@ export function secretRoutes() {
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Secret not found");
     }
+    const accessError = requireCompanyAccess(c, existing.company_id);
+    if (accessError) return accessError;
 
     const sets: string[] = [];
     const vals: any[] = [];
@@ -151,29 +153,32 @@ export function secretRoutes() {
         "SELECT id, company_id, name, provider, latest_version, description, created_at, updated_at FROM company_secrets WHERE id = ?"
       )
       .get(id);
-    return c.json({ data: toJson(row) });
+    return c.json(toJson(row));
   });
 
   // DELETE /secrets/:id — delete
   app.delete("/secrets/:id", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
-      .prepare("SELECT id FROM company_secrets WHERE id = ?")
-      .get(id);
+      .prepare("SELECT id, company_id FROM company_secrets WHERE id = ?")
+      .get(id) as any;
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Secret not found");
     }
+    const accessError = requireCompanyAccess(c, existing.company_id);
+    if (accessError) return accessError;
 
+    // Secret deletion used to be global by id and relied on callers not knowing ids.
     db.prepare("DELETE FROM secret_versions WHERE secret_id = ?").run(id);
     db.prepare("DELETE FROM company_secrets WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   // POST /secrets/:id/rotate — rotate
   app.post("/secrets/:id/rotate", async (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -187,16 +192,23 @@ export function secretRoutes() {
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Secret not found");
     }
+    const accessError = requireCompanyAccess(c, existing.company_id);
+    if (accessError) return accessError;
 
     const now = nowEpoch();
-    const newVersion = existing.latest_version + 1;
     const encryptedValue = encryptSecret(body.value);
     const fingerprint = createHash("sha256")
       .update(body.value)
       .digest("hex")
       .slice(0, 16);
+    let newVersion = 0;
 
     const rotate = db.transaction(() => {
+      // Version allocation used to happen before the transaction and could race.
+      const maxRow = db
+        .prepare("SELECT COALESCE(MAX(version), 0) AS max_version FROM secret_versions WHERE secret_id = ? AND company_id = ?")
+        .get(id, existing.company_id) as { max_version: number };
+      newVersion = Number(maxRow.max_version ?? 0) + 1;
       const versionId = randomUUID();
       db.prepare(
         `INSERT INTO secret_versions (id, secret_id, company_id, encrypted_value, fingerprint, version, created_at)
@@ -215,7 +227,7 @@ export function secretRoutes() {
         "SELECT id, company_id, name, provider, latest_version, description, created_at, updated_at FROM company_secrets WHERE id = ?"
       )
       .get(id);
-    return c.json({ data: toJson(row) });
+    return c.json(toJson(row));
   });
 
   return app;

@@ -16,7 +16,7 @@ export function goalRoutes() {
 
   // GET / — list goals
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
     const status = c.req.query("status");
@@ -38,12 +38,12 @@ export function goalRoutes() {
     params.push(limit, offset);
 
     const rows = db.prepare(query).all(...params);
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "goal"))));
   });
 
   // POST / — create goal
   app.post("/", async (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -91,13 +91,13 @@ export function goalRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM goals WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "goal")), 201);
   });
 
   // GET /:id — get goal
   app.get("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const row = db
@@ -107,13 +107,13 @@ export function goalRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Goal not found");
     }
 
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "goal")));
   });
 
   // PATCH /:id — update goal
   app.patch("/:id", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -153,13 +153,13 @@ export function goalRoutes() {
     db.prepare(`UPDATE goals SET ${sets.join(", ")} WHERE id = ?`).run(...vals);
 
     const row = db.prepare("SELECT * FROM goals WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "goal")));
   });
 
   // DELETE /:id — delete goal
   app.delete("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -173,7 +173,7 @@ export function goalRoutes() {
     db.prepare("UPDATE routines SET goal_id = NULL WHERE goal_id = ?").run(id);
     db.prepare("DELETE FROM project_goals WHERE goal_id = ?").run(id);
     db.prepare("DELETE FROM goals WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   return app;

@@ -17,7 +17,7 @@ export function inboxRoutes() {
 
   // GET / — inbox items (issues with unread state)
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
     const actor = c.get("actor") as Actor;
@@ -66,20 +66,20 @@ export function inboxRoutes() {
     const rows = db.prepare(query).all(...params);
 
     const items = rows.map((r: any) => {
-      const issue = toJson(enrichRow(r));
+      const issue = toJson(enrichRow(r, "issue"));
       issue.isRead = r.read_at !== null && r.read_at >= r.updated_at;
       issue.readAt = r.read_at;
       issue.archivedAt = r.archived_at;
       return issue;
     });
 
-    return c.json({ data: items });
+    return c.json(items);
   });
 
   // POST /:issueId/read — mark issue as read
   app.post("/:issueId/read", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
@@ -109,13 +109,13 @@ export function inboxRoutes() {
       ).run(randomUUID(), issueId, userId, now);
     }
 
-    return c.json({ data: { issueId, readAt: now } });
+    return c.json({ issueId, readAt: now });
   });
 
   // POST /:issueId/archive — archive issue from inbox
   app.post("/:issueId/archive", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
@@ -132,7 +132,7 @@ export function inboxRoutes() {
       .prepare("SELECT id FROM inbox_archives WHERE issue_id = ? AND user_id = ?")
       .get(issueId, userId);
     if (existing) {
-      return c.json({ data: { issueId, archived: true } });
+      return c.json({ issueId, archived: true });
     }
 
     const now = nowEpoch();
@@ -140,13 +140,13 @@ export function inboxRoutes() {
       "INSERT INTO inbox_archives (id, issue_id, user_id, archived_at) VALUES (?, ?, ?, ?)"
     ).run(randomUUID(), issueId, userId, now);
 
-    return c.json({ data: { issueId, archived: true, archivedAt: now } });
+    return c.json({ issueId, archived: true, archivedAt: now });
   });
 
   // POST /:issueId/unarchive — unarchive issue
   app.post("/:issueId/unarchive", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
@@ -163,13 +163,13 @@ export function inboxRoutes() {
       userId
     );
 
-    return c.json({ data: { issueId, archived: false } });
+    return c.json({ issueId, archived: false });
   });
 
   // DELETE /:issueId/read — mark issue as unread
   app.delete("/:issueId/read", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
@@ -186,7 +186,7 @@ export function inboxRoutes() {
       userId
     );
 
-    return c.json({ data: { issueId, unread: true } });
+    return c.body(null, 204);
   });
 
   return app;
@@ -201,7 +201,7 @@ export function inboxActionRoutes() {
 
   // GET /companies/:companyId/sidebar-badges — sidebar badge counts
   app.get("/companies/:companyId/sidebar-badges", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
@@ -249,18 +249,16 @@ export function inboxActionRoutes() {
     ).cnt;
 
     return c.json({
-      data: {
         inbox: unreadCount,
         approvals: pendingApprovals,
         activeRuns,
         openIssues,
-      },
-    });
+      });
   });
 
   // POST /issues/:issueId/read — mark issue read (top-level)
   app.post("/issues/:issueId/read", (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
@@ -283,12 +281,12 @@ export function inboxActionRoutes() {
       ).run(randomUUID(), issueId, userId, now);
     }
 
-    return c.json({ data: { issueId, readAt: now } });
+    return c.json({ issueId, readAt: now });
   });
 
   // DELETE /issues/:issueId/read — mark issue unread (top-level)
   app.delete("/issues/:issueId/read", (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
@@ -303,12 +301,12 @@ export function inboxActionRoutes() {
       userId
     );
 
-    return c.json({ data: { issueId, unread: true } });
+    return c.body(null, 204);
   });
 
   // POST /issues/:issueId/inbox-archive — archive
   app.post("/issues/:issueId/inbox-archive", (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
@@ -322,7 +320,7 @@ export function inboxActionRoutes() {
       .prepare("SELECT id FROM inbox_archives WHERE issue_id = ? AND user_id = ?")
       .get(issueId, userId);
     if (existing) {
-      return c.json({ data: { issueId, archived: true } });
+      return c.json({ issueId, archived: true });
     }
 
     const now = nowEpoch();
@@ -330,12 +328,12 @@ export function inboxActionRoutes() {
       "INSERT INTO inbox_archives (id, issue_id, user_id, archived_at) VALUES (?, ?, ?, ?)"
     ).run(randomUUID(), issueId, userId, now);
 
-    return c.json({ data: { issueId, archived: true, archivedAt: now } });
+    return c.json({ issueId, archived: true, archivedAt: now });
   });
 
   // DELETE /issues/:issueId/inbox-archive — unarchive
   app.delete("/issues/:issueId/inbox-archive", (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
@@ -350,7 +348,7 @@ export function inboxActionRoutes() {
       userId
     );
 
-    return c.json({ data: { issueId, archived: false } });
+    return c.body(null, 204);
   });
 
   return app;

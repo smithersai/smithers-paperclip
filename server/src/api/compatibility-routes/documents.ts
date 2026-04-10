@@ -5,7 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js";
+import { toJson, httpError, paginate, nowEpoch } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
@@ -17,8 +17,8 @@ export function documentRoutes() {
 
   // GET / — list documents for issue
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
 
     const issue = db
@@ -34,13 +34,13 @@ export function documentRoutes() {
       )
       .all(issueId, companyId);
 
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // POST / — create/update document by key (upsert)
   app.post("/", async (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const body = await c.req.json();
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
@@ -83,7 +83,7 @@ export function documentRoutes() {
       ).run(body.body ?? "", now, existing.id);
 
       const row = db.prepare("SELECT * FROM documents WHERE id = ?").get(existing.id);
-      return c.json({ data: toJson(row) });
+      return c.json(toJson(row));
     }
 
     // Create new document
@@ -94,14 +94,14 @@ export function documentRoutes() {
     ).run(id, companyId, issueId, body.key, body.body ?? "", now, now);
 
     const row = db.prepare("SELECT * FROM documents WHERE id = ?").get(id);
-    return c.json({ data: toJson(row) }, 201);
+    return c.json(toJson(row), 201);
   });
 
   // GET /:key — get document by key
   app.get("/:key", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
-    const key = c.req.param("key");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
+    const key = c.req.param("key") as string;
     const db = getSqlite();
 
     const row = db
@@ -113,14 +113,14 @@ export function documentRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Document not found");
     }
 
-    return c.json({ data: toJson(row) });
+    return c.json(toJson(row));
   });
 
   // GET /:key/revisions — list revisions
   app.get("/:key/revisions", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
-    const key = c.req.param("key");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
+    const key = c.req.param("key") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -139,15 +139,15 @@ export function documentRoutes() {
       )
       .all(doc.id, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // POST /:key/restore/:revisionId — restore to revision
   app.post("/:key/restore/:revisionId", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
-    const key = c.req.param("key");
-    const revisionId = c.req.param("revisionId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
+    const key = c.req.param("key") as string;
+    const revisionId = c.req.param("revisionId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
 
@@ -190,7 +190,7 @@ export function documentRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM documents WHERE id = ?").get(doc.id);
-    return c.json({ data: toJson(row) });
+    return c.json(toJson(row));
   });
 
   return app;

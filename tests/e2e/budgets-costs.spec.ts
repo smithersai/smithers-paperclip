@@ -129,12 +129,12 @@ test.describe.serial("Budgets and Costs", () => {
   });
 
   test("delete budget policy", async ({ request }) => {
+    await ensureBudgetPolicy(request);
+
     const res = await request.delete(
       `/api/companies/${companyId}/budgets/${policyId}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("deleted policy is gone from list", async ({ request }) => {
@@ -160,4 +160,30 @@ test.describe.serial("Budgets and Costs", () => {
     const res = await request.delete(`/api/companies/${companyId}`);
     expect(res.ok()).toBeTruthy();
   });
+
+  async function ensureBudgetPolicy(request: any) {
+    if (companyId && policyId) return;
+
+    if (!companyId) {
+      const companyRes = await request.post("/api/companies", {
+        data: { name: "Budget Co" },
+      });
+      expect(companyRes.status()).toBe(201);
+      companyId = (await companyRes.json()).id;
+    }
+
+    const policyRes = await request.post(`/api/companies/${companyId}/budgets`, {
+      data: {
+        scope: "company",
+        amount: 1000,
+        metric: "billed_cents",
+        window: "calendar_month_utc",
+        warningPct: 80,
+        hardStop: true,
+        notifications: true,
+      },
+    });
+    expect(policyRes.status()).toBe(201);
+    policyId = (await policyRes.json()).id;
+  }
 });

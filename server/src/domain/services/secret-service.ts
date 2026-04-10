@@ -51,6 +51,7 @@ function fingerprint(value: string): string {
 }
 
 export const secretService = {
+  /** List secrets for a company. */
   list(companyId: string) {
     // Return metadata only, never encrypted values
     const rows = db()
@@ -66,6 +67,7 @@ export const secretService = {
     return toCamelArray(rows);
   },
 
+  /** Create a secret for a company. */
   create(
     companyId: string,
     data: {
@@ -111,6 +113,7 @@ export const secretService = {
     return toCamel(row);
   },
 
+  /** Update a secret for a company. */
   update(companyId: string, id: string, data: { name?: string; description?: string }) {
     const sets: string[] = [];
     const params: any[] = [];
@@ -153,39 +156,45 @@ export const secretService = {
     return row ? toCamel(row) : null;
   },
 
+  /** Delete a secret for a company. */
   delete(companyId: string, id: string) {
     // Cascade will delete secret_versions
     db().prepare("DELETE FROM company_secrets WHERE id = ? AND company_id = ?").run(id, companyId);
   },
 
+  /** Rotate a secret value. */
   rotate(companyId: string, id: string, newValue: string) {
     const now = nowEpoch();
 
-    // Get current max version
-    const maxRow = db()
-      .prepare("SELECT COALESCE(MAX(version), 0) as max_version FROM secret_versions WHERE secret_id = ? AND company_id = ?")
-      .get(id, companyId) as { max_version: number };
-
-    const newVersion = maxRow.max_version + 1;
-    const versionId = randomUUID();
     const encryptedValue = encrypt(newValue);
     const fp = fingerprint(newValue);
+    let newVersion = 0;
 
-    db()
-      .prepare(
-        `INSERT INTO secret_versions (id, secret_id, company_id, encrypted_value, fingerprint, version, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(versionId, id, companyId, encryptedValue, fp, newVersion, now);
+    const rotate = db().transaction(() => {
+      // Version allocation used to happen outside the transaction and could race.
+      const maxRow = db()
+        .prepare("SELECT COALESCE(MAX(version), 0) as max_version FROM secret_versions WHERE secret_id = ? AND company_id = ?")
+        .get(id, companyId) as { max_version: number };
 
-    // Update secret updated_at
-    db()
-      .prepare("UPDATE company_secrets SET updated_at = ? WHERE id = ? AND company_id = ?")
-      .run(now, id, companyId);
+      newVersion = Number(maxRow.max_version ?? 0) + 1;
+      const versionId = randomUUID();
+      db()
+        .prepare(
+          `INSERT INTO secret_versions (id, secret_id, company_id, encrypted_value, fingerprint, version, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(versionId, id, companyId, encryptedValue, fp, newVersion, now);
+
+      db()
+        .prepare("UPDATE company_secrets SET updated_at = ? WHERE id = ? AND company_id = ?")
+        .run(now, id, companyId);
+    });
+    rotate();
 
     return { version: newVersion, fingerprint: fp };
   },
 
+  /** Resolve a secret value by name. */
   resolve(companyId: string, name: string): string | null {
     // Decrypt and return value (runtime only)
     const secret = db()

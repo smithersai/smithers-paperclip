@@ -18,7 +18,7 @@ export function accessRoutes() {
     "/companies/:companyId/invites",
     companyScopeMiddleware(),
     async (c) => {
-      const companyId = c.req.param("companyId");
+      const companyId = c.req.param("companyId") as string;
       const body = await c.req.json();
       const db = getSqlite();
       const actor = c.get("actor") as Actor;
@@ -49,7 +49,6 @@ export function accessRoutes() {
 
       return c.json(
         {
-          data: {
             id,
             companyId,
             token: rawToken,
@@ -59,7 +58,6 @@ export function accessRoutes() {
             expiresAt,
             createdAt: now,
           },
-        },
         201
       );
     }
@@ -67,7 +65,7 @@ export function accessRoutes() {
 
   // GET /invites/:token — get invite info
   app.get("/invites/:token", (c) => {
-    const token = c.req.param("token");
+    const token = c.req.param("token") as string;
     const db = getSqlite();
 
     const tokenHash = createHash("sha256").update(token).digest("hex");
@@ -94,7 +92,6 @@ export function accessRoutes() {
       .get(invite.company_id) as any;
 
     return c.json({
-      data: {
         id: invite.id,
         companyId: invite.company_id,
         companyName: company?.name ?? null,
@@ -102,16 +99,18 @@ export function accessRoutes() {
         allowedJoinTypes: invite.allowed_join_types,
         message: invite.message,
         expiresAt: invite.expires_at,
-      },
-    });
+      });
   });
 
   // POST /invites/:token/accept — accept invite
-  app.post("/invites/:token/accept", async (c) => {
-    const token = c.req.param("token");
-    const body = await c.req.json().catch(() => ({}));
+  app.post("/invites/:token/accept", (c) => {
+    const token = c.req.param("token") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
+    if (!actor || actor.type === "none") {
+      // Anonymous invite acceptance used to burn tokens without creating membership.
+      return httpError(c, 401, "UNAUTHORIZED", "Authentication required");
+    }
 
     const tokenHash = createHash("sha256").update(token).digest("hex");
     const invite = db
@@ -156,12 +155,10 @@ export function accessRoutes() {
     accept();
 
     return c.json({
-      data: {
         accepted: true,
         companyId: invite.company_id,
         inviteId: invite.id,
-      },
-    });
+      });
   });
 
   // GET /companies/:companyId/join-requests — list
@@ -169,7 +166,7 @@ export function accessRoutes() {
     "/companies/:companyId/join-requests",
     companyScopeMiddleware(),
     (c) => {
-      const companyId = c.req.param("companyId");
+      const companyId = c.req.param("companyId") as string;
       const db = getSqlite();
       const status = c.req.query("status");
 
@@ -184,7 +181,7 @@ export function accessRoutes() {
       query += " ORDER BY created_at DESC";
 
       const rows = db.prepare(query).all(...params);
-      return c.json({ data: rows.map((r) => toJson(r)) });
+      return c.json(rows.map((r) => toJson(r)));
     }
   );
 
@@ -193,8 +190,8 @@ export function accessRoutes() {
     "/companies/:companyId/join-requests/:id/approve",
     companyScopeMiddleware(),
     (c) => {
-      const companyId = c.req.param("companyId");
-      const id = c.req.param("id");
+      const companyId = c.req.param("companyId") as string;
+      const id = c.req.param("id") as string;
       const db = getSqlite();
       const actor = c.get("actor") as Actor;
 
@@ -244,7 +241,7 @@ export function accessRoutes() {
       const updated = db
         .prepare("SELECT * FROM join_requests WHERE id = ?")
         .get(id);
-      return c.json({ data: toJson(updated) });
+      return c.json(toJson(updated));
     }
   );
 
@@ -253,8 +250,8 @@ export function accessRoutes() {
     "/companies/:companyId/join-requests/:id/reject",
     companyScopeMiddleware(),
     (c) => {
-      const companyId = c.req.param("companyId");
-      const id = c.req.param("id");
+      const companyId = c.req.param("companyId") as string;
+      const id = c.req.param("id") as string;
       const db = getSqlite();
       const actor = c.get("actor") as Actor;
 
@@ -284,7 +281,7 @@ export function accessRoutes() {
       const updated = db
         .prepare("SELECT * FROM join_requests WHERE id = ?")
         .get(id);
-      return c.json({ data: toJson(updated) });
+      return c.json(toJson(updated));
     }
   );
 

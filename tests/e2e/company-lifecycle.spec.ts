@@ -88,10 +88,10 @@ test.describe.serial("Company Lifecycle", () => {
   });
 
   test("delete company", async ({ request }) => {
+    await ensureCompany(request);
+
     const res = await request.delete(`/api/companies/${companyId}`);
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("deleted company is gone from list", async ({ request }) => {
@@ -131,4 +131,16 @@ test.describe.serial("Company Lifecycle", () => {
     const cid = (await create.json()).id;
     await request.delete(`/api/companies/${cid}`);
   });
+
+  async function ensureCompany(request: any) {
+    if (companyId) return;
+
+    const res = await request.post("/api/companies", {
+      data: { name: "Test Corp", description: "An integration test company" },
+    });
+    expect(res.status()).toBe(201);
+    const body = await res.json();
+    companyId = body.id;
+    issuePrefix = body.issuePrefix;
+  }
 });

@@ -14,6 +14,7 @@ function db() {
 }
 
 export const instanceSettingsService = {
+  /** Fetch an instance setting value. */
   get(key: string): string | null {
     const row = db()
       .prepare("SELECT value FROM instance_settings WHERE key = ?")
@@ -21,6 +22,7 @@ export const instanceSettingsService = {
     return row?.value ?? null;
   },
 
+  /** Persist an instance setting value. */
   set(key: string, value: string) {
     const now = nowEpoch();
     db()
@@ -32,6 +34,7 @@ export const instanceSettingsService = {
       .run(key, value, now);
   },
 
+  /** Fetch all instance settings. */
   getAll(): Record<string, string> {
     const rows = db()
       .prepare("SELECT key, value FROM instance_settings ORDER BY key")
@@ -43,6 +46,7 @@ export const instanceSettingsService = {
     return result;
   },
 
+  /** Update multiple instance settings. */
   updateBatch(settings: Record<string, string>) {
     const now = nowEpoch();
     const stmt = db().prepare(

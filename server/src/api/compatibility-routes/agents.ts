@@ -25,6 +25,10 @@ import {
   publishRunStatus,
 } from "../../events/live-events.js";
 import { invokeWorkflowRun } from "../../workflows/gateway.js";
+import {
+  AgentInstructionServiceError,
+  agentInstructionService,
+} from "../../domain/services/agent-instruction-service.js";
 
 type HeartbeatSource = "timer" | "assignment" | "on_demand" | "automation";
 
@@ -35,7 +39,7 @@ export function agentRoutes(config: ServerConfig) {
 
   // GET / — list agents
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
     const status = c.req.query("status");
@@ -55,12 +59,12 @@ export function agentRoutes(config: ServerConfig) {
         .all(companyId, limit, offset);
     }
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "agent"))));
   });
 
   // POST / — create agent
   app.post("/", async (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -115,15 +119,19 @@ export function agentRoutes(config: ServerConfig) {
       now
     );
 
+    agentInstructionService.ensureDefaultBundle(companyId, id, {
+      instanceDir: config.instanceDir,
+    });
+
     const row = db.prepare("SELECT * FROM agents WHERE id = ?").get(id) as any;
     publishAgentActivity(companyId, c.get("actor") as Actor, "agent.created", row);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "agent")), 201);
   });
 
   // GET /:id — get agent detail
   app.get("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const row = db
@@ -146,17 +154,17 @@ export function agentRoutes(config: ServerConfig) {
       )
       .all(id, companyId);
 
-    const enriched = enrichRow(row) as any;
-    enriched._lastRun = lastRun ? toJson(enrichRow(lastRun)) : null;
-    enriched._activeSessions = activeSessions.map((s) => toJson(enrichRow(s)));
+    const enriched = enrichRow(row, "agent") as any;
+    enriched._lastRun = lastRun ? toJson(enrichRow(lastRun, "heartbeatRun")) : null;
+    enriched._activeSessions = activeSessions.map((s) => toJson(enrichRow(s, "agentTaskSession")));
 
-    return c.json({ data: toJson(enriched) });
+    return c.json(toJson(enriched));
   });
 
   // PATCH /:id — update agent
   app.patch("/:id", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -244,13 +252,13 @@ export function agentRoutes(config: ServerConfig) {
     publishAgentActivity(companyId, c.get("actor") as Actor, "agent.updated", row, {
       fields: Object.keys(body),
     });
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "agent")));
   });
 
   // POST /:id/pause — pause agent
   app.post("/:id/pause", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
 
@@ -275,13 +283,13 @@ export function agentRoutes(config: ServerConfig) {
       previousStatus: existing.status,
       reason: body.reason ?? null,
     });
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "agent")));
   });
 
   // POST /:id/resume — resume agent
   app.post("/:id/resume", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -304,13 +312,13 @@ export function agentRoutes(config: ServerConfig) {
     publishAgentActivity(companyId, c.get("actor") as Actor, "agent.status_changed", row, {
       previousStatus: existing.status,
     });
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "agent")));
   });
 
   // POST /:id/terminate — terminate agent (irreversible)
   app.post("/:id/terminate", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -339,13 +347,13 @@ export function agentRoutes(config: ServerConfig) {
       previousStatus: existing.status,
       terminated: true,
     });
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "agent")));
   });
 
   // DELETE /:id — delete agent
   app.delete("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -355,17 +363,29 @@ export function agentRoutes(config: ServerConfig) {
       return httpError(c, 404, "NOT_FOUND", "Agent not found");
     }
 
+    const now = nowEpoch();
+    // Physical agent deletes break foreign keys from issues, runs, goals, and projects.
+    const terminate = db.transaction(() => {
+      db.prepare(
+        "UPDATE agent_api_keys SET revoked_at = ? WHERE agent_id = ? AND company_id = ? AND revoked_at IS NULL",
+      ).run(now, id, companyId);
+      db.prepare("UPDATE agents SET status = 'terminated', updated_at = ? WHERE id = ? AND company_id = ?").run(
+        now,
+        id,
+        companyId,
+      );
+    });
+    terminate();
     publishAgentActivity(companyId, c.get("actor") as Actor, "agent.deleted", { id }, {
       deleted: true,
     });
-    db.prepare("DELETE FROM agents WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   // GET /:id/keys — list API keys for agent
   app.get("/:id/keys", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const agent = db
@@ -381,13 +401,13 @@ export function agentRoutes(config: ServerConfig) {
       )
       .all(id);
 
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // POST /:id/keys — create API key
   app.post("/:id/keys", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
 
@@ -414,7 +434,6 @@ export function agentRoutes(config: ServerConfig) {
 
     return c.json(
       {
-        data: {
           id: keyId,
           agentId: id,
           companyId,
@@ -423,16 +442,15 @@ export function agentRoutes(config: ServerConfig) {
           key: rawKey, // Only returned on creation
           createdAt: epochToIso(now),
         },
-      },
       201
     );
   });
 
   // DELETE /:id/keys/:keyId — revoke API key
   app.delete("/:id/keys/:keyId", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
-    const keyId = c.req.param("keyId");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
+    const keyId = c.req.param("keyId") as string;
     const db = getSqlite();
 
     const key = db
@@ -446,13 +464,13 @@ export function agentRoutes(config: ServerConfig) {
 
     const now = nowEpoch();
     db.prepare("UPDATE agent_api_keys SET revoked_at = ? WHERE id = ?").run(now, keyId);
-    return c.json({ data: { id: keyId, revoked: true } });
+    return c.body(null, 204);
   });
 
   // GET /:id/config-revisions — list config revisions
   app.get("/:id/config-revisions", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -462,18 +480,43 @@ export function agentRoutes(config: ServerConfig) {
       )
       .all(id, companyId, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "agent"))));
+  });
+
+  // GET /:id/instructions-bundle — bundle metadata and files
+  app.get("/:id/instructions-bundle", (c) => {
+    return getInstructionsBundle(c, config, c.req.param("companyId") as string);
+  });
+
+  // PATCH /:id/instructions-bundle — update mode/rootPath/entryFile
+  app.patch("/:id/instructions-bundle", (c) => {
+    return updateInstructionsBundle(c, config, c.req.param("companyId") as string);
+  });
+
+  // GET /:id/instructions-bundle/file?path=X — read instruction file
+  app.get("/:id/instructions-bundle/file", (c) => {
+    return getInstructionFile(c, config, c.req.param("companyId") as string);
+  });
+
+  // PUT /:id/instructions-bundle/file — create/update instruction file
+  app.put("/:id/instructions-bundle/file", (c) => {
+    return saveInstructionFile(c, config, c.req.param("companyId") as string);
+  });
+
+  // DELETE /:id/instructions-bundle/file?path=X — delete instruction file
+  app.delete("/:id/instructions-bundle/file", (c) => {
+    return deleteInstructionFile(c, config, c.req.param("companyId") as string);
   });
 
   // POST /:id/heartbeat/invoke — queue and start an agent heartbeat workflow
   app.post("/:id/heartbeat/invoke", (c) => {
-    return invokeHeartbeat(c, config, c.req.param("companyId"));
+    return invokeHeartbeat(c, config, c.req.param("companyId") as string);
   });
 
   // POST /:id/wakeup — manual wakeup request
   app.post("/:id/wakeup", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
 
@@ -521,7 +564,7 @@ export function agentRoutes(config: ServerConfig) {
       triggerDetail: body.triggerDetail ?? null,
       reason: body.reason ?? "Manual wakeup",
     });
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "agent")), 201);
   });
 
   return app;
@@ -529,6 +572,31 @@ export function agentRoutes(config: ServerConfig) {
 
 export function agentTopLevelRoutes(config: ServerConfig) {
   const app = new Hono<AppEnv>();
+
+  // GET /agents/:id/instructions-bundle?companyId=... — UI compatibility route
+  app.get("/agents/:id/instructions-bundle", (c) => {
+    return getInstructionsBundle(c, config);
+  });
+
+  // PATCH /agents/:id/instructions-bundle?companyId=... — UI compatibility route
+  app.patch("/agents/:id/instructions-bundle", (c) => {
+    return updateInstructionsBundle(c, config);
+  });
+
+  // GET /agents/:id/instructions-bundle/file?path=X&companyId=... — UI compatibility route
+  app.get("/agents/:id/instructions-bundle/file", (c) => {
+    return getInstructionFile(c, config);
+  });
+
+  // PUT /agents/:id/instructions-bundle/file?companyId=... — UI compatibility route
+  app.put("/agents/:id/instructions-bundle/file", (c) => {
+    return saveInstructionFile(c, config);
+  });
+
+  // DELETE /agents/:id/instructions-bundle/file?path=X&companyId=... — UI compatibility route
+  app.delete("/agents/:id/instructions-bundle/file", (c) => {
+    return deleteInstructionFile(c, config);
+  });
 
   // POST /agents/:id/heartbeat/invoke?companyId=... — UI compatibility route
   app.post("/agents/:id/heartbeat/invoke", (c) => {
@@ -538,12 +606,155 @@ export function agentTopLevelRoutes(config: ServerConfig) {
   return app;
 }
 
+function getInstructionsBundle(
+  c: Context<AppEnv>,
+  config: ServerConfig,
+  routeCompanyId?: string,
+) {
+  const resolved = resolveInstructionRouteAgent(c, routeCompanyId);
+  if ("response" in resolved) return resolved.response;
+
+  try {
+    const bundle = agentInstructionService.getBundle(resolved.agent.company_id, resolved.agent.id, {
+      instanceDir: config.instanceDir,
+    });
+    if (!bundle) return httpError(c, 404, "NOT_FOUND", "Agent not found");
+    return c.json(bundle);
+  } catch (error) {
+    return instructionServiceError(c, error);
+  }
+}
+
+async function updateInstructionsBundle(
+  c: Context<AppEnv>,
+  config: ServerConfig,
+  routeCompanyId?: string,
+) {
+  const resolved = resolveInstructionRouteAgent(c, routeCompanyId);
+  if ("response" in resolved) return resolved.response;
+
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const bundle = agentInstructionService.updateBundle(
+      resolved.agent.company_id,
+      resolved.agent.id,
+      body,
+      { instanceDir: config.instanceDir },
+    );
+    return c.json(bundle);
+  } catch (error) {
+    return instructionServiceError(c, error);
+  }
+}
+
+function getInstructionFile(
+  c: Context<AppEnv>,
+  config: ServerConfig,
+  routeCompanyId?: string,
+) {
+  const resolved = resolveInstructionRouteAgent(c, routeCompanyId);
+  if ("response" in resolved) return resolved.response;
+
+  const path = c.req.query("path");
+  if (!path) return httpError(c, 400, "VALIDATION", "path is required");
+
+  try {
+    const file = agentInstructionService.getFile(
+      resolved.agent.company_id,
+      resolved.agent.id,
+      path,
+      { instanceDir: config.instanceDir },
+    );
+    return c.json(file);
+  } catch (error) {
+    return instructionServiceError(c, error);
+  }
+}
+
+async function saveInstructionFile(
+  c: Context<AppEnv>,
+  config: ServerConfig,
+  routeCompanyId?: string,
+) {
+  const resolved = resolveInstructionRouteAgent(c, routeCompanyId);
+  if ("response" in resolved) return resolved.response;
+
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const file = agentInstructionService.saveFile(
+      resolved.agent.company_id,
+      resolved.agent.id,
+      body,
+      { instanceDir: config.instanceDir },
+    );
+    return c.json(file);
+  } catch (error) {
+    return instructionServiceError(c, error);
+  }
+}
+
+function deleteInstructionFile(
+  c: Context<AppEnv>,
+  config: ServerConfig,
+  routeCompanyId?: string,
+) {
+  const resolved = resolveInstructionRouteAgent(c, routeCompanyId);
+  if ("response" in resolved) return resolved.response;
+
+  const path = c.req.query("path");
+  if (!path) return httpError(c, 400, "VALIDATION", "path is required");
+
+  try {
+    agentInstructionService.deleteFile(
+      resolved.agent.company_id,
+      resolved.agent.id,
+      path,
+      { instanceDir: config.instanceDir },
+    );
+    return c.body(null, 204);
+  } catch (error) {
+    return instructionServiceError(c, error);
+  }
+}
+
+function resolveInstructionRouteAgent(
+  c: Context<AppEnv>,
+  routeCompanyId?: string,
+): { response: Response } | { agent: any } {
+  const id = c.req.param("id") as string;
+  if (!id) {
+    return { response: httpError(c, 400, "VALIDATION", "Agent id is required") as unknown as Response };
+  }
+
+  const requestedCompanyId = routeCompanyId || c.req.query("companyId");
+  const db = getSqlite();
+  const agent = resolveAgent(db, id, requestedCompanyId);
+  if (!agent) {
+    return { response: httpError(c, 404, "NOT_FOUND", "Agent not found") as unknown as Response };
+  }
+
+  const actor = c.get("actor") as Actor | undefined;
+  if (actor && actor.type !== "none" && !actor.companyIds.includes(agent.company_id)) {
+    return { response: httpError(c, 403, "FORBIDDEN", "Access to this company is denied") as unknown as Response };
+  }
+
+  return { agent };
+}
+
+function instructionServiceError(c: Context<AppEnv>, error: unknown): Response {
+  if (error instanceof AgentInstructionServiceError) {
+    return httpError(c, error.status, error.code, error.message) as unknown as Response;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return httpError(c, 500, "INTERNAL", message) as unknown as Response;
+}
+
 async function invokeHeartbeat(
   c: Context<AppEnv>,
   config: ServerConfig,
   routeCompanyId?: string,
 ) {
-  const id = c.req.param("id");
+  const id = c.req.param("id") as string;
   if (!id) {
     return httpError(c, 400, "VALIDATION", "Agent id is required");
   }
@@ -649,7 +860,7 @@ async function invokeHeartbeat(
   });
 
   const row = db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(runId);
-  return c.json({ data: toJson(enrichRow(row)) }, 202);
+  return c.json(toJson(enrichRow(row, "heartbeatRun")), 201);
 }
 
 function resolveAgent(db: any, id: string, companyId?: string | null) {

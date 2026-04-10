@@ -4,11 +4,15 @@
 
 import { Hono } from "hono";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, httpError, nowEpoch } from "../helpers.js";
+import { httpError, nowEpoch } from "../helpers.js";
+import { requireBoard } from "../middleware/auth.js";
 import type { AppEnv } from "../types.js";
 
 export function settingsRoutes() {
   const app = new Hono<AppEnv>();
+
+  // Instance settings were reachable without an actor; only board users may read or mutate them.
+  app.use("*", requireBoard());
 
   // GET /settings — get all instance settings
   app.get("/settings", (c) => {
@@ -30,7 +34,7 @@ export function settingsRoutes() {
       }
     }
 
-    return c.json({ data: settings });
+    return c.json(settings);
   });
 
   // PATCH /settings — update instance settings
@@ -75,7 +79,7 @@ export function settingsRoutes() {
       }
     }
 
-    return c.json({ data: settings });
+    return c.json(settings);
   });
 
   // GET /settings/general — get general settings
@@ -108,7 +112,7 @@ export function settingsRoutes() {
       }
     }
 
-    return c.json({ data: settings });
+    return c.json(settings);
   });
 
   // PATCH /settings/general — update general settings
@@ -164,7 +168,7 @@ export function settingsRoutes() {
       }
     }
 
-    return c.json({ data: settings });
+    return c.json(settings);
   });
 
   // GET /settings/experimental — get experimental settings
@@ -196,7 +200,7 @@ export function settingsRoutes() {
       }
     }
 
-    return c.json({ data: settings });
+    return c.json(settings);
   });
 
   // PATCH /settings/experimental — update experimental settings
@@ -251,7 +255,7 @@ export function settingsRoutes() {
       }
     }
 
-    return c.json({ data: settings });
+    return c.json(settings);
   });
 
   return app;

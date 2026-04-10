@@ -1,11 +1,15 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { subscribeLiveEvents } from "../../events/live-events.js";
+import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 
 const app = new Hono<AppEnv>();
 
 app.get("/companies/:companyId/events/ws", companyScopeMiddleware(), (c) => {
+  const accessError = requireLiveEventsAccess(c);
+  if (accessError) return accessError;
+
   return c.text("WebSocket upgrade required", 426, {
     "Content-Type": "text/plain; charset=utf-8",
     "Upgrade": "websocket",
@@ -13,7 +17,10 @@ app.get("/companies/:companyId/events/ws", companyScopeMiddleware(), (c) => {
 });
 
 app.get("/companies/:companyId/events/sse", companyScopeMiddleware(), (c) => {
-  const companyId = c.req.param("companyId");
+  const accessError = requireLiveEventsAccess(c);
+  if (accessError) return accessError;
+
+  const companyId = c.req.param("companyId") as string;
   const encoder = new TextEncoder();
   let cleanup: (() => void) | null = null;
 
@@ -67,5 +74,32 @@ app.get("/companies/:companyId/events/sse", companyScopeMiddleware(), (c) => {
     },
   });
 });
+
+function requireLiveEventsAccess(c: Context<AppEnv>): Response | null {
+  const actor = c.get("actor") as Actor | undefined;
+  if (!actor || actor.type === "none") {
+    return c.json(
+      { error: { code: "UNAUTHORIZED", message: "Authentication required" } },
+      401,
+    );
+  }
+
+  const companyId = c.req.param("companyId") as string;
+  if (!companyId) {
+    return c.json(
+      { error: { code: "BAD_REQUEST", message: "Missing companyId parameter" } },
+      400,
+    );
+  }
+
+  if (!actor.companyIds.includes(companyId)) {
+    return c.json(
+      { error: { code: "FORBIDDEN", message: "Access to this company is denied" } },
+      403,
+    );
+  }
+
+  return null;
+}
 
 export { app as wsEventsRoutes };

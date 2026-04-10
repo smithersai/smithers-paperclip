@@ -6,10 +6,14 @@ import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import { toJson, enrichRow, httpError, nowEpoch } from "../helpers.js";
+import { requireBoard } from "../middleware/auth.js";
 import type { AppEnv } from "../types.js";
 
 export function pluginRoutes() {
   const app = new Hono<AppEnv>();
+
+  // Plugin management is instance-level and was unauthenticated; require board access.
+  app.use("*", requireBoard());
 
   // GET /plugins — list plugins
   app.get("/plugins", (c) => {
@@ -19,7 +23,7 @@ export function pluginRoutes() {
       .prepare("SELECT * FROM plugins ORDER BY install_order ASC, installed_at ASC")
       .all();
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "plugin"))));
   });
 
   // GET /plugins/ui-contributions — UI contributions from all active plugins
@@ -36,12 +40,12 @@ export function pluginRoutes() {
       )
       .all();
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "plugin"))));
   });
 
   // GET /plugins/:id — get plugin
   app.get("/plugins/:id", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const row = db
@@ -55,10 +59,10 @@ export function pluginRoutes() {
       if (!byKey) {
         return httpError(c, 404, "NOT_FOUND", "Plugin not found");
       }
-      return c.json({ data: toJson(enrichRow(byKey)) });
+      return c.json(toJson(enrichRow(byKey, "plugin")));
     }
 
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "plugin")));
   });
 
   // POST /plugins/install — install
@@ -110,12 +114,12 @@ export function pluginRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM plugins WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "plugin")), 201);
   });
 
   // DELETE /plugins/:id — uninstall
   app.delete("/plugins/:id", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -132,12 +136,12 @@ export function pluginRoutes() {
       "UPDATE plugins SET status = 'uninstalled', updated_at = ? WHERE id = ?"
     ).run(now, pluginId);
 
-    return c.json({ data: { id: pluginId, uninstalled: true } });
+    return c.body(null, 204);
   });
 
   // POST /plugins/:id/enable — enable
   app.post("/plugins/:id/enable", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -157,12 +161,12 @@ export function pluginRoutes() {
     ).run(now, existing.id);
 
     const row = db.prepare("SELECT * FROM plugins WHERE id = ?").get(existing.id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "plugin")));
   });
 
   // POST /plugins/:id/disable — disable
   app.post("/plugins/:id/disable", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -178,12 +182,12 @@ export function pluginRoutes() {
     ).run(now, existing.id);
 
     const row = db.prepare("SELECT * FROM plugins WHERE id = ?").get(existing.id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "plugin")));
   });
 
   // GET /plugins/:id/health — health check
   app.get("/plugins/:id/health", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -196,20 +200,18 @@ export function pluginRoutes() {
     const isHealthy = ["ready", "installed"].includes(existing.status);
 
     return c.json({
-      data: {
         pluginId: existing.id,
         pluginKey: existing.plugin_key,
         status: existing.status,
         healthy: isHealthy,
         lastError: existing.last_error,
         updatedAt: existing.updated_at,
-      },
-    });
+      });
   });
 
   // GET /plugins/:id/config — get config
   app.get("/plugins/:id/config", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -224,24 +226,22 @@ export function pluginRoutes() {
       .get(existing.id) as any;
 
     if (!config) {
-      return c.json({ data: { pluginId: existing.id, config: {} } });
+      return c.json({ pluginId: existing.id, config: {} });
     }
 
     return c.json({
-      data: {
         pluginId: existing.id,
         config: typeof config.config_json === "string"
           ? JSON.parse(config.config_json)
           : config.config_json ?? {},
         lastError: config.last_error,
         updatedAt: config.updated_at,
-      },
-    });
+      });
   });
 
   // POST /plugins/:id/config — save config
   app.post("/plugins/:id/config", async (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -270,12 +270,10 @@ export function pluginRoutes() {
     }
 
     return c.json({
-      data: {
         pluginId: existing.id,
         config: body.config ?? body,
         updatedAt: now,
-      },
-    });
+      });
   });
 
   return app;

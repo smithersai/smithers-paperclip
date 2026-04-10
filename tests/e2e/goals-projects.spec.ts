@@ -156,21 +156,19 @@ test.describe.serial("Goals and Projects", () => {
   });
 
   test("delete workspace", async ({ request }) => {
+    await ensureProjectWorkspace(request);
+
     const res = await request.delete(
       `/api/companies/${companyId}/projects/${projectId}/workspaces/${workspaceId}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("delete project", async ({ request }) => {
     const res = await request.delete(
       `/api/companies/${companyId}/projects/${projectId}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("deleted project returns 404", async ({ request }) => {
@@ -184,9 +182,7 @@ test.describe.serial("Goals and Projects", () => {
     const res = await request.delete(
       `/api/companies/${companyId}/goals/${goalId}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("create goal without title returns 400", async ({ request }) => {
@@ -211,4 +207,40 @@ test.describe.serial("Goals and Projects", () => {
     const res = await request.delete(`/api/companies/${companyId}`);
     expect(res.ok()).toBeTruthy();
   });
+
+  async function ensureProjectWorkspace(request: any) {
+    if (companyId && projectId && workspaceId) return;
+
+    if (!companyId) {
+      const companyRes = await request.post("/api/companies", {
+        data: { name: "Goals Projects Co" },
+      });
+      expect(companyRes.status()).toBe(201);
+      companyId = (await companyRes.json()).id;
+    }
+
+    if (!projectId) {
+      const projectRes = await request.post(`/api/companies/${companyId}/projects`, {
+        data: {
+          name: "Platform Backend",
+          description: "Core platform infrastructure",
+        },
+      });
+      expect(projectRes.status()).toBe(201);
+      projectId = (await projectRes.json()).id;
+    }
+
+    const workspaceRes = await request.post(
+      `/api/companies/${companyId}/projects/${projectId}/workspaces`,
+      {
+        data: {
+          sourceType: "local_path",
+          localCwd: "/home/dev/platform",
+          isPrimary: true,
+        },
+      }
+    );
+    expect(workspaceRes.status()).toBe(201);
+    workspaceId = (await workspaceRes.json()).id;
+  }
 });

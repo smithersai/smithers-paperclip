@@ -9,8 +9,8 @@ import { Hono } from "hono";
 import type { AppDatabase } from "../domain/db/client.js";
 import type { ServerConfig } from "../config.js";
 import { authMiddleware, requireAuth, requireBoard } from "./middleware/auth.js";
+import { requestLogger } from "./middleware/request-logger.js";
 import type { AppEnv } from "./types.js";
-import { normalizeResponseTimestamps } from "./helpers.js";
 
 // Route factories
 import { healthRoutes } from "./compatibility-routes/health.js";
@@ -44,43 +44,35 @@ import { feedbackRoutes } from "./compatibility-routes/feedback.js";
 import { executionWorkspaceRoutes } from "./compatibility-routes/execution-workspaces.js";
 import { wsEventsRoutes } from "./compatibility-routes/ws-events.js";
 import { uiMissingRoutes } from "./compatibility-routes/ui-missing.js";
+import { metricsRoutes } from "./compatibility-routes/metrics.js";
 
 export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
+  app.use("*", requestLogger());
+
   // ── Auth middleware (runs on all routes) ──────────────────────────
   app.use("*", authMiddleware(config));
 
-  // Compatibility routes historically returned { data: payload }. The Vite UI
-  // client consumes response bodies directly, so unwrap that envelope once.
-  app.use("*", async (c, next) => {
-    await next();
-
-    const res = c.res;
-    if (res.status >= 400) return;
-    const contentType = res.headers.get("content-type") ?? "";
-    if (!contentType.includes("application/json")) return;
-
-    const body = await res.clone().json().catch(() => undefined);
-    if (!body || Array.isArray(body) || typeof body !== "object") return;
-    if (!Object.prototype.hasOwnProperty.call(body, "data")) return;
-
-    const keys = Object.keys(body);
-    const isDataEnvelope =
-      keys.length === 1 || keys.every((key) => key === "data" || key === "pagination");
-    if (!isDataEnvelope) return;
-
-    const headers = new Headers(res.headers);
-    headers.delete("content-length");
-    c.res = new Response(JSON.stringify(normalizeResponseTimestamps((body as { data: unknown }).data)), {
-      status: res.status,
-      statusText: res.statusText,
-      headers,
-    });
+  // Unhandled async errors used to bubble default responses with internal messages.
+  app.onError((error, c) => {
+    const message = error instanceof Error ? error.message : String(error);
+    const isBadRequest =
+      error instanceof SyntaxError || /json|body|parse|invalid request/i.test(message);
+    return c.json(
+      {
+        error: {
+          code: isBadRequest ? "BAD_REQUEST" : "INTERNAL_ERROR",
+          message: isBadRequest ? "Invalid request body" : "Internal server error",
+        },
+      },
+      isBadRequest ? 400 : 500,
+    );
   });
 
   // ── Public routes ─────────────────────────────────────────────────
   app.route("/health", healthRoutes(config));
+  app.route("/metrics", metricsRoutes());
 
   // ── Authenticated routes ──────────────────────────────────────────
   // For local_trusted mode, all requests pass through as board.

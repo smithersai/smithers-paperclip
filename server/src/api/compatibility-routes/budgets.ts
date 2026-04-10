@@ -5,6 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
+import { budgetService } from "../../domain/services/budget-service.js";
 import { toJson, httpError, paginate, nowEpoch } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
@@ -14,9 +15,25 @@ export function budgetRoutes() {
 
   app.use("/*", companyScopeMiddleware());
 
+  // GET /overview — budget utilization, policy spend, and active incidents
+  app.get("/overview", (c) => {
+    const companyId = c.req.param("companyId") as string;
+    return c.json(budgetService.overview(companyId));
+  });
+
+  // POST /evaluate — manually evaluate all active budget policies
+  app.post("/evaluate", async (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const body = await c.req.json().catch(() => ({})) as Record<string, any>;
+    const result = budgetService.evaluate(companyId, {
+      costEventId: typeof body.costEventId === "string" ? body.costEventId : undefined,
+    });
+    return c.json(result);
+  });
+
   // GET / — list budget policies
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -26,12 +43,12 @@ export function budgetRoutes() {
       )
       .all(companyId, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // POST / — create budget policy
   app.post("/", async (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -62,13 +79,13 @@ export function budgetRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM budget_policies WHERE id = ?").get(id);
-    return c.json({ data: toJson(row) }, 201);
+    return c.json(toJson(row), 201);
   });
 
   // PATCH /:id — update budget policy
   app.patch("/:id", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -122,13 +139,13 @@ export function budgetRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM budget_policies WHERE id = ?").get(id);
-    return c.json({ data: toJson(row) });
+    return c.json(toJson(row));
   });
 
   // DELETE /:id — delete budget policy
   app.delete("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -139,12 +156,12 @@ export function budgetRoutes() {
     }
 
     db.prepare("DELETE FROM budget_policies WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   // GET /incidents — list budget incidents
   app.get("/incidents", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
     const status = c.req.query("status");
@@ -161,32 +178,47 @@ export function budgetRoutes() {
     params.push(limit, offset);
 
     const rows = db.prepare(query).all(...params);
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // POST /incidents/:id/resolve — resolve incident
   app.post("/incidents/:id/resolve", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
+    const body = await c.req.json().catch(() => ({})) as Record<string, any>;
     const db = getSqlite();
 
     const existing = db
-      .prepare("SELECT * FROM budget_incidents WHERE id = ? AND company_id = ?")
+      .prepare(
+        `SELECT bi.*, bp.amount AS policy_amount
+         FROM budget_incidents bi
+         JOIN budget_policies bp ON bp.id = bi.budget_policy_id
+         WHERE bi.id = ? AND bi.company_id = ?`
+      )
       .get(id, companyId) as any;
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Budget incident not found");
     }
-    if (existing.status === "resolved") {
+    if (existing.status !== "active") {
       return httpError(c, 400, "INVALID_STATE", "Incident is already resolved");
     }
 
-    const now = nowEpoch();
-    db.prepare(
-      "UPDATE budget_incidents SET status = 'resolved', resolved_at = ?, updated_at = ? WHERE id = ?"
-    ).run(now, now, id);
+    const action = body.action ?? "keep_paused";
+    if (action !== "keep_paused" && action !== "raise_and_resume") {
+      return httpError(c, 400, "VALIDATION", "action must be keep_paused or raise_and_resume");
+    }
 
-    const row = db.prepare("SELECT * FROM budget_incidents WHERE id = ?").get(id);
-    return c.json({ data: toJson(row) });
+    const providedAmount = body.amount ?? body.newAmount ?? body.budgetAmount;
+    let amount: number | undefined;
+    if (providedAmount !== undefined) {
+      amount = Number(providedAmount);
+      if (!Number.isFinite(amount) || amount <= Number(existing.policy_amount)) {
+        return httpError(c, 400, "VALIDATION", "amount must be greater than the current budget amount");
+      }
+    }
+
+    const row = budgetService.resolveIncident(companyId, id, action, { amount });
+    return c.json(toJson(row));
   });
 
   return app;

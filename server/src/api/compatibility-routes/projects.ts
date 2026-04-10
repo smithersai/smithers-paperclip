@@ -23,7 +23,7 @@ export function projectRoutes() {
 
   // GET / — list projects
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
     const status = c.req.query("status");
@@ -40,12 +40,12 @@ export function projectRoutes() {
     params.push(limit, offset);
 
     const rows = db.prepare(query).all(...params);
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "project"))));
   });
 
   // POST / — create project
   app.post("/", async (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -84,13 +84,13 @@ export function projectRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM projects WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "project")), 201);
   });
 
   // GET /:id — get project detail with workspaces
   app.get("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const row = db
@@ -104,17 +104,17 @@ export function projectRoutes() {
       .prepare("SELECT * FROM project_workspaces WHERE project_id = ? ORDER BY created_at ASC")
       .all(id);
 
-    const enriched = enrichRow(row);
+    const enriched = enrichRow(row, "project");
     const result = toJson(enriched);
-    result.workspaces = workspaces.map((w) => toJson(enrichRow(w)));
+    result.workspaces = workspaces.map((w) => toJson(enrichRow(w, "projectWorkspace")));
 
-    return c.json({ data: result });
+    return c.json(result);
   });
 
   // PATCH /:id — update project
   app.patch("/:id", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -176,13 +176,13 @@ export function projectRoutes() {
     db.prepare(`UPDATE projects SET ${sets.join(", ")} WHERE id = ?`).run(...vals);
 
     const row = db.prepare("SELECT * FROM projects WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "project")));
   });
 
   // DELETE /:id — delete project
   app.delete("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -198,13 +198,13 @@ export function projectRoutes() {
     db.prepare("DELETE FROM project_workspaces WHERE project_id = ?").run(id);
     db.prepare("DELETE FROM project_goals WHERE project_id = ?").run(id);
     db.prepare("DELETE FROM projects WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   // POST /:id/workspaces — add workspace
   app.post("/:id/workspaces", async (c) => {
-    const companyId = c.req.param("companyId");
-    const projectId = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const projectId = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -242,14 +242,14 @@ export function projectRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM project_workspaces WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "project")), 201);
   });
 
   // PATCH /:id/workspaces/:wid — update workspace
   app.patch("/:id/workspaces/:wid", async (c) => {
-    const companyId = c.req.param("companyId");
-    const projectId = c.req.param("id");
-    const wid = c.req.param("wid");
+    const companyId = c.req.param("companyId") as string;
+    const projectId = c.req.param("id") as string;
+    const wid = c.req.param("wid") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -309,14 +309,14 @@ export function projectRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM project_workspaces WHERE id = ?").get(wid);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "project")));
   });
 
   // DELETE /:id/workspaces/:wid — delete workspace
   app.delete("/:id/workspaces/:wid", (c) => {
-    const companyId = c.req.param("companyId");
-    const projectId = c.req.param("id");
-    const wid = c.req.param("wid");
+    const companyId = c.req.param("companyId") as string;
+    const projectId = c.req.param("id") as string;
+    const wid = c.req.param("wid") as string;
     const db = getSqlite();
 
     const existing = db
@@ -329,7 +329,7 @@ export function projectRoutes() {
     }
 
     db.prepare("DELETE FROM project_workspaces WHERE id = ?").run(wid);
-    return c.json({ data: { id: wid, deleted: true } });
+    return c.body(null, 204);
   });
 
   return app;

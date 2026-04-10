@@ -10,6 +10,7 @@ import { createMiddleware } from "hono/factory";
 import type { Actor } from "./auth.js";
 import type { AppEnv } from "../types.js";
 import { getSqlite } from "../../domain/db/client.js";
+import { canActorAccessCompany } from "../helpers.js";
 
 /**
  * Middleware that validates the actor has access to the company specified
@@ -39,15 +40,19 @@ export function companyScopeMiddleware() {
       );
     }
 
-    // Verify actor has access
+    // Anonymous actors used to pass company scoping, exposing company data by ID.
     const actor = c.get("actor") as Actor | undefined;
-    if (actor && actor.type !== "none") {
-      if (!actor.companyIds.includes(companyId)) {
-        return c.json(
-          { error: { code: "FORBIDDEN", message: "Access to this company is denied" } },
-          403
-        );
-      }
+    if (!actor || actor.type === "none") {
+      return c.json(
+        { error: { code: "UNAUTHORIZED", message: "Authentication required" } },
+        401
+      );
+    }
+    if (!canActorAccessCompany(actor, companyId)) {
+      return c.json(
+        { error: { code: "FORBIDDEN", message: "Access to this company is denied" } },
+        403
+      );
     }
 
     c.set("companyId", companyId);

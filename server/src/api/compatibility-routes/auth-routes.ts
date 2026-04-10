@@ -3,9 +3,9 @@
  */
 
 import { Hono } from "hono";
-import { randomUUID, createHash, randomBytes } from "node:crypto";
+import { randomUUID, createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, httpError, nowEpoch } from "../helpers.js";
+import { httpError, nowEpoch } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import type { AppEnv } from "../types.js";
 
@@ -80,10 +80,16 @@ export function authRoutes() {
       return httpError(c, 401, "INVALID_CREDENTIALS", "Invalid email or password");
     }
 
-    // Verify password hash
-    const passwordHash = createHash("sha256").update(body.password).digest("hex");
-    if (user.password_hash !== passwordHash) {
+    // Passwords were stored as unsalted SHA-256; verify legacy hashes and upgrade on login.
+    if (!verifyPassword(body.password, user.password_hash)) {
       return httpError(c, 401, "INVALID_CREDENTIALS", "Invalid email or password");
+    }
+    if (!String(user.password_hash ?? "").startsWith("scrypt:")) {
+      db.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").run(
+        hashPassword(body.password),
+        nowEpoch(),
+        user.id,
+      );
     }
 
     // Create session
@@ -111,7 +117,6 @@ export function authRoutes() {
     }
 
     return c.json({
-      data: {
         token,
         user: {
           id: user.id,
@@ -121,8 +126,7 @@ export function authRoutes() {
         },
         companyIds,
         expiresAt,
-      },
-    });
+      });
   });
 
   // POST /auth/sign-up/email — sign up
@@ -146,7 +150,7 @@ export function authRoutes() {
     }
 
     const userId = randomUUID();
-    const passwordHash = createHash("sha256").update(body.password).digest("hex");
+    const passwordHash = hashPassword(body.password);
     const now = nowEpoch();
 
     // First user becomes instance admin
@@ -171,7 +175,6 @@ export function authRoutes() {
 
     return c.json(
       {
-        data: {
           token,
           user: {
             id: userId,
@@ -182,14 +185,12 @@ export function authRoutes() {
           companyIds: [],
           expiresAt,
         },
-      },
       201
     );
   });
 
   // POST /auth/sign-out — sign out
   app.post("/auth/sign-out", (c) => {
-    const actor = c.get("actor") as Actor;
     const db = getSqlite();
 
     // Try to extract token from Authorization header
@@ -200,8 +201,27 @@ export function authRoutes() {
       db.prepare("DELETE FROM sessions WHERE token = ?").run(tokenHash);
     }
 
-    return c.json({ data: { signedOut: true } });
+    return c.json({ signedOut: true });
   });
 
   return app;
+}
+
+function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString("hex");
+  const hash = scryptSync(password, salt, 64).toString("hex");
+  return `scrypt:${salt}:${hash}`;
+}
+
+function verifyPassword(password: string, stored: string | null | undefined): boolean {
+  if (!stored) return false;
+  if (stored.startsWith("scrypt:")) {
+    const [, salt, hashHex] = stored.split(":");
+    if (!salt || !hashHex) return false;
+    const expected = Buffer.from(hashHex, "hex");
+    const actual = scryptSync(password, salt, expected.length);
+    return expected.length === actual.length && timingSafeEqual(expected, actual);
+  }
+  const legacy = createHash("sha256").update(password).digest("hex");
+  return legacy === stored;
 }

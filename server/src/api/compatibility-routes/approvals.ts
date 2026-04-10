@@ -17,7 +17,7 @@ export function approvalRoutes() {
 
   // GET / — list approvals
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
     const status = c.req.query("status");
@@ -34,12 +34,12 @@ export function approvalRoutes() {
     params.push(limit, offset);
 
     const rows = db.prepare(query).all(...params);
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "approval"))));
   });
 
   // POST / — create approval
   app.post("/", async (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const body = await c.req.json();
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
@@ -75,13 +75,13 @@ export function approvalRoutes() {
     ).run(randomUUID(), companyId, actor.type, actor.id, id, now);
 
     const row = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "approval")), 201);
   });
 
   // GET /:id — get approval detail
   app.get("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const row = db
@@ -91,13 +91,13 @@ export function approvalRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Approval not found");
     }
 
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "approval")));
   });
 
   // POST /:id/approve
   app.post("/:id/approve", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
@@ -118,13 +118,13 @@ export function approvalRoutes() {
     ).run(body.note ?? null, actor.id, now, now, id);
 
     const row = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "approval")));
   });
 
   // POST /:id/reject
   app.post("/:id/reject", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
@@ -145,13 +145,13 @@ export function approvalRoutes() {
     ).run(body.note ?? null, actor.id, now, now, id);
 
     const row = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "approval")));
   });
 
   // POST /:id/request-revision
   app.post("/:id/request-revision", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
@@ -172,13 +172,13 @@ export function approvalRoutes() {
     ).run(body.note ?? null, actor.id, now, now, id);
 
     const row = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "approval")));
   });
 
   // POST /:id/resubmit
   app.post("/:id/resubmit", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
 
@@ -209,13 +209,13 @@ export function approvalRoutes() {
     db.prepare(`UPDATE approvals SET ${updates.join(", ")} WHERE id = ?`).run(...vals);
 
     const row = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "approval")));
   });
 
   // GET /:id/comments — list approval comments
   app.get("/:id/comments", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -232,13 +232,13 @@ export function approvalRoutes() {
       )
       .all(id, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // POST /:id/comments — add approval comment
   app.post("/:id/comments", async (c) => {
-    const companyId = c.req.param("companyId");
-    const approvalId = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const approvalId = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
@@ -263,7 +263,7 @@ export function approvalRoutes() {
     ).run(id, approvalId, companyId, actor.type, actor.id ?? "anonymous", body.body, now);
 
     const row = db.prepare("SELECT * FROM approval_comments WHERE id = ?").get(id);
-    return c.json({ data: toJson(row) }, 201);
+    return c.json(toJson(row), 201);
   });
 
   return app;

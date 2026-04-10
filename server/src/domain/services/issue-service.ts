@@ -18,10 +18,662 @@ function hydrateIssue(row: Record<string, any>): Record<string, any> {
   const issue = toCamel(row);
   issue.ancestors = parseJson(row.ancestors);
   issue.assigneeRuntimeOverrides = parseJson(row.assignee_runtime_overrides);
+  issue.executionPolicy = parseJson(row.execution_policy);
+  issue.executionState = parseJson(row.execution_state);
   return issue;
 }
 
+type ExecutionStageType = "review" | "approval";
+type ExecutionOutcome = "approved" | "changes_requested";
+type PrincipalType = "agent" | "user";
+
+type ExecutionPrincipal = {
+  type: PrincipalType;
+  agentId: string | null;
+  userId: string | null;
+};
+
+type ExecutionParticipant = ExecutionPrincipal & {
+  id: string;
+};
+
+type ExecutionStage = {
+  id: string;
+  type: ExecutionStageType;
+  approvalsNeeded: 1;
+  participants: ExecutionParticipant[];
+};
+
+type ExecutionPolicy = {
+  mode: "normal" | "auto";
+  commentRequired: boolean;
+  stages: ExecutionStage[];
+};
+
+type ExecutionState = {
+  status: "idle" | "pending" | "changes_requested" | "completed";
+  currentStage: string | null;
+  currentStageId: string | null;
+  currentStageIndex: number | null;
+  currentStageType: ExecutionStageType | null;
+  currentParticipant: ExecutionPrincipal | null;
+  returnAssignee: ExecutionPrincipal | null;
+  completedStages: string[];
+  completedStageIds: string[];
+  lastDecision: ExecutionOutcome | null;
+  lastDecisionId: string | null;
+  lastDecisionOutcome: ExecutionOutcome | null;
+  workflowRunId?: string | null;
+  currentApprovalId?: string | null;
+  approvalNodeId?: string | null;
+  approvalIteration?: number | null;
+};
+
+type ExecutionActor = {
+  actorType?: string | null;
+  actorId?: string | null;
+  agentId?: string | null;
+  userId?: string | null;
+  runId?: string | null;
+};
+
+type StageSnapshot = {
+  terminal: boolean;
+  status: ExecutionState["status"] | "none";
+  stageId: string | null;
+  stageIndex: number | null;
+  stageType: ExecutionStageType | null;
+  participantType: PrincipalType | null;
+  participantId: string | null;
+  approvalId: string | null;
+  approvalNodeId: string | null;
+  approvalIteration: number | null;
+};
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function parseJsonObject(value: unknown): Record<string, any> | null {
+  if (isRecord(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return null;
+  const parsed = parseJson(value);
+  return isRecord(parsed) ? parsed : null;
+}
+
+function principalKey(principal: ExecutionPrincipal | null | undefined): string | null {
+  if (!principal) return null;
+  return principal.type === "agent"
+    ? principal.agentId ? `agent:${principal.agentId}` : null
+    : principal.userId ? `user:${principal.userId}` : null;
+}
+
+function principalsEqual(
+  left: ExecutionPrincipal | null | undefined,
+  right: ExecutionPrincipal | null | undefined,
+): boolean {
+  const leftKey = principalKey(left);
+  return Boolean(leftKey && leftKey === principalKey(right));
+}
+
+function normalizePrincipal(value: unknown): ExecutionPrincipal | null {
+  if (!isRecord(value)) return null;
+  const type = value.type === "user" || value.userId || value.user_id ? "user" : "agent";
+  if (type === "agent") {
+    const agentId = value.agentId ?? value.agent_id ?? value.participantId ?? value.principalId ?? null;
+    return typeof agentId === "string" && agentId
+      ? { type: "agent", agentId, userId: null }
+      : null;
+  }
+
+  const userId = value.userId ?? value.user_id ?? value.participantId ?? value.principalId ?? null;
+  return typeof userId === "string" && userId
+    ? { type: "user", agentId: null, userId }
+    : null;
+}
+
+function normalizeParticipant(input: unknown): ExecutionParticipant | null {
+  if (typeof input === "string" && input.trim()) {
+    return {
+      id: randomUUID(),
+      type: "agent",
+      agentId: input.trim(),
+      userId: null,
+    };
+  }
+  if (!isRecord(input)) return null;
+
+  const explicitAgentId = input.agentId ?? input.agent_id;
+  const explicitUserId = input.userId ?? input.user_id;
+  const type: PrincipalType = input.type === "user" || explicitUserId ? "user" : "agent";
+
+  const principalId =
+    type === "agent"
+      ? explicitAgentId ?? input.participantId ?? input.principalId ?? (input.type === "agent" ? input.id : null)
+      : explicitUserId ?? input.participantId ?? input.principalId ?? (input.type === "user" ? input.id : null);
+
+  if (typeof principalId !== "string" || !principalId) return null;
+
+  const id =
+    typeof input.id === "string" && input.id && input.id !== principalId
+      ? input.id
+      : randomUUID();
+
+  return type === "agent"
+    ? { id, type, agentId: principalId, userId: null }
+    : { id, type, agentId: null, userId: principalId };
+}
+
+function normalizeExecutionPolicy(input: unknown): ExecutionPolicy | null {
+  if (input == null) return null;
+  const raw = parseJsonObject(input);
+  if (!raw) throw new Error("Invalid execution policy");
+
+  const stages = Array.isArray(raw.stages) ? raw.stages : [];
+  const normalizedStages: ExecutionStage[] = [];
+
+  for (const rawStage of stages) {
+    if (!isRecord(rawStage)) continue;
+    const type = rawStage.type === "approval" ? "approval" : rawStage.type === "review" ? "review" : null;
+    if (!type) continue;
+
+    const participants = (Array.isArray(rawStage.participants) ? rawStage.participants : [])
+      .map(normalizeParticipant)
+      .filter((participant): participant is ExecutionParticipant => Boolean(participant));
+
+    const deduped: ExecutionParticipant[] = [];
+    const seen = new Set<string>();
+    for (const participant of participants) {
+      const key = principalKey(participant);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(participant);
+    }
+
+    if (deduped.length === 0) continue;
+    normalizedStages.push({
+      id: typeof rawStage.id === "string" && rawStage.id ? rawStage.id : randomUUID(),
+      type,
+      approvalsNeeded: 1,
+      participants: deduped,
+    });
+  }
+
+  if (normalizedStages.length === 0) return null;
+
+  return {
+    mode: raw.mode === "auto" ? "auto" : "normal",
+    commentRequired: raw.commentRequired !== false,
+    stages: normalizedStages,
+  };
+}
+
+function parseExecutionPolicy(input: unknown): ExecutionPolicy | null {
+  try {
+    return normalizeExecutionPolicy(input);
+  } catch {
+    return null;
+  }
+}
+
+function parseExecutionState(input: unknown): ExecutionState | null {
+  const raw = parseJsonObject(input);
+  if (!raw) return null;
+
+  const status =
+    raw.status === "pending" ||
+    raw.status === "changes_requested" ||
+    raw.status === "completed" ||
+    raw.status === "idle"
+      ? raw.status
+      : "idle";
+  const currentStageId =
+    typeof raw.currentStageId === "string"
+      ? raw.currentStageId
+      : typeof raw.currentStage === "string"
+        ? raw.currentStage
+        : null;
+  const completedStageIds = Array.isArray(raw.completedStageIds)
+    ? raw.completedStageIds.filter((id): id is string => typeof id === "string")
+    : Array.isArray(raw.completedStages)
+      ? raw.completedStages.filter((id): id is string => typeof id === "string")
+      : [];
+  const lastDecisionOutcome =
+    raw.lastDecisionOutcome === "approved" || raw.lastDecisionOutcome === "changes_requested"
+      ? raw.lastDecisionOutcome
+      : raw.lastDecision === "approved" || raw.lastDecision === "changes_requested"
+        ? raw.lastDecision
+        : null;
+
+  return {
+    status,
+    currentStage: currentStageId,
+    currentStageId,
+    currentStageIndex: typeof raw.currentStageIndex === "number" ? raw.currentStageIndex : null,
+    currentStageType:
+      raw.currentStageType === "review" || raw.currentStageType === "approval"
+        ? raw.currentStageType
+        : null,
+    currentParticipant: normalizePrincipal(raw.currentParticipant),
+    returnAssignee: normalizePrincipal(raw.returnAssignee),
+    completedStages: completedStageIds,
+    completedStageIds,
+    lastDecision: lastDecisionOutcome,
+    lastDecisionId: typeof raw.lastDecisionId === "string" ? raw.lastDecisionId : null,
+    lastDecisionOutcome,
+    workflowRunId: typeof raw.workflowRunId === "string" ? raw.workflowRunId : null,
+    currentApprovalId: typeof raw.currentApprovalId === "string" ? raw.currentApprovalId : null,
+    approvalNodeId: typeof raw.approvalNodeId === "string" ? raw.approvalNodeId : null,
+    approvalIteration: typeof raw.approvalIteration === "number" ? raw.approvalIteration : null,
+  };
+}
+
+function stringifyJson(value: unknown): string | null {
+  return value == null ? null : JSON.stringify(value);
+}
+
+function assigneePrincipal(issue: Record<string, any>): ExecutionPrincipal | null {
+  const agentId = issue.agent_assignee_id ?? issue.agentAssigneeId ?? null;
+  if (typeof agentId === "string" && agentId) {
+    return { type: "agent", agentId, userId: null };
+  }
+
+  const userId = issue.human_assignee_id ?? issue.humanAssigneeId ?? null;
+  if (typeof userId === "string" && userId) {
+    return { type: "user", agentId: null, userId };
+  }
+
+  return null;
+}
+
+function actorPrincipal(actor?: ExecutionActor | null): ExecutionPrincipal | null {
+  if (!actor) return null;
+  if (actor.agentId) return { type: "agent", agentId: actor.agentId, userId: null };
+  if (actor.userId) return { type: "user", agentId: null, userId: actor.userId };
+  return null;
+}
+
+function stageParticipantPrincipal(participant: ExecutionParticipant): ExecutionPrincipal {
+  return {
+    type: participant.type,
+    agentId: participant.agentId,
+    userId: participant.userId,
+  };
+}
+
+function patchForPrincipal(principal: ExecutionPrincipal | null) {
+  return principal?.type === "agent"
+    ? { agentAssigneeId: principal.agentId, humanAssigneeId: null }
+    : principal?.type === "user"
+      ? { agentAssigneeId: null, humanAssigneeId: principal.userId }
+      : { agentAssigneeId: null, humanAssigneeId: null };
+}
+
+function stageHasParticipant(stage: ExecutionStage, principal: ExecutionPrincipal | null): boolean {
+  if (!principal) return false;
+  return stage.participants.some((participant) => principalsEqual(participant, principal));
+}
+
+function selectStageParticipant(
+  stage: ExecutionStage,
+  opts?: {
+    preferred?: ExecutionPrincipal | null;
+    exclude?: ExecutionPrincipal | null;
+  },
+): ExecutionPrincipal | null {
+  const candidates = stage.participants
+    .map(stageParticipantPrincipal)
+    .filter((participant) => !principalsEqual(participant, opts?.exclude ?? null));
+
+  if (opts?.preferred) {
+    const preferred = candidates.find((candidate) => principalsEqual(candidate, opts.preferred ?? null));
+    if (preferred) return preferred;
+  }
+
+  return candidates[0] ?? null;
+}
+
+function findStage(policy: ExecutionPolicy, state: ExecutionState | null): ExecutionStage | null {
+  if (!state?.currentStageId) return null;
+  return policy.stages.find((stage) => stage.id === state.currentStageId) ?? null;
+}
+
+function nextPendingStage(policy: ExecutionPolicy, state: ExecutionState | null): ExecutionStage | null {
+  const completed = new Set(state?.completedStageIds ?? state?.completedStages ?? []);
+  return policy.stages.find((stage) => !completed.has(stage.id)) ?? null;
+}
+
+function buildPendingState(input: {
+  policy: ExecutionPolicy;
+  previous: ExecutionState | null;
+  stage: ExecutionStage;
+  participant: ExecutionPrincipal;
+  returnAssignee: ExecutionPrincipal | null;
+  workflowRunId?: string | null;
+  approvalNodeId?: string | null;
+  approvalIteration?: number | null;
+  approvalId?: string | null;
+}): ExecutionState {
+  const stageIndex = input.policy.stages.findIndex((stage) => stage.id === input.stage.id);
+  const completedStageIds = input.previous?.completedStageIds ?? input.previous?.completedStages ?? [];
+  return {
+    status: "pending",
+    currentStage: input.stage.id,
+    currentStageId: input.stage.id,
+    currentStageIndex: stageIndex >= 0 ? stageIndex : null,
+    currentStageType: input.stage.type,
+    currentParticipant: input.participant,
+    returnAssignee: input.returnAssignee,
+    completedStages: completedStageIds,
+    completedStageIds,
+    lastDecision: input.previous?.lastDecisionOutcome ?? input.previous?.lastDecision ?? null,
+    lastDecisionId: input.previous?.lastDecisionId ?? null,
+    lastDecisionOutcome: input.previous?.lastDecisionOutcome ?? input.previous?.lastDecision ?? null,
+    workflowRunId: input.workflowRunId ?? input.previous?.workflowRunId ?? null,
+    currentApprovalId: input.approvalId ?? null,
+    approvalNodeId: input.approvalNodeId ?? null,
+    approvalIteration: input.approvalIteration ?? null,
+  };
+}
+
+function buildCompletedState(
+  previous: ExecutionState,
+  stage: ExecutionStage,
+  decisionId: string,
+): ExecutionState {
+  const completedStageIds = Array.from(new Set([...(previous.completedStageIds ?? []), stage.id]));
+  return {
+    ...previous,
+    status: "completed",
+    currentStage: null,
+    currentStageId: null,
+    currentStageIndex: null,
+    currentStageType: null,
+    currentParticipant: null,
+    completedStages: completedStageIds,
+    completedStageIds,
+    lastDecision: "approved",
+    lastDecisionId: decisionId,
+    lastDecisionOutcome: "approved",
+    currentApprovalId: null,
+    approvalNodeId: null,
+    approvalIteration: null,
+  };
+}
+
+function buildChangesRequestedState(
+  previous: ExecutionState,
+  stage: ExecutionStage,
+  decisionId: string,
+): ExecutionState {
+  return {
+    ...previous,
+    status: "changes_requested",
+    currentStage: stage.id,
+    currentStageId: stage.id,
+    currentStageType: stage.type,
+    lastDecision: "changes_requested",
+    lastDecisionId: decisionId,
+    lastDecisionOutcome: "changes_requested",
+    currentApprovalId: null,
+    approvalNodeId: null,
+    approvalIteration: null,
+  };
+}
+
+function principalTypeAndId(principal: ExecutionPrincipal | null) {
+  if (!principal) return { participantType: null, participantId: null };
+  return principal.type === "agent"
+    ? { participantType: "agent" as const, participantId: principal.agentId }
+    : { participantType: "user" as const, participantId: principal.userId };
+}
+
+function updateIssueFields(companyId: string, id: string, data: Record<string, any>) {
+  const now = nowEpoch();
+  if ("executionPolicy" in data && isRecord(data.executionPolicy)) {
+    data.executionPolicy = stringifyJson(data.executionPolicy);
+  }
+  if ("executionState" in data && isRecord(data.executionState)) {
+    data.executionState = stringifyJson(data.executionState);
+  }
+
+  const { clause, params } = buildSetClause(data, [
+    "status",
+    "agentAssigneeId",
+    "humanAssigneeId",
+    "checkoutRunId",
+    "executionRunId",
+    "executionLockAt",
+    "executionPolicy",
+    "executionState",
+    "completedAt",
+    "startedAt",
+  ]);
+  if (!clause) return;
+  db()
+    .prepare(`UPDATE issues SET ${clause}, updated_at = ? WHERE id = ? AND company_id = ?`)
+    .run(...params, now, id, companyId);
+}
+
+function logExecutionActivity(input: {
+  companyId: string;
+  issueId: string;
+  action: string;
+  actor?: ExecutionActor | null;
+  details?: Record<string, unknown>;
+}) {
+  db()
+    .prepare(
+      `INSERT INTO activity_events (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+       VALUES (?, ?, ?, ?, ?, 'issue', ?, ?, ?)`,
+    )
+    .run(
+      randomUUID(),
+      input.companyId,
+      input.actor?.actorType ?? "system",
+      input.actor?.actorId ?? input.actor?.agentId ?? input.actor?.userId ?? null,
+      input.action,
+      input.issueId,
+      JSON.stringify(input.details ?? {}),
+      nowEpoch(),
+    );
+}
+
+function enqueueExecutionWakeup(input: {
+  companyId: string;
+  issueId: string;
+  principal: ExecutionPrincipal | null;
+  reason: string;
+  actor?: ExecutionActor | null;
+  payload?: Record<string, unknown>;
+}) {
+  if (input.principal?.type !== "agent" || !input.principal.agentId) return null;
+
+  const id = randomUUID();
+  const now = nowEpoch();
+  db()
+    .prepare(
+      `INSERT INTO wakeup_requests (id, company_id, agent_id, source, trigger_detail, reason, payload, requested_by_type, requested_by_id, idempotency_key, status, created_at, updated_at)
+       VALUES (?, ?, ?, 'assignment', 'system', ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+    )
+    .run(
+      id,
+      input.companyId,
+      input.principal.agentId,
+      input.reason,
+      JSON.stringify({
+        issueId: input.issueId,
+        source: "issue.execution_policy",
+        ...(input.payload ?? {}),
+      }),
+      input.actor?.actorType ?? "system",
+      input.actor?.actorId ?? input.actor?.agentId ?? input.actor?.userId ?? "system",
+      `execution:${input.issueId}:${input.reason}:${randomUUID()}`,
+      now,
+      now,
+    );
+
+  return id;
+}
+
+function tableColumns(table: string): Set<string> {
+  const rows = db().prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  return new Set(rows.map((row) => row.name));
+}
+
+function insertExecutionDecision(input: {
+  companyId: string;
+  issueId: string;
+  stage: ExecutionStage;
+  stageIndex: number;
+  actor: ExecutionPrincipal;
+  outcome: ExecutionOutcome;
+  note: string;
+  runId?: string | null;
+}) {
+  const id = randomUUID();
+  const now = nowEpoch();
+  const columns = tableColumns("execution_decisions");
+
+  if (columns.has("stage_id")) {
+    db()
+      .prepare(
+        `INSERT INTO execution_decisions (id, company_id, issue_id, stage_id, stage_type, actor_agent_id, actor_user_id, outcome, body, created_by_run_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.companyId,
+        input.issueId,
+        input.stage.id,
+        input.stage.type,
+        input.actor.type === "agent" ? input.actor.agentId : null,
+        input.actor.type === "user" ? input.actor.userId : null,
+        input.outcome,
+        input.note,
+        input.runId ?? null,
+        now,
+        now,
+      );
+  } else {
+    const { participantType, participantId } = principalTypeAndId(input.actor);
+    db()
+      .prepare(
+        `INSERT INTO execution_decisions (id, company_id, issue_id, stage_index, participant_type, participant_id, decision, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.companyId,
+        input.issueId,
+        input.stageIndex,
+        participantType,
+        participantId,
+        input.outcome,
+        input.note,
+        now,
+      );
+  }
+
+  return id;
+}
+
+function ensureStageApproval(input: {
+  companyId: string;
+  issue: Record<string, any>;
+  stage: ExecutionStage;
+  state: ExecutionState;
+  actor?: ExecutionActor | null;
+}) {
+  if (input.stage.type !== "approval") return input.state.currentApprovalId ?? null;
+  if (input.state.currentApprovalId) {
+    const existing = db()
+      .prepare("SELECT id FROM approvals WHERE id = ? AND company_id = ?")
+      .get(input.state.currentApprovalId, input.companyId);
+    if (existing) return input.state.currentApprovalId;
+  }
+
+  const id = randomUUID();
+  const now = nowEpoch();
+  const identifier = input.issue.identifier ?? input.issue.id;
+  db()
+    .prepare(
+      `INSERT INTO approvals (id, company_id, type, title, description, payload, requester_id, requester_type, status, linked_issue_id, created_at, updated_at)
+       VALUES (?, ?, 'issue_execution_approval', ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    )
+    .run(
+      id,
+      input.companyId,
+      `Approve ${identifier}: ${input.issue.title}`,
+      `Execution policy approval for ${identifier}`,
+      JSON.stringify({
+        issueId: input.issue.id,
+        stageId: input.stage.id,
+        stageType: input.stage.type,
+        participant: input.state.currentParticipant,
+      }),
+      input.actor?.actorId ?? input.actor?.agentId ?? input.actor?.userId ?? "system",
+      input.actor?.actorType ?? "system",
+      input.issue.id,
+      now,
+      now,
+    );
+
+  logExecutionActivity({
+    companyId: input.companyId,
+    issueId: input.issue.id,
+    action: "issue.execution_approval_created",
+    actor: input.actor,
+    details: { approvalId: id, stageId: input.stage.id },
+  });
+
+  return id;
+}
+
+function updateApprovalDecision(approvalId: string | null | undefined, outcome: ExecutionOutcome, note: string, actor?: ExecutionActor | null) {
+  if (!approvalId) return;
+  const status = outcome === "approved" ? "approved" : "revision_requested";
+  const now = nowEpoch();
+  db()
+    .prepare(
+      "UPDATE approvals SET status = ?, decision_note = ?, decision_user_id = ?, decision_at = ?, updated_at = ? WHERE id = ?",
+    )
+    .run(status, note, actor?.userId ?? actor?.actorId ?? actor?.agentId ?? null, now, now, approvalId);
+}
+
+function snapshotFromState(policy: ExecutionPolicy | null, state: ExecutionState | null): StageSnapshot {
+  if (!policy || !state) {
+    return {
+      terminal: true,
+      status: "none",
+      stageId: null,
+      stageIndex: null,
+      stageType: null,
+      participantType: null,
+      participantId: null,
+      approvalId: null,
+      approvalNodeId: null,
+      approvalIteration: null,
+    };
+  }
+
+  const { participantType, participantId } = principalTypeAndId(state.currentParticipant);
+  return {
+    terminal: state.status !== "pending",
+    status: state.status,
+    stageId: state.currentStageId,
+    stageIndex: state.currentStageIndex,
+    stageType: state.currentStageType,
+    participantType,
+    participantId,
+    approvalId: state.currentApprovalId ?? null,
+    approvalNodeId: state.approvalNodeId ?? null,
+    approvalIteration: state.approvalIteration ?? null,
+  };
+}
+
 export const issueService = {
+  /** List issues for a company. */
   list(
     companyId: string,
     filters?: {
@@ -62,6 +714,7 @@ export const issueService = {
     return rows.map(hydrateIssue);
   },
 
+  /** Fetch an issue by id for a company. */
   getById(companyId: string, id: string) {
     const row = db()
       .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
@@ -83,6 +736,7 @@ export const issueService = {
     return issue;
   },
 
+  /** Create an issue for a company. */
   create(
     companyId: string,
     data: {
@@ -103,7 +757,7 @@ export const issueService = {
       originRunId?: string;
       requestDepth?: number;
       billingCode?: string;
-      executionPolicy?: string;
+      executionPolicy?: unknown;
       executionWorkspacePreference?: string;
     },
   ) {
@@ -183,7 +837,7 @@ export const issueService = {
         data.originRunId ?? null,
         data.requestDepth ?? 0,
         data.billingCode ?? null,
-        data.executionPolicy ?? null,
+        stringifyJson(normalizeExecutionPolicy(data.executionPolicy)),
         data.executionWorkspacePreference ?? null,
         startedAt,
         completedAt,
@@ -195,6 +849,7 @@ export const issueService = {
     return this.getById(companyId, id);
   },
 
+  /** Update an issue for a company. */
   update(companyId: string, id: string, data: Record<string, any>) {
     const now = nowEpoch();
 
@@ -233,6 +888,12 @@ export const issueService = {
     if ("assigneeRuntimeOverrides" in data && typeof data.assigneeRuntimeOverrides === "object") {
       data.assigneeRuntimeOverrides = JSON.stringify(data.assigneeRuntimeOverrides);
     }
+    if ("executionPolicy" in data) {
+      data.executionPolicy = stringifyJson(normalizeExecutionPolicy(data.executionPolicy));
+    }
+    if ("executionState" in data && typeof data.executionState === "object") {
+      data.executionState = stringifyJson(data.executionState);
+    }
 
     const { clause, params } = buildSetClause(data, [
       "title",
@@ -270,10 +931,469 @@ export const issueService = {
     return this.getById(companyId, id);
   },
 
+  normalizeExecutionPolicy,
+
+  parseExecutionPolicy,
+
+  parseExecutionState,
+
+  /** Fetch the execution policy for an issue. */
+  getExecutionPolicy(companyId: string, id: string) {
+    const issue = this.getById(companyId, id);
+    if (!issue) return null;
+    return {
+      issueId: id,
+      executionPolicy: parseExecutionPolicy(issue.executionPolicy),
+      executionState: parseExecutionState(issue.executionState),
+    };
+  },
+
+  /** Update the execution policy for an issue. */
+  updateExecutionPolicy(
+    companyId: string,
+    id: string,
+    policyInput: unknown,
+    actor?: ExecutionActor | null,
+  ) {
+    const issue = db()
+      .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as Record<string, any> | undefined;
+    if (!issue) return null;
+
+    const policy = normalizeExecutionPolicy(policyInput);
+    const state = parseExecutionState(issue.execution_state);
+    const patch: Record<string, any> = {
+      executionPolicy: policy,
+    };
+
+    if (!policy && state) {
+      patch.executionState = null;
+      if (issue.status === "in_review" && state.returnAssignee) {
+        patch.status = "in_progress";
+        Object.assign(patch, patchForPrincipal(state.returnAssignee));
+      }
+    }
+
+    updateIssueFields(companyId, id, patch);
+    logExecutionActivity({
+      companyId,
+      issueId: id,
+      action: "issue.execution_policy_updated",
+      actor,
+      details: {
+        mode: policy?.mode ?? null,
+        stageCount: policy?.stages.length ?? 0,
+      },
+    });
+
+    return this.getById(companyId, id);
+  },
+
+  /** Start execution policy handling for an issue. */
+  startExecutionPolicy(
+    companyId: string,
+    id: string,
+    opts?: {
+      workflowRunId?: string | null;
+      actor?: ExecutionActor | null;
+      preferredParticipant?: ExecutionPrincipal | null;
+      approvalNodeId?: string | null;
+      approvalIteration?: number | null;
+    },
+  ) {
+    const issue = db()
+      .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as Record<string, any> | undefined;
+    if (!issue) return null;
+
+    const policy = parseExecutionPolicy(issue.execution_policy);
+    if (!policy) {
+      return { started: false, terminal: true, issue: this.getById(companyId, id), snapshot: snapshotFromState(null, null) };
+    }
+
+    const previousState = parseExecutionState(issue.execution_state);
+    if (previousState?.status === "pending") {
+      let nextState = previousState;
+      const stage = findStage(policy, previousState);
+      if (stage) {
+        const approvalId = ensureStageApproval({
+          companyId,
+          issue,
+          stage,
+          state: nextState,
+          actor: opts?.actor,
+        });
+        if (
+          nextState.workflowRunId !== (opts?.workflowRunId ?? nextState.workflowRunId ?? null) ||
+          nextState.currentApprovalId !== approvalId ||
+          nextState.approvalNodeId !== (opts?.approvalNodeId ?? nextState.approvalNodeId ?? null) ||
+          nextState.approvalIteration !== (opts?.approvalIteration ?? nextState.approvalIteration ?? null)
+        ) {
+          nextState = {
+            ...nextState,
+            workflowRunId: opts?.workflowRunId ?? nextState.workflowRunId ?? null,
+            currentApprovalId: approvalId,
+            approvalNodeId: opts?.approvalNodeId ?? nextState.approvalNodeId ?? null,
+            approvalIteration: opts?.approvalIteration ?? nextState.approvalIteration ?? null,
+          };
+          updateIssueFields(companyId, id, { executionState: nextState });
+        }
+      }
+      return {
+        started: false,
+        terminal: false,
+        issue: this.getById(companyId, id),
+        snapshot: snapshotFromState(policy, nextState),
+      };
+    }
+
+    if (previousState?.status === "completed") {
+      return {
+        started: false,
+        terminal: true,
+        issue: this.getById(companyId, id),
+        snapshot: snapshotFromState(policy, previousState),
+      };
+    }
+
+    const stage =
+      previousState?.status === "changes_requested"
+        ? findStage(policy, previousState) ?? nextPendingStage(policy, previousState)
+        : nextPendingStage(policy, previousState);
+    if (!stage) {
+      return {
+        started: false,
+        terminal: true,
+        issue: this.getById(companyId, id),
+        snapshot: snapshotFromState(policy, previousState),
+      };
+    }
+
+    const returnAssignee = previousState?.returnAssignee ?? assigneePrincipal(issue);
+    const participant = selectStageParticipant(stage, {
+      preferred:
+        previousState?.status === "changes_requested"
+          ? previousState.currentParticipant ?? opts?.preferredParticipant ?? null
+          : opts?.preferredParticipant ?? null,
+      exclude: returnAssignee,
+    });
+    if (!participant) {
+      throw new Error(`No eligible ${stage.type} participant is configured for this issue`);
+    }
+
+    let state = buildPendingState({
+      policy,
+      previous: previousState,
+      stage,
+      participant,
+      returnAssignee,
+      workflowRunId: opts?.workflowRunId ?? previousState?.workflowRunId ?? null,
+      approvalNodeId: opts?.approvalNodeId ?? null,
+      approvalIteration: opts?.approvalIteration ?? null,
+    });
+    const approvalId = ensureStageApproval({
+      companyId,
+      issue,
+      stage,
+      state,
+      actor: opts?.actor,
+    });
+    state = { ...state, currentApprovalId: approvalId };
+
+    updateIssueFields(companyId, id, {
+      status: "in_review",
+      ...patchForPrincipal(participant),
+      checkoutRunId: null,
+      executionRunId: opts?.workflowRunId ?? null,
+      executionLockAt: null,
+      executionState: state,
+    });
+
+    const reason = stage.type === "approval" ? "execution_approval_requested" : "execution_review_requested";
+    enqueueExecutionWakeup({
+      companyId,
+      issueId: id,
+      principal: participant,
+      reason,
+      actor: opts?.actor,
+      payload: {
+        stageId: stage.id,
+        stageType: stage.type,
+        workflowRunId: opts?.workflowRunId ?? null,
+      },
+    });
+    logExecutionActivity({
+      companyId,
+      issueId: id,
+      action: "issue.execution_stage_started",
+      actor: opts?.actor,
+      details: {
+        stageId: stage.id,
+        stageType: stage.type,
+        participant,
+        workflowRunId: opts?.workflowRunId ?? null,
+      },
+    });
+
+    return {
+      started: true,
+      terminal: false,
+      issue: this.getById(companyId, id),
+      snapshot: snapshotFromState(policy, state),
+    };
+  },
+
+  /** Prepare the next execution policy stage for an issue. */
+  prepareExecutionPolicyStage(
+    companyId: string,
+    id: string,
+    opts?: {
+      workflowRunId?: string | null;
+      approvalNodeId?: string | null;
+      approvalIteration?: number | null;
+      actor?: ExecutionActor | null;
+    },
+  ) {
+    const started = this.startExecutionPolicy(companyId, id, opts);
+    if (!started) return null;
+
+    const issue = db()
+      .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as Record<string, any> | undefined;
+    if (!issue) return null;
+
+    const policy = parseExecutionPolicy(issue.execution_policy);
+    let state = parseExecutionState(issue.execution_state);
+    const stage = policy ? findStage(policy, state) : null;
+
+    if (policy && state?.status === "pending" && stage) {
+      const approvalId = ensureStageApproval({
+        companyId,
+        issue,
+        stage,
+        state,
+        actor: opts?.actor,
+      });
+      const nextState = {
+        ...state,
+        workflowRunId: opts?.workflowRunId ?? state.workflowRunId ?? null,
+        currentApprovalId: approvalId,
+        approvalNodeId: opts?.approvalNodeId ?? state.approvalNodeId ?? null,
+        approvalIteration: opts?.approvalIteration ?? state.approvalIteration ?? null,
+      };
+      if (JSON.stringify(nextState) !== JSON.stringify(state)) {
+        updateIssueFields(companyId, id, { executionState: nextState });
+        state = nextState;
+      }
+    }
+
+    return snapshotFromState(policy, state);
+  },
+
+  /** Record an execution policy decision for an issue. */
+  recordExecutionDecision(
+    companyId: string,
+    id: string,
+    data: {
+      outcome: ExecutionOutcome;
+      note: string;
+      actor?: ExecutionActor | null;
+      allowBoardOverride?: boolean;
+    },
+  ) {
+    const note = data.note?.trim();
+    if (!note) throw new Error("Execution decisions require a note");
+
+    const issue = db()
+      .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as Record<string, any> | undefined;
+    if (!issue) return null;
+
+    const policy = parseExecutionPolicy(issue.execution_policy);
+    const state = parseExecutionState(issue.execution_state);
+    if (!policy || !state || state.status !== "pending") {
+      throw new Error("Issue does not have a pending execution stage");
+    }
+
+    const stage = findStage(policy, state);
+    if (!stage) throw new Error("Current execution stage is no longer configured");
+    if (!state.currentParticipant || !stageHasParticipant(stage, state.currentParticipant)) {
+      throw new Error("Current execution participant is no longer configured");
+    }
+
+    const actor = actorPrincipal(data.actor) ?? state.currentParticipant;
+    if (
+      !data.allowBoardOverride &&
+      !principalsEqual(actor, state.currentParticipant)
+    ) {
+      throw new Error("Only the active reviewer or approver can decide this execution stage");
+    }
+
+    const stageIndex = state.currentStageIndex ?? policy.stages.findIndex((candidate) => candidate.id === stage.id);
+    const decisionId = insertExecutionDecision({
+      companyId,
+      issueId: id,
+      stage,
+      stageIndex: stageIndex >= 0 ? stageIndex : 0,
+      actor,
+      outcome: data.outcome,
+      note,
+      runId: data.actor?.runId ?? null,
+    });
+
+    updateApprovalDecision(state.currentApprovalId, data.outcome, note, data.actor);
+
+    if (data.outcome === "changes_requested") {
+      if (!state.returnAssignee) throw new Error("This execution stage has no return assignee");
+      const nextState = buildChangesRequestedState(state, stage, decisionId);
+      updateIssueFields(companyId, id, {
+        status: "in_progress",
+        ...patchForPrincipal(state.returnAssignee),
+        checkoutRunId: null,
+        executionRunId: null,
+        executionLockAt: null,
+        executionState: nextState,
+      });
+      enqueueExecutionWakeup({
+        companyId,
+        issueId: id,
+        principal: state.returnAssignee,
+        reason: "execution_changes_requested",
+        actor: data.actor,
+        payload: {
+          stageId: stage.id,
+          stageType: stage.type,
+          decisionId,
+        },
+      });
+      logExecutionActivity({
+        companyId,
+        issueId: id,
+        action: "issue.execution_changes_requested",
+        actor: data.actor,
+        details: { stageId: stage.id, stageType: stage.type, decisionId, note },
+      });
+      return {
+        decisionId,
+        terminal: true,
+        issue: this.getById(companyId, id),
+        snapshot: snapshotFromState(policy, nextState),
+      };
+    }
+
+    const completedStageIds = Array.from(new Set([...(state.completedStageIds ?? []), stage.id]));
+    const approvedState: ExecutionState = {
+      ...state,
+      completedStages: completedStageIds,
+      completedStageIds,
+      lastDecision: "approved",
+      lastDecisionId: decisionId,
+      lastDecisionOutcome: "approved",
+      currentApprovalId: null,
+      approvalNodeId: null,
+      approvalIteration: null,
+    };
+    const nextStage = nextPendingStage(policy, approvedState);
+
+    if (!nextStage) {
+      const completedState = buildCompletedState(state, stage, decisionId);
+      updateIssueFields(companyId, id, {
+        status: "done",
+        completedAt: nowEpoch(),
+        checkoutRunId: null,
+        executionRunId: null,
+        executionLockAt: null,
+        executionState: completedState,
+      });
+      logExecutionActivity({
+        companyId,
+        issueId: id,
+        action: "issue.execution_policy_completed",
+        actor: data.actor,
+        details: { stageId: stage.id, stageType: stage.type, decisionId },
+      });
+      return {
+        decisionId,
+        terminal: true,
+        issue: this.getById(companyId, id),
+        snapshot: snapshotFromState(policy, completedState),
+      };
+    }
+
+    const participant = selectStageParticipant(nextStage, {
+      exclude: state.returnAssignee,
+    });
+    if (!participant) {
+      throw new Error(`No eligible ${nextStage.type} participant is configured for this issue`);
+    }
+
+    let nextState = buildPendingState({
+      policy,
+      previous: approvedState,
+      stage: nextStage,
+      participant,
+      returnAssignee: state.returnAssignee,
+      workflowRunId: state.workflowRunId ?? null,
+    });
+    const approvalId = ensureStageApproval({
+      companyId,
+      issue,
+      stage: nextStage,
+      state: nextState,
+      actor: data.actor,
+    });
+    nextState = { ...nextState, currentApprovalId: approvalId };
+
+    updateIssueFields(companyId, id, {
+      status: "in_review",
+      ...patchForPrincipal(participant),
+      checkoutRunId: null,
+      executionRunId: state.workflowRunId ?? null,
+      executionLockAt: null,
+      executionState: nextState,
+    });
+
+    const reason = nextStage.type === "approval" ? "execution_approval_requested" : "execution_review_requested";
+    enqueueExecutionWakeup({
+      companyId,
+      issueId: id,
+      principal: participant,
+      reason,
+      actor: data.actor,
+      payload: {
+        stageId: nextStage.id,
+        stageType: nextStage.type,
+        decisionId,
+      },
+    });
+    logExecutionActivity({
+      companyId,
+      issueId: id,
+      action: "issue.execution_stage_advanced",
+      actor: data.actor,
+      details: {
+        decisionId,
+        completedStageId: stage.id,
+        nextStageId: nextStage.id,
+        nextStageType: nextStage.type,
+        participant,
+      },
+    });
+
+    return {
+      decisionId,
+      terminal: false,
+      issue: this.getById(companyId, id),
+      snapshot: snapshotFromState(policy, nextState),
+    };
+  },
+
+  /** Delete an issue for a company. */
   delete(companyId: string, id: string) {
     db().prepare("DELETE FROM issues WHERE id = ? AND company_id = ?").run(id, companyId);
   },
 
+  /** Checkout an issue for an agent run. */
   checkout(companyId: string, id: string, agentId: string, runId: string) {
     const now = nowEpoch();
 
@@ -332,6 +1452,7 @@ export const issueService = {
     return { success: true, issue: this.getById(companyId, id) };
   },
 
+  /** Release an issue checkout held by a run. */
   release(companyId: string, id: string, runId: string) {
     const now = nowEpoch();
 
@@ -360,6 +1481,7 @@ export const issueService = {
     return this.getById(companyId, id);
   },
 
+  /** Attach a label to an issue. */
   addLabel(companyId: string, issueId: string, labelId: string) {
     const id = randomUUID();
     // Check issue belongs to company
@@ -379,6 +1501,7 @@ export const issueService = {
       .run(id, issueId, labelId);
   },
 
+  /** Remove a label from an issue. */
   removeLabel(companyId: string, issueId: string, labelId: string) {
     // Verify company scoping
     const issue = db()
@@ -391,6 +1514,7 @@ export const issueService = {
       .run(issueId, labelId);
   },
 
+  /** Create a relation between issues. */
   addRelation(companyId: string, sourceId: string, targetId: string, type: string) {
     // Validate both issues exist in company
     const source = db()

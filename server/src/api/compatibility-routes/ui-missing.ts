@@ -21,6 +21,7 @@ import {
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
+import { portabilityService } from "../../domain/services/portability-service.js";
 
 type Db = ReturnType<typeof getSqlite>;
 type Row = Record<string, any>;
@@ -59,26 +60,25 @@ export function uiMissingRoutes() {
 
   app.post("/companies/import/preview", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    return ok(c, emptyImportPreview(body));
+    const targetCompanyId = body?.targetCompanyId ?? body?.target?.companyId ?? null;
+    if (targetCompanyId && !canAccess(c, targetCompanyId)) return forbidden(c);
+    return ok(c, portabilityService.previewImport(body));
   });
 
   app.post("/companies/import", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    return ok(c, {
-      company: {
-        id: body?.target?.companyId ?? null,
-        name: body?.target?.newCompanyName ?? "Imported company",
-        action: "unchanged",
-      },
-      agents: [],
-      projects: [],
-      envInputs: [],
-      warnings: ["Import is not implemented in this compatibility server."],
+    const targetCompanyId = body?.targetCompanyId ?? body?.target?.companyId ?? null;
+    if (targetCompanyId && !canAccess(c, targetCompanyId)) return forbidden(c);
+    const actor = c.get("actor") as Actor | undefined;
+    const result = portabilityService.importApply({
+      ...body,
+      actorId: actor?.id ?? null,
     });
+    return ok(c, result, result.valid ? (result.company.action === "created" ? 201 : 200) : 400);
   });
 
   app.post("/companies/:companyId/archive", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const existing = db.prepare("SELECT * FROM companies WHERE id = ?").get(companyId);
     if (!existing) return httpError(c, 404, "NOT_FOUND", "Company not found");
@@ -91,27 +91,54 @@ export function uiMissingRoutes() {
     return ok(c, rowToJson(row, "company"));
   });
 
-  app.post("/companies/:companyId/export", companyScopeMiddleware(), (c) =>
-    ok(c, exportBundle(c.req.param("companyId"))),
-  );
+  app.post("/companies/:companyId/export", companyScopeMiddleware(), async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    try {
+      return ok(
+        c,
+        portabilityService.exportCompany(c.req.param("companyId") as string, {
+          include: body?.include,
+        }),
+      );
+    } catch (error) {
+      return httpError(
+        c,
+        404,
+        "NOT_FOUND",
+        error instanceof Error ? error.message : "Company not found",
+      );
+    }
+  });
 
-  app.post("/companies/:companyId/exports", companyScopeMiddleware(), (c) =>
-    ok(c, exportBundle(c.req.param("companyId"))),
-  );
+  app.post("/companies/:companyId/exports", companyScopeMiddleware(), async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    return ok(
+      c,
+      portabilityService.exportCompany(c.req.param("companyId") as string, {
+        include: body?.include,
+      }),
+    );
+  });
 
-  app.post("/companies/:companyId/exports/preview", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
-    const bundle = exportBundle(companyId);
+  app.post("/companies/:companyId/exports/preview", companyScopeMiddleware(), async (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const body = await c.req.json().catch(() => ({}));
+    const bundle = portabilityService.exportCompany(companyId, {
+      include: body?.include,
+    });
     return ok(c, {
       ...bundle,
       fileInventory: [],
-      counts: { files: 0, agents: 0, skills: 0, projects: 0, issues: 0 },
+      counts: {
+        ...bundle.counts,
+        files: portabilityService.estimateFileCount(bundle),
+      },
     });
   });
 
   // Agent extras and top-level aliases
   app.get("/companies/:companyId/org", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const agents = safeAll(
       db,
@@ -122,7 +149,7 @@ export function uiMissingRoutes() {
   });
 
   app.get("/companies/:companyId/sidebar-badges", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     return ok(c, {
       inbox: count(
@@ -147,7 +174,7 @@ export function uiMissingRoutes() {
   );
 
   app.post("/companies/:companyId/agent-hires", companyScopeMiddleware(), async (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const body = await c.req.json().catch(() => ({}));
     if (!body.name) return httpError(c, 400, "VALIDATION", "name is required");
 
@@ -191,8 +218,18 @@ export function uiMissingRoutes() {
   app.delete("/agents/:id", (c) => {
     const found = findAgentForRequest(c);
     if ("response" in found) return found.response;
-    getSqlite().prepare("DELETE FROM agents WHERE id = ?").run(found.agent.id);
-    return ok(c, { ok: true });
+    // Physical agent deletes break references; the compatibility alias should terminate instead.
+    const db = getSqlite();
+    const now = nowEpoch();
+    const terminate = db.transaction(() => {
+      db.prepare("UPDATE agent_api_keys SET revoked_at = ? WHERE agent_id = ? AND revoked_at IS NULL").run(
+        now,
+        found.agent.id,
+      );
+      db.prepare("UPDATE agents SET status = 'terminated', updated_at = ? WHERE id = ?").run(now, found.agent.id);
+    });
+    terminate();
+    return c.body(null, 204);
   });
 
   app.post("/agents/:id/pause", (c) => updateAgentStatus(c, "paused"));
@@ -244,7 +281,7 @@ export function uiMissingRoutes() {
     const row = safeGet(
       getSqlite(),
       "SELECT * FROM agent_config_revisions WHERE agent_id = ? AND id = ?",
-      [found.agent.id, c.req.param("revisionId")],
+      [found.agent.id, c.req.param("revisionId") as string],
     );
     if (!row) return httpError(c, 404, "NOT_FOUND", "Config revision not found");
     return ok(c, normalizeConfigRevision(row));
@@ -286,7 +323,7 @@ export function uiMissingRoutes() {
   app.delete("/agents/:id/instructions-bundle/file", (c) => {
     const found = findAgentForRequest(c);
     if ("response" in found) return found.response;
-    return ok(c, instructionsBundle(rowToJson(found.agent, "agent")));
+    return c.body(null, 204);
   });
 
   app.get("/agents/:id/skills", (c) => {
@@ -380,8 +417,8 @@ export function uiMissingRoutes() {
     if ("response" in found) return found.response;
     getSqlite()
       .prepare("UPDATE agent_api_keys SET revoked_at = ? WHERE id = ? AND agent_id = ?")
-      .run(nowEpoch(), c.req.param("keyId"), found.agent.id);
-    return ok(c, { ok: true });
+      .run(nowEpoch(), c.req.param("keyId") as string, found.agent.id);
+    return c.body(null, 204);
   });
 
   app.post("/agents/:id/heartbeat/invoke", (c) => {
@@ -418,7 +455,7 @@ export function uiMissingRoutes() {
   app.get("/skills/available", (c) => ok(c, { skills: [] }));
 
   app.get("/companies/:companyId/adapters/:type/models", companyScopeMiddleware(), (c) =>
-    ok(c, adapterModels(c.req.param("type"))),
+    ok(c, adapterModels(c.req.param("type") as string)),
   );
 
   app.get("/companies/:companyId/adapters/:type/detect-model", companyScopeMiddleware(), (c) =>
@@ -427,7 +464,7 @@ export function uiMissingRoutes() {
 
   app.post("/companies/:companyId/adapters/:type/test-environment", companyScopeMiddleware(), (c) =>
     ok(c, {
-      adapterType: c.req.param("type"),
+      adapterType: c.req.param("type") as string,
       status: "pass",
       checks: [],
       testedAt: new Date().toISOString(),
@@ -455,21 +492,21 @@ export function uiMissingRoutes() {
     }, 201);
   });
 
-  app.delete("/adapters/:type", (c) => ok(c, { type: c.req.param("type"), removed: true }));
+  app.delete("/adapters/:type", (c) => c.body(null, 204));
   app.patch("/adapters/:type", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    return ok(c, { type: c.req.param("type"), disabled: !!body.disabled, changed: false });
+    return ok(c, { type: c.req.param("type") as string, disabled: !!body.disabled, changed: false });
   });
   app.patch("/adapters/:type/override", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    return ok(c, { type: c.req.param("type"), paused: !!body.paused, changed: false });
+    return ok(c, { type: c.req.param("type") as string, paused: !!body.paused, changed: false });
   });
-  app.post("/adapters/:type/reload", (c) => ok(c, { type: c.req.param("type"), reloaded: true }));
-  app.post("/adapters/:type/reinstall", (c) => ok(c, { type: c.req.param("type"), reinstalled: true }));
+  app.post("/adapters/:type/reload", (c) => ok(c, { type: c.req.param("type") as string, reloaded: true }));
+  app.post("/adapters/:type/reinstall", (c) => ok(c, { type: c.req.param("type") as string, reinstalled: true }));
 
   // Heartbeat run extras
   app.get("/companies/:companyId/heartbeat-runs", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const clauses = ["company_id = ?"];
     const params: any[] = [companyId];
     const agentId = c.req.query("agentId");
@@ -493,7 +530,7 @@ export function uiMissingRoutes() {
   });
 
   app.get("/heartbeat-runs/:id", (c) => {
-    const row = safeGet(getSqlite(), "SELECT * FROM heartbeat_runs WHERE id = ?", [c.req.param("id")]);
+    const row = safeGet(getSqlite(), "SELECT * FROM heartbeat_runs WHERE id = ?", [c.req.param("id") as string]);
     if (!row) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
     if (!canAccess(c, row.company_id)) return forbidden(c);
     return ok(c, heartbeatRun(row));
@@ -501,7 +538,7 @@ export function uiMissingRoutes() {
 
   app.get("/heartbeat-runs/:id/events", (c) => {
     const db = getSqlite();
-    const run = safeGet(db, "SELECT * FROM heartbeat_runs WHERE id = ?", [c.req.param("id")]);
+    const run = safeGet(db, "SELECT * FROM heartbeat_runs WHERE id = ?", [c.req.param("id") as string]);
     if (!run) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
     if (!canAccess(c, run.company_id)) return forbidden(c);
     const afterSeq = Math.max(Number(c.req.query("afterSeq") ?? 0) || 0, 0);
@@ -534,7 +571,7 @@ export function uiMissingRoutes() {
   });
 
   app.get("/heartbeat-runs/:id/log", (c) => {
-    const runId = c.req.param("id");
+    const runId = c.req.param("id") as string;
     const run = safeGet(getSqlite(), "SELECT * FROM heartbeat_runs WHERE id = ?", [runId]);
     if (!run) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
     if (!canAccess(c, run.company_id)) return forbidden(c);
@@ -555,7 +592,7 @@ export function uiMissingRoutes() {
 
   app.get("/heartbeat-runs/:id/workspace-operations", (c) => {
     const db = getSqlite();
-    const runId = c.req.param("id");
+    const runId = c.req.param("id") as string;
     const rows = safeAll(
       db,
       hasColumn(db, "workspace_operations", "heartbeat_run_id")
@@ -567,7 +604,7 @@ export function uiMissingRoutes() {
   });
 
   app.get("/workspace-operations/:id/log", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     return ok(c, {
       operationId: id,
       store: "inline",
@@ -604,14 +641,14 @@ export function uiMissingRoutes() {
     })));
   });
 
-  app.get("/issues/:issueId/live-runs", (c) => ok(c, liveRunsForIssue(c.req.param("issueId"))));
+  app.get("/issues/:issueId/live-runs", (c) => ok(c, liveRunsForIssue(c.req.param("issueId") as string)));
   app.get("/issues/:issueId/active-run", (c) => {
-    const runs = liveRunsForIssue(c.req.param("issueId"));
+    const runs = liveRunsForIssue(c.req.param("issueId") as string);
     return ok(c, runs[0] ?? null);
   });
 
   app.get("/companies/:companyId/live-runs", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const rows = safeAll(
       getSqlite(),
       `SELECT hr.*, a.name AS agent_name, a.runtime_type AS adapter_type
@@ -627,12 +664,12 @@ export function uiMissingRoutes() {
   // Plugin no-op endpoints
   app.get("/plugins/examples", (c) => ok(c, []));
   app.get("/plugins/ui-contributions", (c) => ok(c, []));
-  app.get("/plugins/:id/dashboard", (c) => ok(c, pluginDashboard(c.req.param("id"))));
+  app.get("/plugins/:id/dashboard", (c) => ok(c, pluginDashboard(c.req.param("id") as string)));
   app.get("/plugins/:id/logs", (c) => ok(c, []));
   app.post("/plugins/:id/upgrade", (c) => ok(c, { ok: true }));
   app.post("/plugins/:id/config/test", (c) => ok(c, { valid: true }));
-  app.post("/plugins/:id/data/:key", (c) => ok(c, { data: null }));
-  app.post("/plugins/:id/actions/:key", (c) => ok(c, { data: null }));
+  app.post("/plugins/:id/data/:key", (c) => ok(c, null));
+  app.post("/plugins/:id/actions/:key", (c) => ok(c, null));
 
   // Inbox dismissals
   app.get("/companies/:companyId/inbox-dismissals", companyScopeMiddleware(), (c) => ok(c, []));
@@ -640,7 +677,7 @@ export function uiMissingRoutes() {
     const body = await c.req.json().catch(() => ({}));
     return ok(c, {
       id: randomUUID(),
-      companyId: c.req.param("companyId"),
+      companyId: c.req.param("companyId") as string,
       itemKey: body.itemKey ?? "unknown",
       dismissedAt: new Date().toISOString(),
     }, 201);
@@ -660,7 +697,7 @@ export function uiMissingRoutes() {
 
   // Company skills
   app.get("/companies/:companyId/skills", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const rows = safeAll(getSqlite(), "SELECT * FROM company_skills WHERE company_id = ? ORDER BY name ASC", [
       companyId,
     ]);
@@ -668,7 +705,7 @@ export function uiMissingRoutes() {
   });
 
   app.post("/companies/:companyId/skills", companyScopeMiddleware(), async (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const body = await c.req.json().catch(() => ({}));
     if (!body.name) return httpError(c, 400, "VALIDATION", "name is required");
     const db = getSqlite();
@@ -725,13 +762,13 @@ export function uiMissingRoutes() {
     }),
   );
   app.get("/companies/:companyId/skills/:skillId/files", companyScopeMiddleware(), (c) => {
-    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    const skill = getSkill(c.req.param("companyId") as string, c.req.param("skillId") as string);
     if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
     const path = c.req.query("path") ?? "SKILL.md";
     return ok(c, skillFile(skill, path, skill.markdown ?? ""));
   });
   app.patch("/companies/:companyId/skills/:skillId/files", companyScopeMiddleware(), async (c) => {
-    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    const skill = getSkill(c.req.param("companyId") as string, c.req.param("skillId") as string);
     if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
     const body = await c.req.json().catch(() => ({}));
     if (hasColumn(getSqlite(), "company_skills", "markdown")) {
@@ -744,79 +781,82 @@ export function uiMissingRoutes() {
     return ok(c, skillFile(skill, body.path ?? "SKILL.md", body.content ?? ""));
   });
   app.post("/companies/:companyId/skills/:skillId/install-update", companyScopeMiddleware(), (c) => {
-    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    const skill = getSkill(c.req.param("companyId") as string, c.req.param("skillId") as string);
     if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
     return ok(c, skillDetail(skill));
   });
   app.get("/companies/:companyId/skills/:skillId", companyScopeMiddleware(), (c) => {
-    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    const skill = getSkill(c.req.param("companyId") as string, c.req.param("skillId") as string);
     if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
     return ok(c, skillDetail(skill));
   });
   app.delete("/companies/:companyId/skills/:skillId", companyScopeMiddleware(), (c) => {
-    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    const skill = getSkill(c.req.param("companyId") as string, c.req.param("skillId") as string);
     if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
     getSqlite().prepare("DELETE FROM company_skills WHERE id = ?").run(skill.id);
-    return ok(c, skillDetail(skill));
+    return c.body(null, 204);
   });
 
   // Costs and budgets
   app.get("/companies/:companyId/costs/summary", companyScopeMiddleware(), (c) =>
-    ok(c, costSummary(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+    ok(c, costSummary(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"))),
   );
   app.get("/companies/:companyId/costs/by-agent-model", companyScopeMiddleware(), (c) =>
-    ok(c, costByAgentModel(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+    ok(c, costByAgentModel(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"))),
   );
   app.get("/companies/:companyId/costs/by-provider", companyScopeMiddleware(), (c) =>
-    ok(c, costByProvider(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+    ok(c, costByProvider(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"))),
   );
   app.get("/companies/:companyId/costs/by-biller", companyScopeMiddleware(), (c) =>
-    ok(c, costByBiller(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+    ok(c, costByBiller(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"))),
   );
   app.get("/companies/:companyId/costs/finance-summary", companyScopeMiddleware(), (c) =>
-    ok(c, financeSummary(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+    ok(c, financeSummary(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"))),
   );
   app.get("/companies/:companyId/costs/finance-by-biller", companyScopeMiddleware(), (c) =>
-    ok(c, financeByBiller(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+    ok(c, financeByBiller(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"))),
   );
   app.get("/companies/:companyId/costs/finance-by-kind", companyScopeMiddleware(), (c) =>
-    ok(c, financeByKind(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+    ok(c, financeByKind(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"))),
   );
   app.get("/companies/:companyId/costs/finance-events", companyScopeMiddleware(), (c) =>
-    ok(c, financeEvents(c.req.param("companyId"), c.req.query("from"), c.req.query("to"), c.req.query("limit"))),
+    ok(c, financeEvents(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"), c.req.query("limit"))),
   );
   app.get("/companies/:companyId/costs/window-spend", companyScopeMiddleware(), (c) => ok(c, []));
   app.get("/companies/:companyId/costs/quota-windows", companyScopeMiddleware(), (c) => ok(c, []));
 
   app.get("/companies/:companyId/budgets/overview", companyScopeMiddleware(), (c) =>
-    ok(c, budgetOverview(c.req.param("companyId"))),
+    ok(c, budgetOverview(c.req.param("companyId") as string)),
   );
   app.post("/companies/:companyId/budgets/policies", companyScopeMiddleware(), async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    return ok(c, upsertBudgetPolicy(c.req.param("companyId"), body), 201);
+    return ok(c, upsertBudgetPolicy(c.req.param("companyId") as string, body), 201);
   });
   app.post("/companies/:companyId/budget-incidents/:id/resolve", companyScopeMiddleware(), (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
-    db.prepare("UPDATE budget_incidents SET status = 'resolved', resolved_at = ?, updated_at = ? WHERE id = ?").run(
+    // Incident resolution used the incident id only and could update another company.
+    db.prepare("UPDATE budget_incidents SET status = 'resolved', resolved_at = ?, updated_at = ? WHERE id = ? AND company_id = ?").run(
       nowEpoch(),
       nowEpoch(),
       id,
+      companyId,
     );
-    const row = safeGet(db, "SELECT * FROM budget_incidents WHERE id = ?", [id]);
+    const row = safeGet(db, "SELECT * FROM budget_incidents WHERE id = ? AND company_id = ?", [id, companyId]);
     if (!row) return httpError(c, 404, "NOT_FOUND", "Budget incident not found");
     return ok(c, budgetIncident(row));
   });
 
   // Top-level issue aliases
   app.get("/issues/:id", (c) => {
-    const issue = getIssue(c.req.param("id"));
+    const issue = getIssue(c.req.param("id") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     return ok(c, issueDetail(issue));
   });
   app.patch("/issues/:id", async (c) => {
-    const issue = getIssue(c.req.param("id"));
+    const issue = getIssue(c.req.param("id") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     const body = await c.req.json().catch(() => ({}));
@@ -845,28 +885,38 @@ export function uiMissingRoutes() {
     return ok(c, issueDetail(updated));
   });
   app.delete("/issues/:id", (c) => {
-    const issue = getIssue(c.req.param("id"));
+    const issue = getIssue(c.req.param("id") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     getSqlite().prepare("DELETE FROM issues WHERE id = ?").run(issue.id);
-    return ok(c, rowToJson(issue));
+    return c.body(null, 204);
   });
   app.post("/issues/:id/checkout", async (c) => {
-    const issue = getIssue(c.req.param("id"));
+    const issue = getIssue(c.req.param("id") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     const body = await c.req.json().catch(() => ({}));
-    const now = nowEpoch();
     const runId = body.runId ?? randomUUID();
-    getSqlite()
-      .prepare(
-        "UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, agent_assignee_id = COALESCE(?, agent_assignee_id), status = 'in_progress', updated_at = ? WHERE id = ?",
-      )
-      .run(runId, runId, body.agentId ?? null, now, issue.id);
+    const checkout = getSqlite().transaction(() => {
+      // This compatibility checkout used a separate read/update and could double-checkout.
+      const current = getIssue(issue.id);
+      if (!current) return "missing";
+      if (current.checkout_run_id && current.checkout_run_id !== runId) return "locked";
+      const now = nowEpoch();
+      getSqlite()
+        .prepare(
+          "UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, agent_assignee_id = COALESCE(?, agent_assignee_id), status = 'in_progress', updated_at = ? WHERE id = ?",
+        )
+        .run(runId, runId, body.agentId ?? null, now, issue.id);
+      return "ok";
+    });
+    const result = checkout();
+    if (result === "missing") return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (result === "locked") return httpError(c, 409, "ALREADY_CHECKED_OUT", "Issue is already checked out");
     return ok(c, issueDetail(getIssue(issue.id)));
   });
   app.post("/issues/:id/release", (c) => {
-    const issue = getIssue(c.req.param("id"));
+    const issue = getIssue(c.req.param("id") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     getSqlite()
@@ -876,7 +926,7 @@ export function uiMissingRoutes() {
   });
 
   app.get("/issues/:issueId/comments", (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     const { limit, offset } = paginate(c);
@@ -888,7 +938,7 @@ export function uiMissingRoutes() {
     return ok(c, rows.map((row) => comment(row)));
   });
   app.post("/issues/:issueId/comments", async (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     const body = await c.req.json().catch(() => ({}));
@@ -906,13 +956,13 @@ export function uiMissingRoutes() {
   });
 
   app.get("/issues/:issueId/activity", (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     return ok(c, activityForIssue(issue.id));
   });
   app.get("/issues/:issueId/runs", (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     const rows = safeAll(
@@ -935,7 +985,10 @@ export function uiMissingRoutes() {
     })));
   });
   app.get("/heartbeat-runs/:runId/issues", (c) => {
-    const runId = c.req.param("runId");
+    const runId = c.req.param("runId") as string;
+    const run = safeGet(getSqlite(), "SELECT company_id FROM heartbeat_runs WHERE id = ?", [runId]);
+    if (!run) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
+    if (!canAccess(c, run.company_id)) return forbidden(c);
     const rows = safeAll(
       getSqlite(),
       "SELECT id, identifier, title, status, priority FROM issues WHERE checkout_run_id = ? OR execution_run_id = ? OR origin_run_id = ? ORDER BY created_at DESC",
@@ -951,16 +1004,18 @@ export function uiMissingRoutes() {
   });
 
   app.get("/issues/:issueId/documents", (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
     return ok(c, documentsForIssue(issue.id));
   });
   app.get("/issues/:issueId/documents/:key", (c) => documentByKeyResponse(c));
   app.put("/issues/:issueId/documents/:key", async (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
     const body = await c.req.json().catch(() => ({}));
-    const key = c.req.param("key");
+    const key = c.req.param("key") as string;
     const db = getSqlite();
     const existing = safeGet(db, "SELECT * FROM documents WHERE issue_id = ? AND key = ?", [issue.id, key]);
     const now = nowEpoch();
@@ -981,24 +1036,27 @@ export function uiMissingRoutes() {
     return ok(c, documentRow(safeGet(db, "SELECT * FROM documents WHERE id = ?", [id])), 201);
   });
   app.get("/issues/:issueId/documents/:key/revisions", (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
-    const doc = safeGet(getSqlite(), "SELECT * FROM documents WHERE issue_id = ? AND key = ?", [issue.id, c.req.param("key")]);
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    const doc = safeGet(getSqlite(), "SELECT * FROM documents WHERE issue_id = ? AND key = ?", [issue.id, c.req.param("key") as string]);
     if (!doc) return ok(c, []);
     const rows = safeAll(getSqlite(), "SELECT * FROM document_revisions WHERE document_id = ? ORDER BY created_at DESC", [doc.id]);
     return ok(c, rows.map((row, index) => documentRevision(row, doc, index + 1)));
   });
   app.post("/issues/:issueId/documents/:key/revisions/:revisionId/restore", (c) => documentByKeyResponse(c));
   app.delete("/issues/:issueId/documents/:key", (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
-    getSqlite().prepare("DELETE FROM documents WHERE issue_id = ? AND key = ?").run(issue.id, c.req.param("key"));
-    return ok(c, { ok: true });
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    getSqlite().prepare("DELETE FROM documents WHERE issue_id = ? AND key = ?").run(issue.id, c.req.param("key") as string);
+    return c.body(null, 204);
   });
 
   app.get("/issues/:issueId/attachments", (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
     const rows = safeAll(
       getSqlite(),
       "SELECT a.*, ast.provider, ast.object_key, ast.content_type, ast.byte_size, ast.hash, ast.original_filename, ast.content_path FROM attachments a LEFT JOIN assets ast ON ast.id = a.asset_id WHERE a.issue_id = ? ORDER BY a.created_at DESC",
@@ -1007,19 +1065,25 @@ export function uiMissingRoutes() {
     return ok(c, rows.map((row) => attachment(row)));
   });
   app.delete("/attachments/:id", (c) => {
-    getSqlite().prepare("DELETE FROM attachments WHERE id = ?").run(c.req.param("id"));
-    return ok(c, { ok: true });
+    const attachment = safeGet(getSqlite(), "SELECT id, company_id FROM attachments WHERE id = ?", [c.req.param("id") as string]);
+    if (!attachment) return httpError(c, 404, "NOT_FOUND", "Attachment not found");
+    if (!canAccess(c, attachment.company_id)) return forbidden(c);
+    // Top-level attachment deletion previously skipped company authorization.
+    getSqlite().prepare("DELETE FROM attachments WHERE id = ?").run(attachment.id);
+    return c.body(null, 204);
   });
 
   app.get("/issues/:issueId/approvals", (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
     const rows = safeAll(getSqlite(), "SELECT * FROM approvals WHERE linked_issue_id = ? ORDER BY created_at DESC", [issue.id]);
     return ok(c, rows.map((row) => rowToJson(row)));
   });
   app.post("/issues/:issueId/approvals", async (c) => {
-    const issue = getIssue(c.req.param("issueId"));
+    const issue = getIssue(c.req.param("issueId") as string);
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
     const body = await c.req.json().catch(() => ({}));
     if (body.approvalId) {
       getSqlite().prepare("UPDATE approvals SET linked_issue_id = ?, updated_at = ? WHERE id = ?").run(
@@ -1032,11 +1096,15 @@ export function uiMissingRoutes() {
     return ok(c, rows.map((row) => rowToJson(row)));
   });
   app.delete("/issues/:issueId/approvals/:approvalId", (c) => {
-    getSqlite().prepare("UPDATE approvals SET linked_issue_id = NULL, updated_at = ? WHERE id = ?").run(
+    const issue = getIssue(c.req.param("issueId") as string);
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    getSqlite().prepare("UPDATE approvals SET linked_issue_id = NULL, updated_at = ? WHERE id = ? AND company_id = ?").run(
       nowEpoch(),
-      c.req.param("approvalId"),
+      c.req.param("approvalId") as string,
+      issue.company_id,
     );
-    return ok(c, { ok: true });
+    return c.body(null, 204);
   });
 
   // Top-level approvals/goals/projects/routines aliases
@@ -1046,16 +1114,18 @@ export function uiMissingRoutes() {
   app.post("/approvals/:id/request-revision", async (c) => decideApproval(c, "revision_requested"));
   app.post("/approvals/:id/resubmit", async (c) => decideApproval(c, "pending"));
   app.get("/approvals/:id/comments", (c) => {
-    const approval = getApproval(c.req.param("id"));
+    const approval = getApproval(c.req.param("id") as string);
     if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    if (!canAccess(c, approval.company_id)) return forbidden(c);
     const rows = safeAll(getSqlite(), "SELECT * FROM approval_comments WHERE approval_id = ? ORDER BY created_at ASC", [
       approval.id,
     ]);
     return ok(c, rows.map((row) => rowToJson(row)));
   });
   app.post("/approvals/:id/comments", async (c) => {
-    const approval = getApproval(c.req.param("id"));
+    const approval = getApproval(c.req.param("id") as string);
     if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    if (!canAccess(c, approval.company_id)) return forbidden(c);
     const body = await c.req.json().catch(() => ({}));
     if (!body.body) return httpError(c, 400, "VALIDATION", "body is required");
     const actor = c.get("actor") as Actor;
@@ -1066,8 +1136,9 @@ export function uiMissingRoutes() {
     return ok(c, rowToJson(safeGet(getSqlite(), "SELECT * FROM approval_comments WHERE id = ?", [id])), 201);
   });
   app.get("/approvals/:id/issues", (c) => {
-    const approval = getApproval(c.req.param("id"));
+    const approval = getApproval(c.req.param("id") as string);
     if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    if (!canAccess(c, approval.company_id)) return forbidden(c);
     if (!approval.linked_issue_id) return ok(c, []);
     const issue = getIssue(approval.linked_issue_id);
     return ok(c, issue ? [issueDetail(issue)] : []);
@@ -1098,34 +1169,46 @@ export function uiMissingRoutes() {
   app.post("/projects/:id/workspaces", async (c) => createProjectWorkspace(c));
   app.patch("/projects/:id/workspaces/:workspaceId", async (c) => patchProjectWorkspace(c));
   app.delete("/projects/:id/workspaces/:workspaceId", (c) => {
-    getSqlite().prepare("DELETE FROM project_workspaces WHERE id = ?").run(c.req.param("workspaceId"));
-    return ok(c, rowToJson({ id: c.req.param("workspaceId"), deleted: true }));
+    const workspace = safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [c.req.param("workspaceId") as string]);
+    if (!workspace) return httpError(c, 404, "NOT_FOUND", "Workspace not found");
+    if (!canAccess(c, workspace.company_id)) return forbidden(c);
+    getSqlite().prepare("DELETE FROM project_workspaces WHERE id = ?").run(workspace.id);
+    return c.body(null, 204);
   });
   app.post("/projects/:id/workspaces/:workspaceId/runtime-services/:action", (c) => {
-    const workspace = safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [c.req.param("workspaceId")]);
+    const workspace = safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [c.req.param("workspaceId") as string]);
     if (!workspace) return httpError(c, 404, "NOT_FOUND", "Workspace not found");
-    return ok(c, { workspace: rowToJson(workspace), operation: ephemeralOperation(workspace.company_id, c.req.param("action")) });
+    if (!canAccess(c, workspace.company_id)) return forbidden(c);
+    return ok(c, { workspace: rowToJson(workspace), operation: ephemeralOperation(workspace.company_id, c.req.param("action") as string) });
   });
 
   app.get("/routines/:id", (c) => routineResponse(c));
   app.patch("/routines/:id", async (c) => patchRoutine(c));
   app.get("/routines/:id/runs", (c) => {
+    const routine = safeGet(getSqlite(), "SELECT company_id FROM routines WHERE id = ?", [c.req.param("id") as string]);
+    if (!routine) return httpError(c, 404, "NOT_FOUND", "Routine not found");
+    if (!canAccess(c, routine.company_id)) return forbidden(c);
     const rows = safeAll(getSqlite(), "SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY created_at DESC LIMIT ?", [
-      c.req.param("id"),
+      c.req.param("id") as string,
       Math.min(Number(c.req.query("limit") ?? 50) || 50, 200),
     ]);
-    return ok(c, rows.map((row) => rowToJson(enrichRow(row))));
+    return ok(c, rows.map((row) => rowToJson(enrichRow(row, "record"))));
   });
   app.post("/routines/:id/triggers", async (c) => createRoutineTrigger(c));
   app.post("/routines/:id/run", async (c) => createRoutineRun(c));
   app.patch("/routine-triggers/:id", async (c) => patchRoutineTrigger(c));
   app.delete("/routine-triggers/:id", (c) => {
-    getSqlite().prepare("DELETE FROM routine_triggers WHERE id = ?").run(c.req.param("id"));
+    const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [c.req.param("id") as string]);
+    if (!trigger) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+    if (!canAccess(c, trigger.company_id)) return forbidden(c);
+    // Top-level trigger deletion previously skipped company authorization.
+    getSqlite().prepare("DELETE FROM routine_triggers WHERE id = ?").run(trigger.id);
     return c.body(null, 204);
   });
   app.post("/routine-triggers/:id/rotate-secret", (c) => {
-    const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [c.req.param("id")]);
+    const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [c.req.param("id") as string]);
     if (!trigger) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+    if (!canAccess(c, trigger.company_id)) return forbidden(c);
     const webhookSecret = randomBytes(24).toString("hex");
     if (hasColumn(getSqlite(), "routine_triggers", "signing_secret")) {
       getSqlite().prepare("UPDATE routine_triggers SET signing_secret = ?, updated_at = ? WHERE id = ?").run(
@@ -1135,17 +1218,17 @@ export function uiMissingRoutes() {
       );
     }
     return ok(c, {
+      // The previous response returned the new signing secret; never echo stored secret material.
       trigger: normalizeRoutineTrigger({ ...trigger, signing_secret: webhookSecret }),
       secretMaterial: {
         webhookUrl: `/api/webhooks/routines/${trigger.public_trigger_id ?? trigger.id}`,
-        webhookSecret,
       },
     });
   });
 
   // Execution workspaces
   app.get("/companies/:companyId/execution-workspaces", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const filters = {
       projectWorkspaceId: c.req.query("projectWorkspaceId"),
       issueId: c.req.query("issueId"),
@@ -1170,11 +1253,11 @@ export function uiMissingRoutes() {
       `SELECT * FROM execution_workspaces WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC`,
       params,
     );
-    return ok(c, rows.map((row) => rowToJson(enrichRow(row))));
+    return ok(c, rows.map((row) => rowToJson(enrichRow(row, "record"))));
   });
-  app.get("/execution-workspaces/:id/close-readiness", (c) => ok(c, closeReadiness(c.req.param("id"))));
+  app.get("/execution-workspaces/:id/close-readiness", (c) => ok(c, closeReadiness(c.req.param("id") as string)));
   app.get("/execution-workspaces/:id/workspace-operations", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const sql = hasColumn(getSqlite(), "workspace_operations", "execution_workspace_id")
       ? "SELECT * FROM workspace_operations WHERE execution_workspace_id = ? ORDER BY created_at DESC"
       : "SELECT * FROM workspace_operations WHERE workspace_id = ? ORDER BY created_at DESC";
@@ -1182,13 +1265,13 @@ export function uiMissingRoutes() {
     return ok(c, rows.map((row) => workspaceOperation(row)));
   });
   app.post("/execution-workspaces/:id/runtime-services/:action", (c) => {
-    const workspace = safeGet(getSqlite(), "SELECT * FROM execution_workspaces WHERE id = ?", [c.req.param("id")]);
+    const workspace = safeGet(getSqlite(), "SELECT * FROM execution_workspaces WHERE id = ?", [c.req.param("id") as string]);
     if (!workspace) return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
-    return ok(c, { workspace: rowToJson(enrichRow(workspace)), operation: ephemeralOperation(workspace.company_id, c.req.param("action")) });
+    return ok(c, { workspace: rowToJson(enrichRow(workspace, "executionWorkspace")), operation: ephemeralOperation(workspace.company_id, c.req.param("action") as string) });
   });
   app.patch("/execution-workspaces/:id", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    updateByMap("execution_workspaces", c.req.param("id"), body, {
+    updateByMap("execution_workspaces", c.req.param("id") as string, body, {
       status: "status",
       branch: "branch",
       localPath: "local_path",
@@ -1196,19 +1279,19 @@ export function uiMissingRoutes() {
     }, {
       config: "config",
     });
-    const row = safeGet(getSqlite(), "SELECT * FROM execution_workspaces WHERE id = ?", [c.req.param("id")]);
+    const row = safeGet(getSqlite(), "SELECT * FROM execution_workspaces WHERE id = ?", [c.req.param("id") as string]);
     if (!row) return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
-    return ok(c, rowToJson(enrichRow(row)));
+    return ok(c, rowToJson(enrichRow(row, "record")));
   });
 
   // Access route gaps
   app.post("/companies/:companyId/openclaw/invite-prompt", companyScopeMiddleware(), async (c) =>
     createInviteResponse(c, await c.req.json().catch(() => ({}))),
   );
-  app.get("/invites/:token/onboarding", (c) => ok(c, inviteOnboarding(c.req.param("token"))));
+  app.get("/invites/:token/onboarding", (c) => ok(c, inviteOnboarding(c.req.param("token") as string)));
   app.post("/join-requests/:id/claim-api-key", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    const request = safeGet(getSqlite(), "SELECT * FROM join_requests WHERE id = ?", [c.req.param("id")]);
+    const request = safeGet(getSqlite(), "SELECT * FROM join_requests WHERE id = ?", [c.req.param("id") as string]);
     if (!request) return httpError(c, 404, "NOT_FOUND", "Join request not found");
     const agent = request.agent_id
       ? safeGet(getSqlite(), "SELECT * FROM agents WHERE id = ?", [request.agent_id])
@@ -1342,12 +1425,16 @@ function iso(value: any): string {
 
 function canAccess(c: any, companyId: string): boolean {
   const actor = c.get("actor") as Actor | undefined;
-  if (!actor || actor.type === "none") return true;
+  // The fallback routes used to treat anonymous users as company-authorized.
+  if (!actor || actor.type === "none") return false;
+  if (actor.type === "board" && actor.id === "__local_board__") return true;
   return actor.companyIds.includes(companyId);
 }
 
 function accessibleCompanies(db: Db, actor?: Actor): Row[] {
-  if (!actor || actor.type === "none" || actor.id === "__local_board__") {
+  // Anonymous users were previously given every company in compatibility stats.
+  if (!actor || actor.type === "none") return [];
+  if (actor.id === "__local_board__") {
     return safeAll(db, "SELECT id FROM companies ORDER BY created_at DESC");
   }
   if (actor.companyIds.length === 0) return [];
@@ -1356,7 +1443,7 @@ function accessibleCompanies(db: Db, actor?: Actor): Row[] {
 }
 
 function findAgentForRequest(c: any): { agent: Row } | { response: Response } {
-  const id = c.req.param("id");
+  const id = c.req.param("id") as string;
   const companyId = c.req.query("companyId");
   const db = getSqlite();
   const rows = companyId
@@ -2032,22 +2119,91 @@ function aggregateFinance(key: string, events: Row[], mode: "biller" | "kind"): 
 }
 
 function budgetOverview(companyId: string): Row {
-  const policies = safeAll(getSqlite(), "SELECT * FROM budget_policies WHERE company_id = ? ORDER BY created_at DESC", [
+  const db = getSqlite();
+  const policies = safeAll(db, "SELECT * FROM budget_policies WHERE company_id = ? ORDER BY created_at DESC", [
     companyId,
-  ]).map((row) => budgetPolicy(row));
+  ]).map((row) => {
+    const policy = budgetPolicy(row);
+    const currentSpend = budgetPolicySpend(companyId, row);
+    const amount = Number(row.amount ?? 0);
+    const warningPct = Number(row.warning_pct ?? row.warn_percent ?? 80);
+    const warningThreshold = amount > 0 ? amount * (warningPct / 100) : 0;
+    return {
+      ...policy,
+      currentSpend,
+      utilizationPercent: amount > 0 ? Math.round((currentSpend / amount) * 100) : 0,
+      warningThreshold,
+      warningBreached: warningThreshold > 0 && currentSpend >= warningThreshold,
+      hardStopBreached: Number(row.hard_stop ?? row.hard_stop_enabled ?? 0) === 1 && amount > 0 && currentSpend >= amount,
+    };
+  });
   const incidents = safeAll(
-    getSqlite(),
-    "SELECT * FROM budget_incidents WHERE company_id = ? AND status != 'resolved' ORDER BY created_at DESC",
+    db,
+    "SELECT * FROM budget_incidents WHERE company_id = ? AND status = 'active' ORDER BY created_at DESC",
     [companyId],
   ).map((row) => budgetIncident(row));
+  const monthSpendCents = Number(
+    safeGet(db, "SELECT COALESCE(SUM(cost_cents), 0) AS spend FROM cost_events WHERE company_id = ? AND occurred_at >= ?", [
+      companyId,
+      currentUtcMonthStart(),
+    ])?.spend ?? 0,
+  );
+  const company = safeGet(db, "SELECT monthly_budget FROM companies WHERE id = ?", [companyId]);
+  const monthBudgetCents = Math.round(Number(company?.monthly_budget ?? 0));
   return {
     companyId,
+    monthSpendCents,
+    monthBudgetCents,
+    utilizationPercent: monthBudgetCents > 0 ? Math.round((monthSpendCents / monthBudgetCents) * 100) : 0,
     policies,
     activeIncidents: incidents,
-    pausedAgentCount: count(getSqlite(), "agents", "company_id = ? AND status = 'paused'", [companyId]),
-    pausedProjectCount: count(getSqlite(), "projects", "company_id = ? AND status = 'paused'", [companyId]),
-    pendingApprovalCount: count(getSqlite(), "approvals", "company_id = ? AND status = 'pending'", [companyId]),
+    activeIncidentCount: incidents.length,
+    pausedAgentCount: count(db, "agents", "company_id = ? AND status = 'paused'", [companyId]),
+    pausedProjectCount: count(db, "projects", "company_id = ? AND status = 'paused'", [companyId]),
+    pendingApprovalCount: count(db, "approvals", "company_id = ? AND status = 'pending'", [companyId]),
   };
+}
+
+function currentUtcMonthStart(): number {
+  const now = new Date();
+  return Math.floor(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1000);
+}
+
+function budgetPolicySpend(companyId: string, row: Row): number {
+  const db = getSqlite();
+  const windowFilter = (row.window ?? row.window_kind) === "lifetime" ? "" : " AND occurred_at >= ?";
+  const params: any[] = [companyId];
+  if (windowFilter) params.push(currentUtcMonthStart());
+
+  if ((row.scope ?? row.scope_type) === "agent") {
+    params.push(row.scope_id);
+    return Number(
+      safeGet(
+        db,
+        `SELECT COALESCE(SUM(cost_cents), 0) AS spend FROM cost_events WHERE company_id = ?${windowFilter} AND agent_id = ?`,
+        params,
+      )?.spend ?? 0,
+    );
+  }
+
+  if ((row.scope ?? row.scope_type) === "project") {
+    params.push(row.scope_id);
+    return Number(
+      safeGet(
+        db,
+        `SELECT COALESCE(SUM(cost_cents), 0) AS spend FROM cost_events WHERE company_id = ?${windowFilter} AND project_id = ?`,
+        params,
+      )?.spend ?? 0,
+    );
+  }
+
+  return Number(
+    safeGet(
+      db,
+      `SELECT COALESCE(SUM(cost_cents), 0) AS spend FROM cost_events WHERE company_id = ?${windowFilter}`,
+      params,
+    )?.spend ?? 0,
+  );
 }
 
 function upsertBudgetPolicy(companyId: string, body: Row): Row {
@@ -2189,7 +2345,7 @@ function activityForIssue(issueId: string): Row[] {
     getSqlite(),
     "SELECT * FROM activity_events WHERE entity_type = 'issue' AND entity_id = ? ORDER BY created_at DESC",
     [issueId],
-  ).map((row) => rowToJson(enrichRow(row)));
+  ).map((row) => rowToJson(enrichRow(row, "activityEvent")));
 }
 
 function agentAdapter(agentId: string | null): string {
@@ -2205,11 +2361,12 @@ function documentsForIssue(issueId: string): Row[] {
 }
 
 function documentByKeyResponse(c: any) {
-  const issue = getIssue(c.req.param("issueId"));
+  const issue = getIssue(c.req.param("issueId") as string);
   if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+  if (!canAccess(c, issue.company_id)) return forbidden(c);
   const doc = safeGet(getSqlite(), "SELECT * FROM documents WHERE issue_id = ? AND key = ?", [
     issue.id,
-    c.req.param("key"),
+    c.req.param("key") as string,
   ]);
   if (!doc) return httpError(c, 404, "NOT_FOUND", "Document not found");
   return ok(c, documentRow(doc));
@@ -2267,53 +2424,65 @@ function getApproval(id: string): Row | null {
 }
 
 function approvalResponse(c: any) {
-  const approval = getApproval(c.req.param("id"));
+  const approval = getApproval(c.req.param("id") as string);
   if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
   if (!canAccess(c, approval.company_id)) return forbidden(c);
-  return ok(c, rowToJson(enrichRow(approval)));
+  return ok(c, rowToJson(enrichRow(approval, "approval")));
 }
 
 async function decideApproval(c: any, status: string) {
-  const approval = getApproval(c.req.param("id"));
+  const approval = getApproval(c.req.param("id") as string);
   if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
   if (!canAccess(c, approval.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
   getSqlite()
     .prepare("UPDATE approvals SET status = ?, decision_note = COALESCE(?, decision_note), decision_at = ?, updated_at = ? WHERE id = ?")
     .run(status, body.decisionNote ?? body.note ?? null, nowEpoch(), nowEpoch(), approval.id);
-  return ok(c, rowToJson(enrichRow(getApproval(approval.id))));
+  return ok(c, rowToJson(enrichRow(getApproval(approval.id), "approval")));
 }
 
 function entityById(c: any, table: string, notFound: string) {
   if (!identifier(table)) return httpError(c, 404, "NOT_FOUND", notFound);
-  const row = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [c.req.param("id")]);
+  const row = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [c.req.param("id") as string]);
   if (!row) return httpError(c, 404, "NOT_FOUND", notFound);
   if (row.company_id && !canAccess(c, row.company_id)) return forbidden(c);
-  return ok(c, rowToJson(enrichRow(row)));
+  return ok(c, rowToJson(enrichRow(row, "record")));
 }
 
 async function patchEntity(c: any, table: string, scalar: Record<string, string>) {
   if (!identifier(table)) return httpError(c, 404, "NOT_FOUND", "Not found");
-  const row = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [c.req.param("id")]);
+  const row = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [c.req.param("id") as string]);
   if (!row) return httpError(c, 404, "NOT_FOUND", "Not found");
   if (row.company_id && !canAccess(c, row.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
   updateByMap(table, row.id, body, scalar);
   const updated = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [row.id]);
-  return ok(c, rowToJson(enrichRow(updated)));
+  return ok(c, rowToJson(enrichRow(updated, "record")));
 }
 
 function deleteEntity(c: any, table: string, notFound: string) {
   if (!identifier(table)) return httpError(c, 404, "NOT_FOUND", notFound);
-  const row = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [c.req.param("id")]);
+  const row = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [c.req.param("id") as string]);
   if (!row) return httpError(c, 404, "NOT_FOUND", notFound);
   if (row.company_id && !canAccess(c, row.company_id)) return forbidden(c);
+  // Project/goal aliases used raw DELETEs that violated references from issues and routines.
+  if (table === "projects") {
+    getSqlite().prepare("UPDATE issues SET project_id = NULL WHERE project_id = ?").run(row.id);
+    getSqlite().prepare("UPDATE routines SET project_id = NULL WHERE project_id = ?").run(row.id);
+    getSqlite().prepare("DELETE FROM project_workspaces WHERE project_id = ?").run(row.id);
+    getSqlite().prepare("DELETE FROM project_goals WHERE project_id = ?").run(row.id);
+  }
+  if (table === "goals") {
+    getSqlite().prepare("UPDATE issues SET goal_id = NULL WHERE goal_id = ?").run(row.id);
+    getSqlite().prepare("UPDATE routines SET goal_id = NULL WHERE goal_id = ?").run(row.id);
+    getSqlite().prepare("DELETE FROM project_goals WHERE goal_id = ?").run(row.id);
+  }
   getSqlite().prepare(`DELETE FROM ${table} WHERE id = ?`).run(row.id);
-  return ok(c, rowToJson(enrichRow(row)));
+  return c.body(null, 204);
 }
 
 function getProjectForRequest(c: any): { row: Row } | { response: Response } {
-  const id = c.req.param("id");
+  const id = c.req.param("id") as string;
   const companyId = c.req.query("companyId");
   const rows = companyId
     ? safeAll(getSqlite(), "SELECT * FROM projects WHERE (id = ? OR url_key = ?) AND company_id = ?", [id, id, companyId])
@@ -2327,10 +2496,10 @@ function getProjectForRequest(c: any): { row: Row } | { response: Response } {
 function projectResponse(c: any) {
   const project = getProjectForRequest(c);
   if ("response" in project) return project.response;
-  const json = rowToJson(enrichRow(project.row));
+  const json = rowToJson(enrichRow(project.row, "project"));
   json.workspaces = safeAll(getSqlite(), "SELECT * FROM project_workspaces WHERE project_id = ?", [
     project.row.id,
-  ]).map((row) => rowToJson(enrichRow(row)));
+  ]).map((row) => rowToJson(enrichRow(row, "projectWorkspace")));
   return ok(c, json);
 }
 
@@ -2383,12 +2552,12 @@ async function createProjectWorkspace(c: any) {
       now,
       now,
     );
-  return ok(c, rowToJson(enrichRow(safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [id]))), 201);
+  return ok(c, rowToJson(enrichRow(safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [id]), "projectWorkspace")), 201);
 }
 
 async function patchProjectWorkspace(c: any) {
   const body = await c.req.json().catch(() => ({}));
-  updateByMap("project_workspaces", c.req.param("workspaceId"), body, {
+  updateByMap("project_workspaces", c.req.param("workspaceId") as string, body, {
     sourceType: "source_type",
     repoUrl: "repo_url",
     defaultRef: "default_ref",
@@ -2403,18 +2572,18 @@ async function patchProjectWorkspace(c: any) {
     runtimeConfig: "runtime_config",
     providerMeta: "provider_meta",
   });
-  const row = safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [c.req.param("workspaceId")]);
+  const row = safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [c.req.param("workspaceId") as string]);
   if (!row) return httpError(c, 404, "NOT_FOUND", "Workspace not found");
-  return ok(c, rowToJson(enrichRow(row)));
+  return ok(c, rowToJson(enrichRow(row, "record")));
 }
 
 function routineResponse(c: any) {
-  const row = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id")]);
+  const row = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id") as string]);
   if (!row) return httpError(c, 404, "NOT_FOUND", "Routine not found");
   if (!canAccess(c, row.company_id)) return forbidden(c);
-  const json = rowToJson(enrichRow(row));
+  const json = rowToJson(enrichRow(row, "record"));
   json.triggers = safeAll(getSqlite(), "SELECT * FROM routine_triggers WHERE routine_id = ?", [row.id]).map(normalizeRoutineTrigger);
-  json.recentRuns = safeAll(getSqlite(), "SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY created_at DESC LIMIT 10", [row.id]).map((run) => rowToJson(enrichRow(run)));
+  json.recentRuns = safeAll(getSqlite(), "SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY created_at DESC LIMIT 10", [row.id]).map((run) => rowToJson(enrichRow(run, "routineRun")));
   json.project = null;
   json.assignee = null;
   json.parentIssue = null;
@@ -2422,8 +2591,9 @@ function routineResponse(c: any) {
 }
 
 async function patchRoutine(c: any) {
-  const row = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id")]);
+  const row = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id") as string]);
   if (!row) return httpError(c, 404, "NOT_FOUND", "Routine not found");
+  if (!canAccess(c, row.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
   updateByMap("routines", row.id, body, {
     title: "title",
@@ -2443,8 +2613,9 @@ async function patchRoutine(c: any) {
 }
 
 async function createRoutineTrigger(c: any) {
-  const routine = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id")]);
+  const routine = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id") as string]);
   if (!routine) return httpError(c, 404, "NOT_FOUND", "Routine not found");
+  if (!canAccess(c, routine.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
   const id = randomUUID();
   const now = nowEpoch();
@@ -2468,20 +2639,22 @@ async function createRoutineTrigger(c: any) {
 }
 
 async function createRoutineRun(c: any) {
-  const routine = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id")]);
+  const routine = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id") as string]);
   if (!routine) return httpError(c, 404, "NOT_FOUND", "Routine not found");
+  if (!canAccess(c, routine.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
   const id = randomUUID();
   const now = nowEpoch();
   getSqlite()
     .prepare("INSERT INTO routine_runs (id, routine_id, company_id, trigger_id, source, trigger_payload, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)")
     .run(id, routine.id, routine.company_id, body.triggerId ?? null, "manual", JSON.stringify(body.payload ?? {}), now, now);
-  return ok(c, rowToJson(enrichRow(safeGet(getSqlite(), "SELECT * FROM routine_runs WHERE id = ?", [id]))), 201);
+  return ok(c, rowToJson(enrichRow(safeGet(getSqlite(), "SELECT * FROM routine_runs WHERE id = ?", [id]), "routineRun")), 201);
 }
 
 async function patchRoutineTrigger(c: any) {
-  const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [c.req.param("id")]);
+  const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [c.req.param("id") as string]);
   if (!trigger) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+  if (!canAccess(c, trigger.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
   updateByMap("routine_triggers", trigger.id, body, {
     kind: "type",
@@ -2496,7 +2669,9 @@ async function patchRoutineTrigger(c: any) {
 
 function normalizeRoutineTrigger(row: Row | null): Row | null {
   if (!row) return null;
-  const json = rowToJson(enrichRow(row));
+  const json = rowToJson(enrichRow(row, "record"));
+  // Routine trigger responses used to expose signingSecret from SELECT * rows.
+  delete json.signingSecret;
   return {
     ...json,
     kind: json.kind ?? json.type,
@@ -2562,7 +2737,6 @@ function closeReadiness(id: string): Row {
 }
 
 function createInviteResponse(c: any, body: Row) {
-  const companyId = c.req.param("companyId");
   const token = randomBytes(24).toString("hex");
   return ok(c, {
     id: randomUUID(),
@@ -2609,7 +2783,7 @@ function createAgentKey(agent: Row, name: string): Row {
 }
 
 function cliAuthChallengeResponse(c: any) {
-  const id = c.req.param("id");
+  const id = c.req.param("id") as string;
   const row = safeGet(getSqlite(), "SELECT * FROM cli_auth_challenges WHERE id = ?", [id]);
   return ok(c, {
     id,
@@ -2630,80 +2804,11 @@ function cliAuthChallengeResponse(c: any) {
 }
 
 function updateCliAuthChallenge(c: any, status: string) {
-  const id = c.req.param("id");
+  const id = c.req.param("id") as string;
   if (safeGet(getSqlite(), "SELECT id FROM cli_auth_challenges WHERE id = ?", [id])) {
     getSqlite().prepare("UPDATE cli_auth_challenges SET status = ? WHERE id = ?").run(status, id);
   }
   return ok(c, status === "approved"
     ? { approved: true, status, userId: "__local_board__", keyId: null, expiresAt: new Date().toISOString() }
     : { cancelled: true, status });
-}
-
-function emptyImportPreview(body: Row): Row {
-  return {
-    include: {
-      company: !!body?.include?.company,
-      agents: !!body?.include?.agents,
-      projects: !!body?.include?.projects,
-      issues: !!body?.include?.issues,
-      skills: !!body?.include?.skills,
-    },
-    targetCompanyId: body?.target?.companyId ?? null,
-    targetCompanyName: body?.target?.newCompanyName ?? null,
-    collisionStrategy: body?.collisionStrategy ?? "rename",
-    selectedAgentSlugs: [],
-    plan: {
-      companyAction: "none",
-      agentPlans: [],
-      projectPlans: [],
-      issuePlans: [],
-    },
-    manifest: emptyManifest(null),
-    files: {},
-    envInputs: [],
-    warnings: [],
-    errors: [],
-  };
-}
-
-function exportBundle(companyId: string): Row {
-  return {
-    rootPath: ".",
-    manifest: emptyManifest(companyId),
-    files: {},
-    warnings: ["Company export is not implemented in this compatibility server."],
-    paperclipExtensionPath: ".paperclip",
-  };
-}
-
-function emptyManifest(companyId: string | null): Row {
-  const company = companyId
-    ? safeGet(getSqlite(), "SELECT * FROM companies WHERE id = ?", [companyId])
-    : null;
-  return {
-    schemaVersion: 1,
-    generatedAt: new Date().toISOString(),
-    source: company ? { companyId: company.id, companyName: company.name } : null,
-    includes: { company: !!company, agents: false, projects: false, issues: false, skills: false },
-    company: company
-      ? {
-          path: "company.json",
-          name: company.name,
-          description: company.description ?? null,
-          brandColor: company.brand_color ?? null,
-          logoPath: null,
-          requireBoardApprovalForNewAgents: !!company.require_board_approval,
-          feedbackDataSharingEnabled: !!company.feedback_sharing,
-          feedbackDataSharingConsentAt: company.consent_at ? iso(company.consent_at) : null,
-          feedbackDataSharingConsentByUserId: company.consent_by_user_id ?? null,
-          feedbackDataSharingTermsVersion: company.terms_version ?? null,
-        }
-      : null,
-    sidebar: null,
-    agents: [],
-    skills: [],
-    projects: [],
-    issues: [],
-    envInputs: [],
-  };
 }

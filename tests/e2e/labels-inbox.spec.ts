@@ -116,9 +116,7 @@ test.describe.serial("Labels and Inbox", () => {
     const res = await request.delete(
       `/api/companies/${companyId}/issues/${issueId}/labels/${labelId1}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.removed).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("issue no longer has the label", async ({ request }) => {
@@ -201,9 +199,7 @@ test.describe.serial("Labels and Inbox", () => {
     const res = await request.delete(
       `/api/companies/${companyId}/inbox/${issueId}/read`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.unread).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("sidebar badges include inbox count", async ({ request }) => {
@@ -239,16 +235,12 @@ test.describe.serial("Labels and Inbox", () => {
     const res = await request.delete(
       `/api/issues/${issueId}/inbox-archive`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.archived).toBe(false);
+    expect(res.status()).toBe(204);
   });
 
   test("top-level mark issue as unread", async ({ request }) => {
     const res = await request.delete(`/api/issues/${issueId}/read`);
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.unread).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   // ──── Cleanup ───────────────────────────────────────────────────
@@ -257,9 +249,7 @@ test.describe.serial("Labels and Inbox", () => {
     const res = await request.delete(
       `/api/companies/${companyId}/labels/${labelId2}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("create label without name returns 400", async ({ request }) => {

@@ -10,6 +10,7 @@ import {
   httpError,
   paginate,
   nowEpoch,
+  requireCompanyAccess,
 } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
@@ -20,7 +21,7 @@ export function runRoutes() {
 
   // GET /companies/:companyId/heartbeat-runs — list runs with filters
   app.get("/companies/:companyId/heartbeat-runs", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -47,32 +48,36 @@ export function runRoutes() {
     params.push(effectiveLimit, offset);
 
     const rows = db.prepare(query).all(...params);
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "heartbeatRun"))));
   });
 
   // GET /heartbeat-runs/:id — get run detail
   app.get("/heartbeat-runs/:id", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const row = db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(id);
     if (!row) {
       return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
     }
+    const accessError = requireCompanyAccess(c, (row as any).company_id);
+    if (accessError) return accessError;
 
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "heartbeatRun")));
   });
 
   // GET /heartbeat-runs/:id/events — get run events (alias for logs)
   app.get("/heartbeat-runs/:id/events", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
-    const run = db.prepare("SELECT id FROM heartbeat_runs WHERE id = ?").get(id);
+    const run = db.prepare("SELECT id, company_id FROM heartbeat_runs WHERE id = ?").get(id) as any;
     if (!run) {
       return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
     }
+    const accessError = requireCompanyAccess(c, run.company_id);
+    if (accessError) return accessError;
 
     const rows = db
       .prepare(
@@ -80,12 +85,12 @@ export function runRoutes() {
       )
       .all(id, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "heartbeatRun"))));
   });
 
   // GET /heartbeat-runs/:id/log — get run log content
   app.get("/heartbeat-runs/:id/log", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const run = db
@@ -94,27 +99,27 @@ export function runRoutes() {
     if (!run) {
       return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
     }
+    const accessError = requireCompanyAccess(c, run.company_id);
+    if (accessError) return accessError;
 
     const logs = db
       .prepare("SELECT * FROM run_logs WHERE run_id = ? ORDER BY created_at ASC")
       .all(id);
 
     return c.json({
-      data: {
         runId: id,
         logStore: run.log_store,
         logRef: run.log_ref,
         logBytes: run.log_bytes,
         stdoutExcerpt: run.stdout_excerpt,
         stderrExcerpt: run.stderr_excerpt,
-        entries: logs.map((r) => toJson(enrichRow(r))),
-      },
-    });
+        entries: logs.map((r) => toJson(enrichRow(r, "runLog"))),
+      });
   });
 
   // POST /heartbeat-runs/:id/cancel — cancel run
   app.post("/heartbeat-runs/:id/cancel", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const run = db
@@ -123,6 +128,8 @@ export function runRoutes() {
     if (!run) {
       return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
     }
+    const accessError = requireCompanyAccess(c, run.company_id);
+    if (accessError) return accessError;
 
     if (!["queued", "running"].includes(run.status)) {
       return httpError(
@@ -149,12 +156,12 @@ export function runRoutes() {
       source: updated.source ?? null,
       finishedAt: new Date(now * 1000).toISOString(),
     });
-    return c.json({ data: toJson(enrichRow(updated)) });
+    return c.json(toJson(enrichRow(updated, "heartbeatRun")));
   });
 
   // GET /issues/:issueId/live-runs — get live runs for issue
   app.get("/issues/:issueId/live-runs", (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
 
     const issue = db
@@ -163,6 +170,9 @@ export function runRoutes() {
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    // Top-level run aliases only had an issue/run id and skipped company authorization.
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     const runIds: string[] = [];
     if (issue.checkout_run_id) runIds.push(issue.checkout_run_id);
@@ -171,7 +181,7 @@ export function runRoutes() {
     }
 
     if (runIds.length === 0) {
-      return c.json({ data: [] });
+      return c.json([]);
     }
 
     const placeholders = runIds.map(() => "?").join(",");
@@ -181,24 +191,26 @@ export function runRoutes() {
       )
       .all(...runIds);
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "heartbeatRun"))));
   });
 
   // GET /issues/:issueId/active-run — get active run for issue
   app.get("/issues/:issueId/active-run", (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
 
     const issue = db
-      .prepare("SELECT id, checkout_run_id, execution_run_id FROM issues WHERE id = ?")
+      .prepare("SELECT id, company_id, checkout_run_id, execution_run_id FROM issues WHERE id = ?")
       .get(issueId) as any;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     const runId = issue.checkout_run_id ?? issue.execution_run_id;
     if (!runId) {
-      return c.json({ data: null });
+      return c.json(null);
     }
 
     const run = db
@@ -207,15 +219,15 @@ export function runRoutes() {
       )
       .get(runId);
     if (!run) {
-      return c.json({ data: null });
+      return c.json(null);
     }
 
-    return c.json({ data: toJson(enrichRow(run)) });
+    return c.json(toJson(enrichRow(run, "heartbeatRun")));
   });
 
   // GET /companies/:companyId/live-runs — all live runs for company
   app.get("/companies/:companyId/live-runs", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -225,7 +237,7 @@ export function runRoutes() {
       )
       .all(companyId, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "heartbeatRun"))));
   });
 
   return app;

@@ -5,7 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, enrichRow, httpError, paginate, nowEpoch, slugify } from "../helpers.js";
+import { toJson, enrichRow, httpError, paginate, nowEpoch, slugify, requireCompanyAccess } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 
@@ -17,7 +17,7 @@ export function skillRoutes() {
     "/companies/:companyId/skills",
     companyScopeMiddleware(),
     (c) => {
-      const companyId = c.req.param("companyId");
+      const companyId = c.req.param("companyId") as string;
       const db = getSqlite();
       const { limit, offset } = paginate(c);
 
@@ -27,7 +27,7 @@ export function skillRoutes() {
         )
         .all(companyId, limit, offset);
 
-      return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+      return c.json(rows.map((r) => toJson(enrichRow(r, "skill"))));
     }
   );
 
@@ -36,7 +36,7 @@ export function skillRoutes() {
     "/companies/:companyId/skills",
     companyScopeMiddleware(),
     async (c) => {
-      const companyId = c.req.param("companyId");
+      const companyId = c.req.param("companyId") as string;
       const body = await c.req.json();
       const db = getSqlite();
 
@@ -89,13 +89,13 @@ export function skillRoutes() {
       );
 
       const row = db.prepare("SELECT * FROM company_skills WHERE id = ?").get(id);
-      return c.json({ data: toJson(enrichRow(row)) }, 201);
+      return c.json(toJson(enrichRow(row, "skill")), 201);
     }
   );
 
   // PATCH /skills/:id — update skill
   app.patch("/skills/:id", async (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -105,6 +105,8 @@ export function skillRoutes() {
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Skill not found");
     }
+    const accessError = requireCompanyAccess(c, (existing as any).company_id);
+    if (accessError) return accessError;
 
     const allowedFields: Record<string, string> = {
       name: "name",
@@ -149,23 +151,26 @@ export function skillRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM company_skills WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "skill")));
   });
 
   // DELETE /skills/:id — delete skill
   app.delete("/skills/:id", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
-      .prepare("SELECT id FROM company_skills WHERE id = ?")
+      .prepare("SELECT id, company_id FROM company_skills WHERE id = ?")
       .get(id);
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Skill not found");
     }
+    const accessError = requireCompanyAccess(c, (existing as any).company_id);
+    if (accessError) return accessError;
 
+    // Top-level skill deletion previously skipped company authorization.
     db.prepare("DELETE FROM company_skills WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   return app;

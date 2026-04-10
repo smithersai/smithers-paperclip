@@ -14,6 +14,7 @@ function db() {
 }
 
 export const documentService = {
+  /** List documents for a company. */
   list(companyId: string, issueId: string) {
     const rows = db()
       .prepare(
@@ -23,6 +24,7 @@ export const documentService = {
     return toCamelArray(rows);
   },
 
+  /** Fetch a document by key for an issue. */
   getByKey(companyId: string, issueId: string, key: string) {
     const row = db()
       .prepare(
@@ -32,6 +34,7 @@ export const documentService = {
     return row ? toCamel(row) : null;
   },
 
+  /** Create or update a document for an issue. */
   upsert(companyId: string, issueId: string, key: string, body: string, changedBy?: string) {
     const now = nowEpoch();
 
@@ -66,6 +69,7 @@ export const documentService = {
     return this.getByKey(companyId, issueId, key);
   },
 
+  /** List document revisions for an issue document. */
   getRevisions(companyId: string, issueId: string, key: string) {
     const doc = db()
       .prepare("SELECT id FROM documents WHERE company_id = ? AND issue_id = ? AND key = ?")
@@ -80,6 +84,7 @@ export const documentService = {
     return toCamelArray(rows);
   },
 
+  /** Restore a document revision. */
   restoreRevision(companyId: string, issueId: string, key: string, revisionId: string) {
     const doc = db()
       .prepare("SELECT id FROM documents WHERE company_id = ? AND issue_id = ? AND key = ?")

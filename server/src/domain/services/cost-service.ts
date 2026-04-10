@@ -8,6 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, toCamelArray, nowEpoch } from "./helpers.js";
+import { budgetService } from "./budget-service.js";
 
 function db() {
   return getSqlite();
@@ -19,7 +20,36 @@ function monthStart(): number {
   return Math.floor(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).getTime() / 1000);
 }
 
+function reconcileCurrentMonthSpend(companyId: string, now: number) {
+  const start = monthStart();
+
+  const companySpend = db()
+    .prepare(
+      "SELECT COALESCE(SUM(cost_cents), 0) AS total FROM cost_events WHERE company_id = ? AND occurred_at >= ?",
+    )
+    .get(companyId, start) as { total: number };
+  db()
+    .prepare("UPDATE companies SET current_month_spend = ?, updated_at = ? WHERE id = ?")
+    .run(Number(companySpend?.total ?? 0), now, companyId);
+
+  db()
+    .prepare(
+      `UPDATE agents
+       SET current_month_spend = COALESCE((
+         SELECT SUM(cost_cents)
+         FROM cost_events ce
+         WHERE ce.company_id = agents.company_id
+           AND ce.agent_id = agents.id
+           AND ce.occurred_at >= ?
+       ), 0),
+       updated_at = ?
+       WHERE company_id = ?`,
+    )
+    .run(start, now, companyId);
+}
+
 export const costService = {
+  /** Record a cost event. */
   recordCost(
     companyId: string,
     data: {
@@ -42,52 +72,62 @@ export const costService = {
     const id = randomUUID();
     const now = nowEpoch();
 
-    db()
-      .prepare(
-        `INSERT INTO cost_events (id, company_id, agent_id, issue_id, project_id, goal_id,
-         heartbeat_run_id, billing_code, provider, biller, billing_type, model,
-         input_tokens, cached_input_tokens, output_tokens, cost_cents, occurred_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        companyId,
-        data.agentId,
-        data.issueId ?? null,
-        data.projectId ?? null,
-        data.goalId ?? null,
-        data.heartbeatRunId ?? null,
-        data.billingCode ?? null,
-        data.provider ?? null,
-        data.biller ?? null,
-        data.billingType ?? null,
-        data.model ?? null,
-        data.inputTokens ?? 0,
-        data.cachedInputTokens ?? 0,
-        data.outputTokens ?? 0,
-        data.costCents,
-        now,
-        now,
-      );
+    const writeCost = db().transaction(() => {
+      // Cost insert and spend counters used to commit separately, leaving totals inconsistent on failure.
+      reconcileCurrentMonthSpend(companyId, now);
 
-    // Update agent current_month_spend
-    db()
-      .prepare(
-        "UPDATE agents SET current_month_spend = current_month_spend + ?, updated_at = ? WHERE id = ? AND company_id = ?",
-      )
-      .run(data.costCents, now, data.agentId, companyId);
+      db()
+        .prepare(
+          `INSERT INTO cost_events (id, company_id, agent_id, issue_id, project_id, goal_id,
+           heartbeat_run_id, billing_code, provider, biller, billing_type, model,
+           input_tokens, cached_input_tokens, output_tokens, cost_cents, occurred_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          companyId,
+          data.agentId,
+          data.issueId ?? null,
+          data.projectId ?? null,
+          data.goalId ?? null,
+          data.heartbeatRunId ?? null,
+          data.billingCode ?? null,
+          data.provider ?? null,
+          data.biller ?? null,
+          data.billingType ?? null,
+          data.model ?? null,
+          data.inputTokens ?? 0,
+          data.cachedInputTokens ?? 0,
+          data.outputTokens ?? 0,
+          data.costCents,
+          now,
+          now,
+        );
 
-    // Update company current_month_spend
-    db()
-      .prepare(
-        "UPDATE companies SET current_month_spend = current_month_spend + ?, updated_at = ? WHERE id = ?",
-      )
-      .run(data.costCents, now, companyId);
+      db()
+        .prepare(
+          "UPDATE agents SET current_month_spend = current_month_spend + ?, updated_at = ? WHERE id = ? AND company_id = ?",
+        )
+        .run(data.costCents, now, data.agentId, companyId);
 
-    const row = db().prepare("SELECT * FROM cost_events WHERE id = ?").get(id) as Record<string, any>;
-    return toCamel(row);
+      db()
+        .prepare(
+          "UPDATE companies SET current_month_spend = current_month_spend + ?, updated_at = ? WHERE id = ?",
+        )
+        .run(data.costCents, now, companyId);
+
+      return db().prepare("SELECT * FROM cost_events WHERE id = ?").get(id) as Record<string, any>;
+    });
+
+    const row = writeCost();
+    const event = toCamel(row);
+    return {
+      ...event,
+      budgetEvaluation: budgetService.evaluate(companyId, { costEventId: id }),
+    };
   },
 
+  /** Summarize cost events for a company. */
   getSummary(companyId: string) {
     const start = monthStart();
     const row = db()
@@ -105,6 +145,7 @@ export const costService = {
     return toCamel(row);
   },
 
+  /** Group cost events by agent for a company. */
   getByAgent(companyId: string) {
     const start = monthStart();
     const rows = db()
@@ -124,6 +165,7 @@ export const costService = {
     return toCamelArray(rows);
   },
 
+  /** Group cost events by model for a company. */
   getByModel(companyId: string) {
     const start = monthStart();
     const rows = db()
@@ -143,6 +185,7 @@ export const costService = {
     return toCamelArray(rows);
   },
 
+  /** Group cost events by project for a company. */
   getByProject(companyId: string) {
     const start = monthStart();
     const rows = db()
@@ -162,6 +205,7 @@ export const costService = {
     return toCamelArray(rows);
   },
 
+  /** List cost events for a company. */
   listEvents(companyId: string, limit = 50, offset = 0) {
     const rows = db()
       .prepare(

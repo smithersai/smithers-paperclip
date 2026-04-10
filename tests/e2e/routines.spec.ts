@@ -176,18 +176,14 @@ test.describe.serial("Routines", () => {
     const res = await request.delete(
       `/api/companies/${companyId}/routines/${routineId}/triggers/${webhookTrigId}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("delete schedule trigger", async ({ request }) => {
     const res = await request.delete(
       `/api/companies/${companyId}/routines/${routineId}/triggers/${scheduleTrigId}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("routine detail shows no triggers after deletion", async ({
@@ -205,9 +201,7 @@ test.describe.serial("Routines", () => {
     const res = await request.delete(
       `/api/companies/${companyId}/routines/${routineId}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("create routine without title returns 400", async ({ request }) => {

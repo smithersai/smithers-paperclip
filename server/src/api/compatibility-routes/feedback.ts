@@ -5,7 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js";
+import { toJson, enrichRow, httpError, paginate, nowEpoch, requireCompanyAccess } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import type { AppEnv } from "../types.js";
 
@@ -14,16 +14,18 @@ export function feedbackRoutes() {
 
   // GET /issues/:issueId/feedback-votes — list votes
   app.get("/issues/:issueId/feedback-votes", (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
     const issue = db
-      .prepare("SELECT id FROM issues WHERE id = ?")
-      .get(issueId);
+      .prepare("SELECT id, company_id FROM issues WHERE id = ?")
+      .get(issueId) as any;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     const rows = db
       .prepare(
@@ -31,12 +33,12 @@ export function feedbackRoutes() {
       )
       .all(issueId, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "feedbackVote"))));
   });
 
   // POST /issues/:issueId/feedback-votes — create vote
   app.post("/issues/:issueId/feedback-votes", async (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const body = await c.req.json();
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
@@ -47,6 +49,9 @@ export function feedbackRoutes() {
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    // Top-level feedback aliases previously accepted any issue id without scoping.
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     if (!body.vote || !["up", "down"].includes(body.vote)) {
       return httpError(c, 400, "VALIDATION", "vote must be 'up' or 'down'");
@@ -78,21 +83,23 @@ export function feedbackRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM feedback_votes WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "feedbackVote")), 201);
   });
 
   // GET /issues/:issueId/feedback-traces — list traces
   app.get("/issues/:issueId/feedback-traces", (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
     const issue = db
-      .prepare("SELECT id FROM issues WHERE id = ?")
-      .get(issueId);
+      .prepare("SELECT id, company_id FROM issues WHERE id = ?")
+      .get(issueId) as any;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     const rows = db
       .prepare(
@@ -100,7 +107,7 @@ export function feedbackRoutes() {
       )
       .all(issueId, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "feedbackVote"))));
   });
 
   return app;

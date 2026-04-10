@@ -1,5 +1,12 @@
 import { createSmithers } from "smithers-orchestrator";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import { z } from "zod";
+
+const smithersDbPath =
+  process.env.SMITHERS_DB_PATH ??
+  `${process.env.INSTANCE_DIR ?? ".paperclip"}/smithers.db`;
+mkdirSync(dirname(smithersDbPath), { recursive: true });
 
 // All workflow input/output schemas in one registry
 export const {
@@ -74,4 +81,6 @@ export const {
     warnings: z.array(z.string()),
     entityCounts: z.record(z.number()),
   }),
+}, {
+  dbPath: smithersDbPath,
 });

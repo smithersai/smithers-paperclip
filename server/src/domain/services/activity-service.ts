@@ -8,7 +8,7 @@
 
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
-import { toCamel, toCamelArray, parseJson, nowEpoch } from "./helpers.js";
+import { toCamel, parseJson, nowEpoch } from "./helpers.js";
 
 function db() {
   return getSqlite();
@@ -21,6 +21,7 @@ function hydrateEvent(row: Record<string, any>): Record<string, any> {
 }
 
 export const activityService = {
+  /** Record an activity event. */
   log(
     companyId: string,
     data: {
@@ -61,6 +62,7 @@ export const activityService = {
     return hydrateEvent(row);
   },
 
+  /** List activity events for a company. */
   list(companyId: string, limit = 50, offset = 0) {
     const rows = db()
       .prepare(

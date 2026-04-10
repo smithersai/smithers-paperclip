@@ -5,6 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
+import { issueService } from "../../domain/services/issue-service.js";
 import {
   toJson,
   enrichRow,
@@ -17,15 +18,12 @@ import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 import { publishActivityLogged } from "../../events/live-events.js";
-
-const VALID_STATUSES = [
-  "backlog",
-  "todo",
-  "in_progress",
-  "in_review",
-  "done",
-  "cancelled",
-];
+import { resolveConfig } from "../../config.js";
+import {
+  INTERNAL_GATEWAY_TOKEN,
+  gatewayPortForConfig,
+  invokeWorkflowRun,
+} from "../../workflows/gateway.js";
 
 const ALLOWED_TRANSITIONS: Record<string, string[]> = {
   backlog: ["todo", "in_progress", "cancelled"],
@@ -43,7 +41,7 @@ export function issueRoutes() {
 
   // GET / — list issues with filters
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -88,12 +86,12 @@ export function issueRoutes() {
     params.push(limit, offset);
 
     const rows = db.prepare(query).all(...params);
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "issue"))));
   });
 
   // POST / — create issue
   app.post("/", async (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -129,6 +127,13 @@ export function issueRoutes() {
       if (!agent) {
         return httpError(c, 400, "VALIDATION", "Assignee agent not found");
       }
+    }
+
+    let executionPolicy: ReturnType<typeof issueService.normalizeExecutionPolicy>;
+    try {
+      executionPolicy = issueService.normalizeExecutionPolicy(body.executionPolicy);
+    } catch (error) {
+      return httpError(c, 400, "VALIDATION", error instanceof Error ? error.message : "Invalid execution policy");
     }
 
     // Atomically increment issue counter and generate identifier
@@ -187,7 +192,7 @@ export function issueRoutes() {
         body.originId ?? null,
         body.requestDepth ?? 0,
         body.billingCode ?? null,
-        body.executionPolicy ?? null,
+        executionPolicy ? JSON.stringify(executionPolicy) : null,
         now,
         now
       );
@@ -205,13 +210,144 @@ export function issueRoutes() {
 
     const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id) as any;
     publishIssueActivity(companyId, actor, "issue.created", row);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "issue")), 201);
+  });
+
+  // GET /:id/execution-policy — fetch policy and current execution state
+  app.get("/:id/execution-policy", (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
+    const policy = issueService.getExecutionPolicy(companyId, id);
+    if (!policy) {
+      return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    }
+    return c.json(policy);
+  });
+
+  // PATCH /:id/execution-policy — replace or clear execution policy
+  app.patch("/:id/execution-policy", async (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
+    const body = await c.req.json().catch(() => ({}));
+    const actor = c.get("actor") as Actor;
+
+    try {
+      const updated = issueService.updateExecutionPolicy(
+        companyId,
+        id,
+        Object.prototype.hasOwnProperty.call(body, "executionPolicy") ? body.executionPolicy : body,
+        executionActorFromRequest(actor, body),
+      );
+      if (!updated) {
+        return httpError(c, 404, "NOT_FOUND", "Issue not found");
+      }
+      publishIssueActivity(companyId, actor, "issue.updated", updated, {
+        executionPolicyChanged: true,
+      });
+      return c.json({
+          issueId: id,
+          executionPolicy: updated.executionPolicy ?? null,
+          executionState: updated.executionState ?? null,
+        });
+    } catch (error) {
+      return httpError(c, 400, "VALIDATION", error instanceof Error ? error.message : "Invalid execution policy");
+    }
+  });
+
+  // POST /:id/execution-decisions — approve or request changes for the active stage
+  app.post("/:id/execution-decisions", async (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
+    const body = await c.req.json().catch(() => ({}));
+    const actor = c.get("actor") as Actor;
+    const outcome = normalizeExecutionDecisionOutcome(body);
+    if (!outcome) {
+      return httpError(c, 400, "VALIDATION", "decision must be approved or changes_requested");
+    }
+    const note = typeof body.note === "string"
+      ? body.note
+      : typeof body.body === "string"
+        ? body.body
+        : typeof body.comment === "string"
+          ? body.comment
+          : "";
+
+    const issue = issueService.getById(companyId, id);
+    if (!issue) {
+      return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    }
+
+    const state = issueService.parseExecutionState(issue.executionState);
+    const workflowRunId = state?.workflowRunId ?? null;
+    const previousDecisionId = state?.lastDecisionId ?? null;
+    let usedWorkflow = false;
+
+    if (workflowRunId && state?.status === "pending") {
+      try {
+        if (state.currentStageType === "approval" && state.approvalNodeId) {
+          await gatewayRpc("approvals.decide", {
+            runId: workflowRunId,
+            nodeId: state.approvalNodeId,
+            iteration: state.approvalIteration ?? 0,
+            approved: outcome === "approved",
+            note,
+          });
+        } else {
+          await gatewayRpc("signals.send", {
+            runId: workflowRunId,
+            signalName: "issue.execution-decision",
+            correlationId: `${id}:${state.currentStageId}`,
+            data: {
+              status: outcome === "approved" ? "succeeded" : "failed",
+              summary: JSON.stringify({
+                note,
+                actorType: body.actorType ?? actor.type,
+                actorId: body.actorId ?? actor.id ?? null,
+                actorAgentId: body.actorAgentId ?? actor.agentId ?? null,
+                actorUserId: body.actorUserId ?? null,
+              }),
+              costCents: 0,
+              error: outcome === "approved" ? null : "changes_requested",
+            },
+          });
+        }
+        usedWorkflow = true;
+      } catch {
+        usedWorkflow = false;
+      }
+    }
+
+    let updated = issueService.getById(companyId, id);
+    const updatedState = issueService.parseExecutionState(updated?.executionState);
+    const decisionApplied =
+      updatedState?.lastDecisionOutcome === outcome &&
+      updatedState?.lastDecisionId &&
+      updatedState.lastDecisionId !== previousDecisionId;
+
+    if (!usedWorkflow || !decisionApplied) {
+      try {
+        const result = issueService.recordExecutionDecision(companyId, id, {
+          outcome,
+          note,
+          actor: executionActorFromRequest(actor, body),
+          allowBoardOverride: actor.type === "board" && body.actorAgentId == null && body.actorUserId == null,
+        });
+        updated = result?.issue ?? issueService.getById(companyId, id);
+      } catch (error) {
+        return httpError(c, 400, "VALIDATION", error instanceof Error ? error.message : "Invalid execution decision");
+      }
+    }
+
+    publishIssueActivity(companyId, actor, "issue.updated", updated, {
+      executionDecision: outcome,
+    });
+    return c.json(updated);
   });
 
   // GET /:id — get issue detail with comments, documents, work products, labels
   app.get("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const row = db
@@ -243,28 +379,88 @@ export function issueRoutes() {
       .prepare("SELECT * FROM attachments WHERE issue_id = ? ORDER BY created_at DESC")
       .all(id);
 
-    const result = toJson(enrichRow(row));
-    result.comments = comments.map((r) => toJson(enrichRow(r)));
-    result.documents = documents.map((r) => toJson(enrichRow(r)));
-    result.workProducts = workProducts.map((r) => toJson(enrichRow(r)));
+    const result = toJson(enrichRow(row, "issue"));
+    result.comments = comments.map((r) => toJson(enrichRow(r, "comment")));
+    result.documents = documents.map((r) => toJson(enrichRow(r, "document")));
+    result.workProducts = workProducts.map((r) => toJson(enrichRow(r, "workProduct")));
     result.labels = labels.map((r) => toJson(r));
     result.attachments = attachments.map((r) => toJson(r));
 
-    return c.json({ data: result });
+    return c.json(result);
   });
 
   // PATCH /:id — update issue
   app.patch("/:id", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
+    const actor = c.get("actor") as Actor;
 
     const existing = db
       .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
       .get(id, companyId) as any;
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    }
+
+    let normalizedExecutionPolicy: ReturnType<typeof issueService.normalizeExecutionPolicy> | undefined;
+    if (Object.prototype.hasOwnProperty.call(body, "executionPolicy")) {
+      try {
+        normalizedExecutionPolicy = issueService.normalizeExecutionPolicy(body.executionPolicy);
+      } catch (error) {
+        return httpError(c, 400, "VALIDATION", error instanceof Error ? error.message : "Invalid execution policy");
+      }
+    }
+
+    const policyForTransition =
+      normalizedExecutionPolicy !== undefined
+        ? normalizedExecutionPolicy
+        : issueService.parseExecutionPolicy(existing.execution_policy);
+    const existingExecutionState = issueService.parseExecutionState(existing.execution_state);
+    const note = typeof body.note === "string"
+      ? body.note
+      : typeof body.body === "string"
+        ? body.body
+        : typeof body.comment === "string"
+          ? body.comment
+          : "";
+
+    if (existingExecutionState?.status === "pending" && body.status && body.status !== "in_review") {
+      const outcome = body.status === "done" ? "approved" : "changes_requested";
+      try {
+        const result = issueService.recordExecutionDecision(companyId, id, {
+          outcome,
+          note,
+          actor: executionActorFromRequest(actor, body),
+          allowBoardOverride: actor.type === "board" && body.actorAgentId == null && body.actorUserId == null,
+        });
+        const updated = result?.issue ?? issueService.getById(companyId, id);
+        publishIssueActivity(companyId, actor, "issue.updated", updated, {
+          executionDecision: outcome,
+          source: "issue.patch",
+        });
+        return c.json(updated);
+      } catch (error) {
+        return httpError(c, 400, "VALIDATION", error instanceof Error ? error.message : "Invalid execution decision");
+      }
+    }
+
+    if (body.status === "done" && policyForTransition && existingExecutionState?.status !== "completed") {
+      if (normalizedExecutionPolicy !== undefined) {
+        issueService.updateExecutionPolicy(companyId, id, normalizedExecutionPolicy, executionActorFromRequest(actor, body));
+      }
+
+      try {
+        const updated = await startIssueExecutionWorkflow(companyId, id, actor, body);
+        publishIssueActivity(companyId, actor, "issue.updated", updated, {
+          executionPolicyStarted: true,
+          source: "issue.patch",
+        });
+        return c.json(updated);
+      } catch (error) {
+        return httpError(c, 502, "GATEWAY_ERROR", error instanceof Error ? error.message : "Failed to start execution policy workflow");
+      }
     }
 
     // Enforce status transitions
@@ -317,7 +513,13 @@ export function issueRoutes() {
     for (const [camel, snake] of Object.entries(allowedFields)) {
       if (camel in body) {
         sets.push(`${snake} = ?`);
-        vals.push(body[camel]);
+        if (camel === "executionPolicy") {
+          vals.push(normalizedExecutionPolicy ? JSON.stringify(normalizedExecutionPolicy) : null);
+        } else if (camel === "executionState" && body[camel] && typeof body[camel] === "object") {
+          vals.push(JSON.stringify(body[camel]));
+        } else {
+          vals.push(body[camel]);
+        }
       }
     }
 
@@ -346,7 +548,6 @@ export function issueRoutes() {
     db.prepare(`UPDATE issues SET ${sets.join(", ")} WHERE id = ?`).run(...vals);
 
     // Log activity
-    const actor = c.get("actor") as Actor;
     db.prepare(
       `INSERT INTO activity_events (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
        VALUES (?, ?, ?, ?, 'updated', 'issue', ?, ?, ?)`
@@ -362,13 +563,13 @@ export function issueRoutes() {
 
     const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id) as any;
     publishIssueActivity(companyId, actor, "issue.updated", row, buildIssueUpdateDetails(existing, row, body));
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "issue")));
   });
 
   // DELETE /:id — delete issue
   app.delete("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -382,13 +583,13 @@ export function issueRoutes() {
       deleted: true,
     });
     db.prepare("DELETE FROM issues WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   // POST /:id/checkout — atomic checkout
   app.post("/:id/checkout", async (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
@@ -448,13 +649,13 @@ export function issueRoutes() {
       executionRunId: result.runId,
       source: "checkout",
     });
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "issue")));
   });
 
   // POST /:id/release — release checkout
   app.post("/:id/release", (c) => {
-    const companyId = c.req.param("companyId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const issue = db
@@ -478,13 +679,13 @@ export function issueRoutes() {
       checkoutRunId: null,
       executionRunId: null,
     });
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "issue")));
   });
 
   // POST /:id/labels — add label to issue
   app.post("/:id/labels", async (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -525,14 +726,14 @@ export function issueRoutes() {
       labelsChanged: true,
     });
 
-    return c.json({ data: { id, issueId, labelId: body.labelId } }, 201);
+    return c.json({ id, issueId, labelId: body.labelId }, 201);
   });
 
   // DELETE /:id/labels/:labelId — remove label from issue
   app.delete("/:id/labels/:labelId", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("id");
-    const labelId = c.req.param("labelId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("id") as string;
+    const labelId = c.req.param("labelId") as string;
     const db = getSqlite();
 
     const existing = db
@@ -554,7 +755,7 @@ export function issueRoutes() {
         removed: true,
       });
     }
-    return c.json({ data: { issueId, labelId, removed: true } });
+    return c.body(null, 204);
   });
 
   return app;
@@ -617,4 +818,98 @@ function buildIssueUpdateDetails(existing: any, updated: any, body: Record<strin
   if ("goalId" in body) details.goalId = updated.goal_id ?? null;
 
   return details;
+}
+
+function executionActorFromRequest(actor: Actor | undefined, body: Record<string, any> = {}) {
+  return {
+    actorType: body.actorType ?? actor?.type ?? "system",
+    actorId: body.actorId ?? actor?.id ?? null,
+    agentId: body.actorAgentId ?? actor?.agentId ?? (actor?.type === "agent" ? actor.id : null),
+    userId:
+      body.actorUserId ??
+      (actor?.type === "board" && actor.id && actor.id !== "__local_board__" && actor.id !== "__api_key__"
+        ? actor.id
+        : null),
+    runId: body.runId ?? body.heartbeatRunId ?? null,
+  };
+}
+
+function normalizeExecutionDecisionOutcome(body: Record<string, any>): "approved" | "changes_requested" | null {
+  const raw = body.outcome ?? body.decision ?? body.status;
+  if (raw === "approved" || raw === "approve" || raw === "done") return "approved";
+  if (
+    raw === "changes_requested" ||
+    raw === "changesRequested" ||
+    raw === "request_changes" ||
+    raw === "rejected" ||
+    raw === "denied" ||
+    raw === "in_progress"
+  ) {
+    return "changes_requested";
+  }
+  if (typeof body.approved === "boolean") {
+    return body.approved ? "approved" : "changes_requested";
+  }
+  return null;
+}
+
+async function startIssueExecutionWorkflow(
+  companyId: string,
+  issueId: string,
+  actor: Actor,
+  body: Record<string, any>,
+) {
+  const runId = randomUUID();
+  const workflowActor = executionActorFromRequest(actor, body);
+
+  try {
+    await invokeWorkflowRun(resolveConfig(), {
+      workflow: "issue.execution-policy",
+      runId,
+      input: {
+        companyId,
+        issueId,
+        actorType: workflowActor.actorType,
+        actorId: workflowActor.actorId,
+        actorAgentId: workflowActor.agentId,
+        actorUserId: workflowActor.userId,
+      },
+    });
+  } catch (error) {
+    const direct = issueService.startExecutionPolicy(companyId, issueId, {
+      workflowRunId: null,
+      actor: workflowActor,
+    });
+    if (direct?.issue) return direct.issue;
+    throw error;
+  }
+
+  const updated = issueService.getById(companyId, issueId);
+  if (updated) return updated;
+  throw new Error("Issue not found after starting execution policy workflow");
+}
+
+async function gatewayRpc(method: string, params: Record<string, unknown>) {
+  const config = resolveConfig();
+  const response = await fetch(`http://127.0.0.1:${gatewayPortForConfig(config)}/rpc`, {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${INTERNAL_GATEWAY_TOKEN}`,
+      "Connection": "close",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      id: randomUUID(),
+      method,
+      params,
+    }),
+  });
+
+  const body = await response.json().catch(() => null) as
+    | { ok?: boolean; payload?: unknown; error?: { message?: string } }
+    | null;
+  if (!response.ok || !body?.ok) {
+    throw new Error(body?.error?.message ?? `Gateway RPC failed with HTTP ${response.status}`);
+  }
+  return body.payload;
 }

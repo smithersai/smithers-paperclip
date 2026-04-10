@@ -13,6 +13,7 @@ function db() {
 }
 
 export const assetService = {
+  /** Create an asset for a company. */
   create(
     companyId: string,
     data: {
@@ -54,6 +55,7 @@ export const assetService = {
     return this.getById(id);
   },
 
+  /** Fetch an asset by id. */
   getById(id: string) {
     const row = db()
       .prepare("SELECT * FROM assets WHERE id = ?")
@@ -61,6 +63,7 @@ export const assetService = {
     return row ? toCamel(row) : null;
   },
 
+  /** Delete an asset. */
   delete(id: string) {
     db().prepare("DELETE FROM assets WHERE id = ?").run(id);
   },

@@ -7,7 +7,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { writeFileSync, readFileSync, mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, httpError, nowEpoch } from "../helpers.js";
+import { toJson, httpError, nowEpoch, requireCompanyAccess } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
@@ -22,7 +22,7 @@ export function assetRoutes() {
     "/companies/:companyId/assets/images",
     companyScopeMiddleware(),
     async (c) => {
-      const companyId = c.req.param("companyId");
+      const companyId = c.req.param("companyId") as string;
       const actor = c.get("actor") as Actor;
       const db = getSqlite();
 
@@ -64,7 +64,7 @@ export function assetRoutes() {
       );
 
       const row = db.prepare("SELECT * FROM assets WHERE id = ?").get(id);
-      return c.json({ data: toJson(row) }, 201);
+      return c.json(toJson(row), 201);
     }
   );
 
@@ -73,7 +73,7 @@ export function assetRoutes() {
     "/companies/:companyId/logo",
     companyScopeMiddleware(),
     async (c) => {
-      const companyId = c.req.param("companyId");
+      const companyId = c.req.param("companyId") as string;
       const actor = c.get("actor") as Actor;
       const db = getSqlite();
 
@@ -120,13 +120,13 @@ export function assetRoutes() {
       ).run(id, now, companyId);
 
       const row = db.prepare("SELECT * FROM assets WHERE id = ?").get(id);
-      return c.json({ data: toJson(row) }, 201);
+      return c.json(toJson(row), 201);
     }
   );
 
   // GET /assets/:id/content — serve asset content
   app.get("/assets/:id/content", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const asset = db
@@ -135,6 +135,9 @@ export function assetRoutes() {
     if (!asset) {
       return httpError(c, 404, "NOT_FOUND", "Asset not found");
     }
+    // Asset content was served by id only, allowing cross-company file reads.
+    const accessError = requireCompanyAccess(c, asset.company_id);
+    if (accessError) return accessError;
 
     const contentPath = asset.content_path;
     if (!existsSync(contentPath)) {

@@ -169,12 +169,12 @@ test.describe.serial("Agent Lifecycle", () => {
   });
 
   test("revoke API key", async ({ request }) => {
+    await ensureRevocableApiKey(request);
+
     const res = await request.delete(
       `/api/companies/${companyId}/agents/${engineerId}/keys/${apiKeyId}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.revoked).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("terminate agent (irreversible)", async ({ request }) => {
@@ -232,4 +232,36 @@ test.describe.serial("Agent Lifecycle", () => {
     const res = await request.delete(`/api/companies/${companyId}`);
     expect(res.ok()).toBeTruthy();
   });
+
+  async function ensureRevocableApiKey(request: any) {
+    if (companyId && engineerId && apiKeyId) return;
+
+    if (!companyId) {
+      const companyRes = await request.post("/api/companies", {
+        data: { name: "Agent Test Co" },
+      });
+      expect(companyRes.status()).toBe(201);
+      companyId = (await companyRes.json()).id;
+    }
+
+    if (!engineerId) {
+      const agentRes = await request.post(`/api/companies/${companyId}/agents`, {
+        data: {
+          name: "Bob Engineer",
+          role: "engineer",
+          title: "Senior Engineer",
+          runtimeType: "codex_local",
+        },
+      });
+      expect(agentRes.status()).toBe(201);
+      engineerId = (await agentRes.json()).id;
+    }
+
+    const keyRes = await request.post(
+      `/api/companies/${companyId}/agents/${engineerId}/keys`,
+      { data: { name: "test-key" } }
+    );
+    expect(keyRes.status()).toBe(201);
+    apiKeyId = (await keyRes.json()).id;
+  }
 });

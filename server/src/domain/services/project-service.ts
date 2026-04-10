@@ -7,7 +7,7 @@
 
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
-import { toCamel, toCamelArray, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
+import { toCamel, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
 
 function db() {
   return getSqlite();
@@ -20,6 +20,7 @@ function hydrateProject(row: Record<string, any>): Record<string, any> {
 }
 
 export const projectService = {
+  /** List projects for a company. */
   list(companyId: string) {
     const rows = db()
       .prepare("SELECT * FROM projects WHERE company_id = ? ORDER BY created_at DESC")
@@ -27,6 +28,7 @@ export const projectService = {
     return rows.map(hydrateProject);
   },
 
+  /** Fetch a project by id for a company. */
   getById(companyId: string, id: string) {
     const row = db()
       .prepare("SELECT * FROM projects WHERE id = ? AND company_id = ?")
@@ -34,6 +36,7 @@ export const projectService = {
     return row ? hydrateProject(row) : null;
   },
 
+  /** Create a project for a company. */
   create(
     companyId: string,
     data: {
@@ -91,6 +94,7 @@ export const projectService = {
     return this.getById(companyId, id);
   },
 
+  /** Update a project for a company. */
   update(companyId: string, id: string, data: Record<string, any>) {
     // Serialize JSON fields
     if ("envBindings" in data && data.envBindings !== null && typeof data.envBindings === "object") {
@@ -118,12 +122,14 @@ export const projectService = {
     return this.getById(companyId, id);
   },
 
+  /** Delete a project for a company. */
   delete(companyId: string, id: string) {
     db().prepare("DELETE FROM projects WHERE id = ? AND company_id = ?").run(id, companyId);
   },
 
   // ── Workspace management ──
 
+  /** Add an execution workspace to a project. */
   addWorkspace(
     companyId: string,
     projectId: string,
@@ -175,6 +181,7 @@ export const projectService = {
     return toCamel(row);
   },
 
+  /** Update a project execution workspace. */
   updateWorkspace(companyId: string, projectId: string, workspaceId: string, data: Record<string, any>) {
     // Serialize JSON fields
     for (const key of ["refs", "runtimeConfig", "providerMeta"]) {
@@ -217,6 +224,7 @@ export const projectService = {
     return row ? toCamel(row) : null;
   },
 
+  /** Delete a project execution workspace. */
   deleteWorkspace(companyId: string, projectId: string, workspaceId: string) {
     db()
       .prepare("DELETE FROM project_workspaces WHERE id = ? AND project_id = ? AND company_id = ?")

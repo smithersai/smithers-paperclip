@@ -4,7 +4,8 @@
 
 import { Hono } from "hono";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, httpError, paginate, nowEpoch } from "../helpers.js";
+import { costService } from "../../domain/services/cost-service.js";
+import { toJson, httpError, paginate } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 
@@ -13,9 +14,60 @@ export function costRoutes() {
 
   app.use("/*", companyScopeMiddleware());
 
+  // POST / — record a cost event and enforce active budget policies
+  app.post("/", async (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const body = await c.req.json().catch(() => ({})) as Record<string, any>;
+
+    if (!body.agentId) {
+      return httpError(c, 400, "VALIDATION", "agentId is required");
+    }
+
+    const costCents = Number(body.costCents);
+    if (!Number.isFinite(costCents) || costCents < 0) {
+      return httpError(c, 400, "VALIDATION", "costCents must be a non-negative number");
+    }
+
+    const db = getSqlite();
+    const agent = db
+      .prepare("SELECT id FROM agents WHERE id = ? AND company_id = ?")
+      .get(body.agentId, companyId);
+    if (!agent) {
+      return httpError(c, 404, "NOT_FOUND", "Agent not found");
+    }
+
+    if (body.projectId) {
+      const project = db
+        .prepare("SELECT id FROM projects WHERE id = ? AND company_id = ?")
+        .get(body.projectId, companyId);
+      if (!project) {
+        return httpError(c, 404, "NOT_FOUND", "Project not found");
+      }
+    }
+
+    const event = costService.recordCost(companyId, {
+      agentId: body.agentId,
+      issueId: body.issueId,
+      projectId: body.projectId,
+      goalId: body.goalId,
+      heartbeatRunId: body.heartbeatRunId,
+      billingCode: body.billingCode,
+      provider: body.provider,
+      biller: body.biller,
+      billingType: body.billingType,
+      model: body.model,
+      inputTokens: Number(body.inputTokens ?? 0),
+      cachedInputTokens: Number(body.cachedInputTokens ?? 0),
+      outputTokens: Number(body.outputTokens ?? 0),
+      costCents,
+    });
+
+    return c.json(toJson(event), 201);
+  });
+
   // GET / — cost summary
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
 
     const from = c.req.query("from");
@@ -50,7 +102,6 @@ export function costRoutes() {
       .get(companyId) as any;
 
     return c.json({
-      data: {
         totalCostCents: summary.total_cost_cents,
         totalInputTokens: summary.total_input_tokens,
         totalCachedInputTokens: summary.total_cached_input_tokens,
@@ -58,13 +109,12 @@ export function costRoutes() {
         eventCount: summary.event_count,
         currentMonthSpend: company?.current_month_spend ?? 0,
         monthlyBudget: company?.monthly_budget ?? null,
-      },
-    });
+      });
   });
 
   // GET /by-agent — costs grouped by agent
   app.get("/by-agent", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
 
     const from = c.req.query("from");
@@ -98,12 +148,12 @@ export function costRoutes() {
       )
       .all(...params);
 
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // GET /by-model — costs grouped by model
   app.get("/by-model", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
 
     const from = c.req.query("from");
@@ -136,12 +186,12 @@ export function costRoutes() {
       )
       .all(...params);
 
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // GET /by-project — costs grouped by project
   app.get("/by-project", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
 
     const from = c.req.query("from");
@@ -175,12 +225,12 @@ export function costRoutes() {
       )
       .all(...params);
 
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // GET /events — list cost events
   app.get("/events", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -208,7 +258,7 @@ export function costRoutes() {
     params.push(limit, offset);
 
     const rows = db.prepare(query).all(...params);
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   return app;

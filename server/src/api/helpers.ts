@@ -7,6 +7,7 @@
  */
 
 import type { Context } from "hono";
+import type { Actor } from "./middleware/auth.js";
 
 /** Convert a snake_case DB row object to camelCase. */
 function camelizeRow(row: any): any {
@@ -42,6 +43,24 @@ export function parseJsonField(val: any): any {
 /** Return a standardized HTTP error response. */
 export function httpError(c: Context, status: number, code: string, message: string) {
   return c.json({ error: { code, message } }, status as any);
+}
+
+/** Check whether an actor is allowed to access a company-scoped resource. */
+export function canActorAccessCompany(actor: Actor | undefined, companyId: string): boolean {
+  // Anonymous actors were previously treated inconsistently by route helpers.
+  if (!actor || actor.type === "none") return false;
+  if (actor.type === "board" && actor.id === "__local_board__") return true;
+  return actor.companyIds.includes(companyId);
+}
+
+/** Return an auth/scoping error response when the current actor cannot access a company. */
+export function requireCompanyAccess(c: Context, companyId: string) {
+  const actor = c.get("actor") as Actor | undefined;
+  if (canActorAccessCompany(actor, companyId)) return null;
+  const status = !actor || actor.type === "none" ? 401 : 403;
+  const code = status === 401 ? "UNAUTHORIZED" : "FORBIDDEN";
+  const message = status === 401 ? "Authentication required" : "Access denied";
+  return httpError(c, status, code, message);
 }
 
 /** Extract pagination params from query string. */
@@ -124,6 +143,20 @@ export function enrichRow(row: any, entityType?: string): any {
     if (field in out && typeof out[field] === "string") {
       out[field] = parseJsonField(out[field]);
     }
+  }
+
+  // Redact sensitive storage columns so SELECT * responses cannot leak secrets.
+  const sensitiveFields = [
+    "passwordHash",
+    "keyHash",
+    "tokenHash",
+    "encryptedValue",
+    "signingSecret",
+    "executionAgentKey",
+    "apiKeyClaimSecret",
+  ];
+  for (const field of sensitiveFields) {
+    if (field in out) delete out[field];
   }
 
   // Map DB field names to UI-expected field names

@@ -13,6 +13,7 @@ function db() {
 }
 
 export const goalService = {
+  /** List goals for a company. */
   list(companyId: string) {
     const rows = db()
       .prepare("SELECT * FROM goals WHERE company_id = ? ORDER BY created_at DESC")
@@ -20,6 +21,7 @@ export const goalService = {
     return toCamelArray(rows);
   },
 
+  /** Fetch a goal by id for a company. */
   getById(companyId: string, id: string) {
     const row = db()
       .prepare("SELECT * FROM goals WHERE id = ? AND company_id = ?")
@@ -27,6 +29,7 @@ export const goalService = {
     return row ? toCamel(row) : null;
   },
 
+  /** Create a goal for a company. */
   create(
     companyId: string,
     data: {
@@ -62,6 +65,7 @@ export const goalService = {
     return this.getById(companyId, id);
   },
 
+  /** Update a goal for a company. */
   update(companyId: string, id: string, data: Record<string, any>) {
     const { clause, params } = buildSetClause(data, [
       "title",
@@ -79,6 +83,7 @@ export const goalService = {
     return this.getById(companyId, id);
   },
 
+  /** Delete a goal for a company. */
   delete(companyId: string, id: string) {
     db().prepare("DELETE FROM goals WHERE id = ? AND company_id = ?").run(id, companyId);
   },

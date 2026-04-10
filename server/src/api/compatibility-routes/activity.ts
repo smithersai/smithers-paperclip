@@ -15,7 +15,7 @@ export function activityRoutes() {
 
   // GET / — list activity events (paginated)
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -49,32 +49,7 @@ export function activityRoutes() {
 
     const rows = db.prepare(query).all(...params);
 
-    // Get total count for pagination
-    let countQuery = "SELECT COUNT(*) as cnt FROM activity_events WHERE company_id = ?";
-    const countParams: any[] = [companyId];
-    if (entityType) {
-      countQuery += " AND entity_type = ?";
-      countParams.push(entityType);
-    }
-    if (entityId) {
-      countQuery += " AND entity_id = ?";
-      countParams.push(entityId);
-    }
-    if (action) {
-      countQuery += " AND action = ?";
-      countParams.push(action);
-    }
-    if (actorType) {
-      countQuery += " AND actor_type = ?";
-      countParams.push(actorType);
-    }
-
-    const total = (db.prepare(countQuery).get(...countParams) as { cnt: number }).cnt;
-
-    return c.json({
-      data: rows.map((r) => toJson(enrichRow(r))),
-      pagination: { total, limit, offset },
-    });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "activityEvent"))));
   });
 
   return app;

@@ -8,7 +8,7 @@
 
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
-import { toCamel, toCamelArray, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
+import { toCamel, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
 
 function db() {
   return getSqlite();
@@ -24,6 +24,7 @@ function hydrateAgent(row: Record<string, any>): Record<string, any> {
 }
 
 export const agentService = {
+  /** List agents for a company. */
   list(companyId: string) {
     const rows = db()
       .prepare("SELECT * FROM agents WHERE company_id = ? ORDER BY created_at DESC")
@@ -31,6 +32,7 @@ export const agentService = {
     return rows.map(hydrateAgent);
   },
 
+  /** Fetch an agent by id for a company. */
   getById(companyId: string, id: string) {
     const row = db()
       .prepare("SELECT * FROM agents WHERE id = ? AND company_id = ?")
@@ -38,6 +40,7 @@ export const agentService = {
     return row ? hydrateAgent(row) : null;
   },
 
+  /** Create an agent for a company. */
   create(
     companyId: string,
     data: {
@@ -106,6 +109,7 @@ export const agentService = {
     return this.getById(companyId, id);
   },
 
+  /** Update an agent for a company. */
   update(
     companyId: string,
     id: string,
@@ -166,6 +170,7 @@ export const agentService = {
     return this.getById(companyId, id);
   },
 
+  /** Pause an agent. */
   pause(companyId: string, id: string, reason?: string) {
     const now = nowEpoch();
     db()
@@ -176,6 +181,7 @@ export const agentService = {
     return this.getById(companyId, id);
   },
 
+  /** Resume a paused agent. */
   resume(companyId: string, id: string) {
     const now = nowEpoch();
     db()
@@ -186,6 +192,7 @@ export const agentService = {
     return this.getById(companyId, id);
   },
 
+  /** Terminate an agent. */
   terminate(companyId: string, id: string) {
     const agent = this.getById(companyId, id);
     if (agent && agent.status === "terminated") {
@@ -200,10 +207,22 @@ export const agentService = {
     return this.getById(companyId, id);
   },
 
+  /** Delete an agent for a company. */
   delete(companyId: string, id: string) {
-    db().prepare("DELETE FROM agents WHERE id = ? AND company_id = ?").run(id, companyId);
+    // Physical deletes fail or orphan references from issues, runs, projects, and goals.
+    const now = nowEpoch();
+    const txn = db().transaction(() => {
+      db()
+        .prepare("UPDATE agent_api_keys SET revoked_at = ? WHERE agent_id = ? AND company_id = ? AND revoked_at IS NULL")
+        .run(now, id, companyId);
+      db()
+        .prepare("UPDATE agents SET status = 'terminated', updated_at = ? WHERE id = ? AND company_id = ?")
+        .run(now, id, companyId);
+    });
+    txn();
   },
 
+  /** Validate that a manager assignment will not create an agent cycle. */
   validateNoCycles(companyId: string, agentId: string, newManagerId: string) {
     // Walk from newManagerId up the chain. If we ever reach agentId, there's a cycle.
     let current: string | null = newManagerId;
@@ -221,6 +240,7 @@ export const agentService = {
     }
   },
 
+  /** Generate a URL key for an agent name. */
   generateUrlKey(name: string): string {
     return name
       .toLowerCase()

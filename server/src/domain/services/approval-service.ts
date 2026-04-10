@@ -8,7 +8,7 @@
 
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
-import { toCamel, toCamelArray, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
+import { toCamel, parseJson, nowEpoch } from "./helpers.js";
 
 function db() {
   return getSqlite();
@@ -21,6 +21,7 @@ function hydrateApproval(row: Record<string, any>): Record<string, any> {
 }
 
 export const approvalService = {
+  /** List approvals for a company. */
   list(companyId: string, filters?: { status?: string; type?: string; requesterId?: string }) {
     let sql = "SELECT * FROM approvals WHERE company_id = ?";
     const params: any[] = [companyId];
@@ -43,6 +44,7 @@ export const approvalService = {
     return rows.map(hydrateApproval);
   },
 
+  /** Fetch an approval by id for a company. */
   getById(companyId: string, id: string) {
     const row = db()
       .prepare("SELECT * FROM approvals WHERE id = ? AND company_id = ?")
@@ -50,6 +52,7 @@ export const approvalService = {
     return row ? hydrateApproval(row) : null;
   },
 
+  /** Create an approval for a company. */
   create(
     companyId: string,
     data: {
@@ -88,6 +91,7 @@ export const approvalService = {
     return this.getById(companyId, id);
   },
 
+  /** Approve a pending approval. */
   approve(companyId: string, id: string, userId: string, note?: string) {
     const existing = db()
       .prepare("SELECT status FROM approvals WHERE id = ? AND company_id = ?")
@@ -108,6 +112,7 @@ export const approvalService = {
     return this.getById(companyId, id);
   },
 
+  /** Reject a pending approval. */
   reject(companyId: string, id: string, userId: string, note?: string) {
     const existing = db()
       .prepare("SELECT status FROM approvals WHERE id = ? AND company_id = ?")
@@ -128,6 +133,7 @@ export const approvalService = {
     return this.getById(companyId, id);
   },
 
+  /** Request a revision for an approval. */
   requestRevision(companyId: string, id: string, userId: string, note?: string) {
     const now = nowEpoch();
     db()
@@ -140,6 +146,7 @@ export const approvalService = {
     return this.getById(companyId, id);
   },
 
+  /** Resubmit an approval for review. */
   resubmit(companyId: string, id: string) {
     const now = nowEpoch();
     db()

@@ -1,4 +1,7 @@
 import type { LiveEventType } from "@paperclipai/shared";
+import { createHash } from "node:crypto";
+import type { ServerConfig } from "../config.js";
+import { getSqlite } from "../domain/db/client.js";
 
 export type LiveEventPayload = Record<string, unknown>;
 
@@ -15,11 +18,188 @@ type LiveEventListener = (event: PaperclipLiveEvent) => void;
 
 type LiveEventsSocketData = {
   companyId: string;
+  actorType: string;
+  actorId: string | null;
+  isAlive: boolean;
+  heartbeat?: ReturnType<typeof setInterval>;
   unsubscribe?: () => void;
 };
 
 const subscribersByCompany = new Map<string, Set<LiveEventListener>>();
 let nextEventId = 1;
+const SOCKET_OPEN = 1;
+const LIVE_SOCKET_HEARTBEAT_MS = 25_000;
+
+type LiveEventsActor = {
+  type: "board" | "agent";
+  id: string | null;
+  companyIds: string[];
+};
+
+type LiveEventsAccessResult =
+  | { ok: true; actor: LiveEventsActor }
+  | { ok: false; response: Response };
+
+function sha256(input: string): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
+function jsonError(status: number, code: string, message: string): Response {
+  return new Response(JSON.stringify({ error: { code, message } }), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+    },
+  });
+}
+
+function parseCookies(header: string | null): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!header) return cookies;
+
+  for (const part of header.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator === -1) continue;
+    const key = part.slice(0, separator).trim();
+    if (!key) continue;
+    const value = part.slice(separator + 1).trim();
+    try {
+      cookies[key] = decodeURIComponent(value);
+    } catch {
+      cookies[key] = value;
+    }
+  }
+
+  return cookies;
+}
+
+function readRequestToken(request: Request, url: URL): string | null {
+  const authHeader = request.headers.get("Authorization");
+  if (authHeader?.startsWith("Bearer ")) {
+    const token = authHeader.slice(7).trim();
+    if (token) return token;
+  }
+
+  const queryToken = url.searchParams.get("access_token") ?? url.searchParams.get("token");
+  if (queryToken) return queryToken;
+
+  const cookies = parseCookies(request.headers.get("Cookie"));
+  return cookies.paperclip_session ?? cookies.session ?? cookies.auth_token ?? null;
+}
+
+function companyExists(companyId: string): boolean {
+  const row = getSqlite()
+    .prepare("SELECT id FROM companies WHERE id = ?")
+    .get(companyId) as { id: string } | undefined;
+  return !!row;
+}
+
+function allCompanyIds(): string[] {
+  const rows = getSqlite().prepare("SELECT id FROM companies").all() as { id: string }[];
+  return rows.map((row) => row.id);
+}
+
+function companyMembershipIds(userId: string): string[] {
+  const rows = getSqlite()
+    .prepare("SELECT company_id FROM company_memberships WHERE user_id = ?")
+    .all(userId) as { company_id: string }[];
+  return rows.map((row) => row.company_id);
+}
+
+function authorizeLiveEventsRequest(
+  request: Request,
+  url: URL,
+  companyId: string,
+  config: Pick<ServerConfig, "deploymentMode">,
+): LiveEventsAccessResult {
+  if (!companyExists(companyId)) {
+    return { ok: false, response: jsonError(404, "NOT_FOUND", "Company not found") };
+  }
+
+  if (config.deploymentMode === "local_trusted") {
+    return {
+      ok: true,
+      actor: {
+        type: "board",
+        id: "__local_board__",
+        companyIds: allCompanyIds(),
+      },
+    };
+  }
+
+  const token = readRequestToken(request, url);
+  if (!token) {
+    return { ok: false, response: jsonError(401, "UNAUTHORIZED", "Authentication required") };
+  }
+
+  const db = getSqlite();
+  const keyHash = sha256(token);
+  let actor: LiveEventsActor | null = null;
+
+  if (token.startsWith("pcp_")) {
+    const row = db
+      .prepare(
+        "SELECT ak.agent_id, ak.company_id FROM agent_api_keys ak WHERE ak.key_hash = ? AND ak.revoked_at IS NULL",
+      )
+      .get(keyHash) as { agent_id: string; company_id: string } | undefined;
+
+    if (row) {
+      const agent = db
+        .prepare("SELECT id, status FROM agents WHERE id = ?")
+        .get(row.agent_id) as { id: string; status: string } | undefined;
+      if (agent && agent.status !== "terminated") {
+        actor = {
+          type: "agent",
+          id: row.agent_id,
+          companyIds: [row.company_id],
+        };
+      }
+    }
+  } else {
+    const boardKey = db
+      .prepare(
+        "SELECT bk.user_id FROM board_api_keys bk WHERE bk.key_hash = ? AND bk.revoked_at IS NULL",
+      )
+      .get(keyHash) as { user_id: string | null } | undefined;
+
+    if (boardKey) {
+      actor = {
+        type: "board",
+        id: boardKey.user_id ?? "__api_key__",
+        companyIds: boardKey.user_id ? companyMembershipIds(boardKey.user_id) : allCompanyIds(),
+      };
+    } else {
+      const session = db
+        .prepare(
+          "SELECT s.user_id FROM sessions s WHERE s.token = ? AND s.expires_at > unixepoch()",
+        )
+        .get(keyHash) as { user_id: string } | undefined;
+
+      if (session) {
+        let companyIds = companyMembershipIds(session.user_id);
+        const user = db
+          .prepare("SELECT is_instance_admin FROM users WHERE id = ?")
+          .get(session.user_id) as { is_instance_admin: number } | undefined;
+        if (user?.is_instance_admin) companyIds = allCompanyIds();
+        actor = {
+          type: "board",
+          id: session.user_id,
+          companyIds,
+        };
+      }
+    }
+  }
+
+  if (!actor) {
+    return { ok: false, response: jsonError(401, "UNAUTHORIZED", "Authentication required") };
+  }
+
+  if (!actor.companyIds.includes(companyId)) {
+    return { ok: false, response: jsonError(403, "FORBIDDEN", "Access to this company is denied") };
+  }
+
+  return { ok: true, actor };
+}
 
 function normalizeJson(value: unknown, seen = new WeakSet<object>()): unknown {
   if (value === null || value === undefined) return null;
@@ -137,6 +317,7 @@ export function subscribeLiveEvents(companyId: string, listener: LiveEventListen
 export function handleLiveEventsUpgrade(
   request: Request,
   server: Bun.Server<LiveEventsSocketData>,
+  config: Pick<ServerConfig, "deploymentMode">,
 ): Response | undefined | null {
   const url = new URL(request.url);
   const match = url.pathname.match(/^\/api\/companies\/([^/]+)\/events\/ws$/);
@@ -147,8 +328,16 @@ export function handleLiveEventsUpgrade(
     return new Response("Missing companyId", { status: 400 });
   }
 
+  const access = authorizeLiveEventsRequest(request, url, companyId, config);
+  if (!access.ok) return access.response;
+
   const upgraded = server.upgrade(request, {
-    data: { companyId },
+    data: {
+      companyId,
+      actorType: access.actor.type,
+      actorId: access.actor.id,
+      isAlive: true,
+    },
   });
   if (upgraded) return undefined;
 
@@ -163,6 +352,7 @@ export function handleLiveEventsUpgrade(
 
 export function openLiveEventsSocket(ws: Bun.ServerWebSocket<LiveEventsSocketData>) {
   const { companyId } = ws.data;
+  ws.data.isAlive = true;
   ws.data.unsubscribe = subscribeLiveEvents(companyId, (event) => {
     try {
       ws.send(JSON.stringify(event));
@@ -170,9 +360,26 @@ export function openLiveEventsSocket(ws: Bun.ServerWebSocket<LiveEventsSocketDat
       console.warn("[paperclip-smithers] failed to send live websocket event", error);
     }
   });
+  ws.data.heartbeat = setInterval(() => {
+    if (ws.readyState !== SOCKET_OPEN) {
+      closeLiveEventsSocket(ws);
+      return;
+    }
+    if (!ws.data.isAlive) {
+      closeLiveEventsSocket(ws);
+      ws.terminate();
+      return;
+    }
+    ws.data.isAlive = false;
+    ws.ping("paperclip-live");
+  }, LIVE_SOCKET_HEARTBEAT_MS);
 }
 
 export function closeLiveEventsSocket(ws: Bun.ServerWebSocket<LiveEventsSocketData>) {
+  if (ws.data.heartbeat) {
+    clearInterval(ws.data.heartbeat);
+    ws.data.heartbeat = undefined;
+  }
   ws.data.unsubscribe?.();
   ws.data.unsubscribe = undefined;
 }
@@ -187,4 +394,8 @@ export function messageLiveEventsSocket(
     type: "pong",
     data: { ts: Date.now() },
   }));
+}
+
+export function pongLiveEventsSocket(ws: Bun.ServerWebSocket<LiveEventsSocketData>) {
+  ws.data.isAlive = true;
 }

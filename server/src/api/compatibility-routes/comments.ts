@@ -18,8 +18,8 @@ export function commentRoutes() {
 
   // GET / — list comments for issue
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -37,13 +37,13 @@ export function commentRoutes() {
       )
       .all(issueId, companyId, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "comment"))));
   });
 
   // POST / — create comment
   app.post("/", async (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const body = await c.req.json();
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
@@ -136,14 +136,14 @@ export function commentRoutes() {
     publishIssueCommentActivity(companyId, actor, issue, id, body.body, body.heartbeatRunId ?? null);
 
     const row = db.prepare("SELECT * FROM comments WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "comment")), 201);
   });
 
   // PATCH /:id — update comment
   app.patch("/:id", async (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -168,14 +168,14 @@ export function commentRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM comments WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "comment")));
   });
 
   // DELETE /:id — delete comment
   app.delete("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -188,7 +188,7 @@ export function commentRoutes() {
     }
 
     db.prepare("DELETE FROM comments WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   return app;

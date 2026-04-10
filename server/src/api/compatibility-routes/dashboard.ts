@@ -121,7 +121,6 @@ export function dashboardRoutes() {
       monthBudgetCents > 0 ? Math.round((monthSpendCents / monthBudgetCents) * 100) : 0;
 
     return c.json({
-      data: {
         companyId,
         agents: {
           active: agentCounts.active ?? 0,
@@ -156,6 +155,8 @@ export function dashboardRoutes() {
         },
         budgets: {
           activeIncidents: activeBudgetIncidents,
+          activeIncidentCount: activeBudgetIncidents,
+          utilizationPercent: monthUtilizationPercent,
           pendingApprovals: pendingBudgetApprovals,
           pausedAgents,
           pausedProjects,
@@ -165,8 +166,7 @@ export function dashboardRoutes() {
           budget: monthlyBudget,
         },
         recentActivity: recentActivity.map((r) => toJson(r)),
-      },
-    });
+      });
   });
 
   return app;

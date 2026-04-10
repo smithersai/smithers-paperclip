@@ -185,12 +185,12 @@ test.describe.serial("Documents and Work Products", () => {
   });
 
   test("delete work product", async ({ request }) => {
+    await ensureWorkProduct(request);
+
     const res = await request.delete(
       `/api/work-products/${workProductId}`
     );
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.deleted).toBe(true);
+    expect(res.status()).toBe(204);
   });
 
   test("deleted work product returns 404", async ({ request }) => {
@@ -247,4 +247,38 @@ test.describe.serial("Documents and Work Products", () => {
     const res = await request.delete(`/api/companies/${companyId}`);
     expect(res.ok()).toBeTruthy();
   });
+
+  async function ensureWorkProduct(request: any) {
+    if (workProductId) return;
+
+    if (!companyId) {
+      const companyRes = await request.post("/api/companies", {
+        data: { name: "Doc Co" },
+      });
+      expect(companyRes.status()).toBe(201);
+      companyId = (await companyRes.json()).id;
+    }
+
+    if (!issueId) {
+      const issueRes = await request.post(`/api/companies/${companyId}/issues`, {
+        data: { title: "Doc test issue" },
+      });
+      expect(issueRes.status()).toBe(201);
+      issueId = (await issueRes.json()).id;
+    }
+
+    const workProductRes = await request.post(`/api/issues/${issueId}/work-products`, {
+      data: {
+        title: "PR #42 - API schema changes",
+        type: "pull_request",
+        provider: "github",
+        url: "https://github.com/org/repo/pull/42",
+        externalId: "42",
+        isPrimary: true,
+        summary: "Schema changes for the new API endpoints",
+      },
+    });
+    expect(workProductRes.status()).toBe(201);
+    workProductId = (await workProductRes.json()).id;
+  }
 });

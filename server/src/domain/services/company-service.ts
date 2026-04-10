@@ -36,16 +36,19 @@ function ensureUniquePrefix(prefix: string): string {
 }
 
 export const companyService = {
+  /** List companies. */
   list() {
     const rows = db().prepare("SELECT * FROM companies ORDER BY created_at DESC").all() as Record<string, any>[];
     return toCamelArray(rows);
   },
 
+  /** Fetch a company by id. */
   getById(id: string) {
     const row = db().prepare("SELECT * FROM companies WHERE id = ?").get(id) as Record<string, any> | undefined;
     return row ? toCamel(row) : null;
   },
 
+  /** Create a company. */
   create(data: { name: string; description?: string; issuePrefix?: string }) {
     const id = randomUUID();
     const now = nowEpoch();
@@ -64,6 +67,7 @@ export const companyService = {
     return this.getById(id);
   },
 
+  /** Update a company. */
   update(id: string, data: Record<string, any>) {
     const { clause, params } = buildSetClause(data, [
       "name",
@@ -85,6 +89,7 @@ export const companyService = {
     return this.getById(id);
   },
 
+  /** Archive a company. */
   archive(id: string) {
     const now = nowEpoch();
     db()
@@ -93,11 +98,13 @@ export const companyService = {
     return this.getById(id);
   },
 
+  /** Delete a company. */
   delete(id: string) {
     // Foreign keys with CASCADE handle child rows
     db().prepare("DELETE FROM companies WHERE id = ?").run(id);
   },
 
+  /** Return aggregate statistics for a company. */
   stats(id: string) {
     const agentCount =
       (db().prepare("SELECT COUNT(*) as cnt FROM agents WHERE company_id = ?").get(id) as any)?.cnt ?? 0;
@@ -119,6 +126,7 @@ export const companyService = {
     return { agentCount, issueCount, openIssueCount, runCount, monthSpend };
   },
 
+  /** Update company branding fields. */
   updateBranding(id: string, data: { brandColor?: string; logoAssetId?: string }) {
     const { clause, params } = buildSetClause(data, ["brandColor", "logoAssetId"]);
     if (!clause) return this.getById(id);
@@ -129,6 +137,7 @@ export const companyService = {
     return this.getById(id);
   },
 
+  /** Increment and return a company issue counter. */
   incrementIssueCounter(id: string) {
     const result = db()
       .prepare(

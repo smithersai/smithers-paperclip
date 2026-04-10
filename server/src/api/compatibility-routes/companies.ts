@@ -5,10 +5,12 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js";
+import { toJson, enrichRow, httpError, paginate, nowEpoch, canActorAccessCompany } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
+import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 import { publishActivityLogged } from "../../events/live-events.js";
+import { portabilityService } from "../../domain/services/portability-service.js";
 
 export function companyRoutes() {
   const app = new Hono<AppEnv>();
@@ -37,7 +39,7 @@ export function companyRoutes() {
       }
     }
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "company"))));
   });
 
   // POST / — create company
@@ -49,6 +51,10 @@ export function companyRoutes() {
 
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
+    if (!actor || actor.type !== "board") {
+      // Anonymous or agent actors could create companies without instance authority.
+      return httpError(c, 401, "UNAUTHORIZED", "Board access required");
+    }
     const id = randomUUID();
 
     // Generate a unique 3-letter prefix
@@ -91,24 +97,79 @@ export function companyRoutes() {
 
     const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id) as any;
     publishCompanyActivity(id, c.get("actor") as Actor, "company.created", row);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "company")), 201);
   });
 
-  // GET /:id — get company by ID
-  app.get("/:id", (c) => {
+  // POST /import/preview — validate and summarize a portable company package
+  app.post("/import/preview", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const actor = c.get("actor") as Actor;
+    const targetCompanyId = body?.targetCompanyId ?? body?.target?.companyId ?? null;
+    if (targetCompanyId && !canActorAccessCompany(actor, targetCompanyId)) {
+      return httpError(c, 403, "FORBIDDEN", "Access denied");
+    }
+
+    const preview = portabilityService.previewImport(body);
+    return c.json(preview);
+  });
+
+  // POST /import — apply a portable company package to a new or existing company
+  app.post("/import", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const actor = c.get("actor") as Actor;
+    const targetCompanyId = body?.targetCompanyId ?? body?.target?.companyId ?? null;
+
+    if (targetCompanyId && !canActorAccessCompany(actor, targetCompanyId)) {
+      return httpError(c, 403, "FORBIDDEN", "Access denied");
+    }
+    if (!targetCompanyId && actor.type !== "board") {
+      return httpError(c, 401, "UNAUTHORIZED", "Board access required");
+    }
+
+    const result = portabilityService.importApply({
+      ...body,
+      actorId: actor.id ?? null,
+    });
+    if (!result.valid) {
+      return c.json(result, 400);
+    }
+    return c.json(result, result.company.action === "created" ? 201 : 200);
+  });
+
+  // GET /:companyId — get company by ID
+  app.get("/:companyId", companyScopeMiddleware(), (c) => {
     const db = getSqlite();
-    const id = c.req.param("id");
+    const id = c.req.param("companyId") as string;
     const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id);
     if (!row) {
       return httpError(c, 404, "NOT_FOUND", "Company not found");
     }
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "company")));
   });
 
-  // PATCH /:id — update company
-  app.patch("/:id", async (c) => {
+  // POST /:companyId/export — export a company as a JSON portability package
+  app.post("/:companyId/export", companyScopeMiddleware(), async (c) => {
+    const id = c.req.param("companyId") as string;
+    const body = await c.req.json().catch(() => ({}));
+    try {
+      const packageData = portabilityService.exportCompany(id, {
+        include: body?.include,
+      });
+      return c.json(packageData);
+    } catch (error) {
+      return httpError(
+        c,
+        404,
+        "NOT_FOUND",
+        error instanceof Error ? error.message : "Company not found",
+      );
+    }
+  });
+
+  // PATCH /:companyId — update company
+  app.patch("/:companyId", companyScopeMiddleware(), async (c) => {
     const db = getSqlite();
-    const id = c.req.param("id");
+    const id = c.req.param("companyId") as string;
     const body = await c.req.json();
 
     const existing = db.prepare("SELECT * FROM companies WHERE id = ?").get(id);
@@ -178,13 +239,13 @@ export function companyRoutes() {
     publishCompanyActivity(id, c.get("actor") as Actor, "company.updated", row, {
       fields: Object.keys(body),
     });
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "company")));
   });
 
-  // DELETE /:id — delete company (cascade handled by FK)
-  app.delete("/:id", (c) => {
+  // DELETE /:companyId — delete company (cascade handled by FK)
+  app.delete("/:companyId", companyScopeMiddleware(), (c) => {
     const db = getSqlite();
-    const id = c.req.param("id");
+    const id = c.req.param("companyId") as string;
 
     const existing = db.prepare("SELECT id FROM companies WHERE id = ?").get(id);
     if (!existing) {
@@ -195,13 +256,13 @@ export function companyRoutes() {
       deleted: true,
     });
     db.prepare("DELETE FROM companies WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
-  // GET /:id/stats — company statistics
-  app.get("/:id/stats", (c) => {
+  // GET /:companyId/stats — company statistics
+  app.get("/:companyId/stats", companyScopeMiddleware(), (c) => {
     const db = getSqlite();
-    const id = c.req.param("id");
+    const id = c.req.param("companyId") as string;
 
     const company = db.prepare("SELECT id FROM companies WHERE id = ?").get(id);
     if (!company) {
@@ -251,7 +312,6 @@ export function companyRoutes() {
     ).cnt;
 
     return c.json({
-      data: {
         companyId: id,
         agentCount,
         activeAgents,
@@ -260,14 +320,13 @@ export function companyRoutes() {
         projectCount,
         goalCount,
         pendingApprovals,
-      },
-    });
+      });
   });
 
-  // PATCH /:id/branding — update brand color / logo
-  app.patch("/:id/branding", async (c) => {
+  // PATCH /:companyId/branding — update brand color / logo
+  app.patch("/:companyId/branding", companyScopeMiddleware(), async (c) => {
     const db = getSqlite();
-    const id = c.req.param("id");
+    const id = c.req.param("companyId") as string;
     const body = await c.req.json();
 
     const existing = db.prepare("SELECT id FROM companies WHERE id = ?").get(id);
@@ -301,7 +360,7 @@ export function companyRoutes() {
       fields: Object.keys(body),
       branding: true,
     });
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "company")));
   });
 
   return app;

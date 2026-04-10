@@ -25,6 +25,7 @@ import {
   handleLiveEventsUpgrade,
   messageLiveEventsSocket,
   openLiveEventsSocket,
+  pongLiveEventsSocket,
 } from "./events/live-events.js";
 import { attachGatewayLiveEventBridge } from "./events/compatibility-translator.js";
 
@@ -76,14 +77,17 @@ async function main() {
     port: config.port,
     hostname: config.host,
     fetch(req, server) {
-      const upgradeResponse = handleLiveEventsUpgrade(req, server);
+      const upgradeResponse = handleLiveEventsUpgrade(req, server, config);
       if (upgradeResponse !== null) return upgradeResponse;
       return app.fetch(req);
     },
     websocket: {
+      idleTimeout: 90,
       open: openLiveEventsSocket,
       message: messageLiveEventsSocket,
       close: closeLiveEventsSocket,
+      pong: pongLiveEventsSocket,
+      sendPings: false,
     },
   });
 

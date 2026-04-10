@@ -5,7 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js";
+import { toJson, enrichRow, httpError, paginate, nowEpoch, requireCompanyAccess } from "../helpers.js";
 import type { AppEnv } from "../types.js";
 
 export function workProductRoutes() {
@@ -13,14 +13,16 @@ export function workProductRoutes() {
 
   // GET /issues/:issueId/work-products — list
   app.get("/issues/:issueId/work-products", (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
-    const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId);
+    const issue = db.prepare("SELECT id, company_id FROM issues WHERE id = ?").get(issueId) as any;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     const rows = db
       .prepare(
@@ -28,12 +30,12 @@ export function workProductRoutes() {
       )
       .all(issueId, limit, offset);
 
-    return c.json({ data: rows.map((r) => toJson(enrichRow(r))) });
+    return c.json(rows.map((r) => toJson(enrichRow(r, "workProduct"))));
   });
 
   // POST /issues/:issueId/work-products — create
   app.post("/issues/:issueId/work-products", async (c) => {
-    const issueId = c.req.param("issueId");
+    const issueId = c.req.param("issueId") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -43,6 +45,9 @@ export function workProductRoutes() {
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    // Top-level issue work-product routes previously skipped company authorization.
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     if (!body.title) {
       return httpError(c, 400, "VALIDATION", "title is required");
@@ -81,12 +86,12 @@ export function workProductRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM work_products WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) }, 201);
+    return c.json(toJson(enrichRow(row, "workProduct")), 201);
   });
 
   // PATCH /work-products/:id — update
   app.patch("/work-products/:id", async (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
@@ -96,6 +101,8 @@ export function workProductRoutes() {
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Work product not found");
     }
+    const accessError = requireCompanyAccess(c, (existing as any).company_id);
+    if (accessError) return accessError;
 
     const allowedFields: Record<string, string> = {
       title: "title",
@@ -105,7 +112,8 @@ export function workProductRoutes() {
       isPrimary: "is_primary",
       summary: "summary",
       externalId: "external_id",
-      healthStatus: "health_status",
+      // healthStatus used to update a non-existent column; the table stores health.
+      healthStatus: "health",
     };
     const jsonFields: Record<string, string> = {
       metadata: "metadata",
@@ -143,23 +151,25 @@ export function workProductRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM work_products WHERE id = ?").get(id);
-    return c.json({ data: toJson(enrichRow(row)) });
+    return c.json(toJson(enrichRow(row, "workProduct")));
   });
 
   // DELETE /work-products/:id — delete
   app.delete("/work-products/:id", (c) => {
-    const id = c.req.param("id");
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
-      .prepare("SELECT id FROM work_products WHERE id = ?")
+      .prepare("SELECT id, company_id FROM work_products WHERE id = ?")
       .get(id);
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Work product not found");
     }
+    const accessError = requireCompanyAccess(c, (existing as any).company_id);
+    if (accessError) return accessError;
 
     db.prepare("DELETE FROM work_products WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   return app;

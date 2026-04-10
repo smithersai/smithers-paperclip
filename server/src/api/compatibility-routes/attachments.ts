@@ -5,7 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, httpError, paginate, nowEpoch } from "../helpers.js";
+import { toJson, httpError, nowEpoch } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
@@ -17,8 +17,8 @@ export function attachmentRoutes() {
 
   // GET / — list attachments for issue
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
 
     const issue = db
@@ -34,13 +34,13 @@ export function attachmentRoutes() {
       )
       .all(issueId, companyId);
 
-    return c.json({ data: rows.map((r) => toJson(r)) });
+    return c.json(rows.map((r) => toJson(r)));
   });
 
   // POST / — create attachment (multipart upload)
   app.post("/", async (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
 
@@ -95,7 +95,6 @@ export function attachmentRoutes() {
 
       return c.json(
         {
-          data: {
             id: attachmentId,
             companyId,
             issueId,
@@ -106,7 +105,6 @@ export function attachmentRoutes() {
             originalFilename: file.name || "unnamed",
             createdAt: now,
           },
-        },
         201
       );
     }
@@ -135,14 +133,14 @@ export function attachmentRoutes() {
         "SELECT a.*, ast.content_type, ast.byte_size, ast.original_filename FROM attachments a LEFT JOIN assets ast ON a.asset_id = ast.id WHERE a.id = ?"
       )
       .get(attachmentId);
-    return c.json({ data: toJson(row) }, 201);
+    return c.json(toJson(row), 201);
   });
 
   // DELETE /:id — delete attachment
   app.delete("/:id", (c) => {
-    const companyId = c.req.param("companyId");
-    const issueId = c.req.param("issueId");
-    const id = c.req.param("id");
+    const companyId = c.req.param("companyId") as string;
+    const issueId = c.req.param("issueId") as string;
+    const id = c.req.param("id") as string;
     const db = getSqlite();
 
     const existing = db
@@ -155,7 +153,7 @@ export function attachmentRoutes() {
     }
 
     db.prepare("DELETE FROM attachments WHERE id = ?").run(id);
-    return c.json({ data: { id, deleted: true } });
+    return c.body(null, 204);
   });
 
   return app;

@@ -388,7 +388,7 @@ function getCreateTableStatements(): string[] {
     `CREATE TABLE IF NOT EXISTS issue_read_states (
       id TEXT PRIMARY KEY,
       issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL,
       read_at INTEGER NOT NULL,
       UNIQUE(issue_id, user_id)
     )`,
@@ -396,7 +396,7 @@ function getCreateTableStatements(): string[] {
     `CREATE TABLE IF NOT EXISTS inbox_archives (
       id TEXT PRIMARY KEY,
       issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL,
       archived_at INTEGER NOT NULL DEFAULT (unixepoch()),
       UNIQUE(issue_id, user_id)
     )`,
@@ -434,6 +434,7 @@ function getCreateTableStatements(): string[] {
       id TEXT PRIMARY KEY,
       company_id TEXT NOT NULL,
       issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+      type TEXT,
       provider TEXT NOT NULL DEFAULT 'paperclip',
       external_id TEXT,
       title TEXT NOT NULL,

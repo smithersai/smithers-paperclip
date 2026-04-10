@@ -43,6 +43,7 @@ import { skillRoutes } from "./compatibility-routes/skills.js";
 import { feedbackRoutes } from "./compatibility-routes/feedback.js";
 import { executionWorkspaceRoutes } from "./compatibility-routes/execution-workspaces.js";
 import { wsEventsRoutes } from "./compatibility-routes/ws-events.js";
+import { uiMissingRoutes } from "./compatibility-routes/ui-missing.js";
 
 export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
@@ -88,6 +89,14 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   // Instance settings
   app.route("/instance", settingsRoutes());
 
+  // Specific top-level agent workflow routes must be registered before the
+  // broad UI compatibility bundle, which also owns /agents/:id/* fallbacks.
+  app.route("/", agentTopLevelRoutes(config));
+
+  // UI compatibility routes that need to be registered before older
+  // parameterized route groups such as /companies/:id and /plugins/:id.
+  app.route("/", uiMissingRoutes());
+
   // Company CRUD (top-level)
   app.route("/companies", companyRoutes());
 
@@ -109,7 +118,6 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   app.route("/companies/:companyId/labels", labelRoutes());
 
   // Routes with full internal paths — mount at root
-  app.route("/", agentTopLevelRoutes(config));
   app.route("/", runRoutes());
   app.route("/", assetRoutes());
   app.route("/", secretRoutes());

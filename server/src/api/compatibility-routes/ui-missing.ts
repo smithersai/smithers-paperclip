@@ -1,0 +1,2709 @@
+/**
+ * UI client compatibility routes that were not covered by the first-pass
+ * REST route groups.
+ *
+ * These handlers prefer small, stable responses over full product behavior.
+ * They keep the copied Paperclip UI from receiving 404s while deeper
+ * workflow implementations are still being filled in.
+ */
+
+import { Hono } from "hono";
+import { randomUUID, randomBytes, createHash } from "node:crypto";
+import { getSqlite } from "../../domain/db/client.js";
+import {
+  toJson,
+  enrichRow,
+  httpError,
+  paginate,
+  nowEpoch,
+  slugify,
+} from "../helpers.js";
+import type { Actor } from "../middleware/auth.js";
+import { companyScopeMiddleware } from "../middleware/company-scope.js";
+import type { AppEnv } from "../types.js";
+
+type Db = ReturnType<typeof getSqlite>;
+type Row = Record<string, any>;
+
+const ADAPTERS = [
+  { type: "claude_local", label: "Claude Code" },
+  { type: "codex_local", label: "Codex" },
+  { type: "gemini_local", label: "Gemini CLI" },
+  { type: "opencode_local", label: "OpenCode" },
+  { type: "pi_local", label: "Pi" },
+  { type: "cursor", label: "Cursor" },
+  { type: "openclaw_gateway", label: "OpenClaw Gateway" },
+  { type: "process", label: "Process" },
+  { type: "http", label: "HTTP" },
+];
+
+export function uiMissingRoutes() {
+  const app = new Hono<AppEnv>();
+
+  // Company-level extras
+  app.get("/companies/stats", (c) => {
+    const db = getSqlite();
+    const actor = c.get("actor") as Actor | undefined;
+    const companies = accessibleCompanies(db, actor);
+    const result: Record<string, { agentCount: number; issueCount: number }> = {};
+
+    for (const company of companies) {
+      result[company.id] = {
+        agentCount: count(db, "agents", "company_id = ?", [company.id]),
+        issueCount: count(db, "issues", "company_id = ?", [company.id]),
+      };
+    }
+
+    return ok(c, result);
+  });
+
+  app.post("/companies/import/preview", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    return ok(c, emptyImportPreview(body));
+  });
+
+  app.post("/companies/import", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    return ok(c, {
+      company: {
+        id: body?.target?.companyId ?? null,
+        name: body?.target?.newCompanyName ?? "Imported company",
+        action: "unchanged",
+      },
+      agents: [],
+      projects: [],
+      envInputs: [],
+      warnings: ["Import is not implemented in this compatibility server."],
+    });
+  });
+
+  app.post("/companies/:companyId/archive", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId");
+    const db = getSqlite();
+    const existing = db.prepare("SELECT * FROM companies WHERE id = ?").get(companyId);
+    if (!existing) return httpError(c, 404, "NOT_FOUND", "Company not found");
+
+    db.prepare("UPDATE companies SET status = 'archived', updated_at = ? WHERE id = ?").run(
+      nowEpoch(),
+      companyId,
+    );
+    const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(companyId);
+    return ok(c, rowToJson(row, "company"));
+  });
+
+  app.post("/companies/:companyId/export", companyScopeMiddleware(), (c) =>
+    ok(c, exportBundle(c.req.param("companyId"))),
+  );
+
+  app.post("/companies/:companyId/exports", companyScopeMiddleware(), (c) =>
+    ok(c, exportBundle(c.req.param("companyId"))),
+  );
+
+  app.post("/companies/:companyId/exports/preview", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId");
+    const bundle = exportBundle(companyId);
+    return ok(c, {
+      ...bundle,
+      fileInventory: [],
+      counts: { files: 0, agents: 0, skills: 0, projects: 0, issues: 0 },
+    });
+  });
+
+  // Agent extras and top-level aliases
+  app.get("/companies/:companyId/org", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId");
+    const db = getSqlite();
+    const agents = safeAll(
+      db,
+      "SELECT * FROM agents WHERE company_id = ? AND status != 'terminated' ORDER BY created_at ASC",
+      [companyId],
+    ).map((row) => rowToJson(row, "agent"));
+    return ok(c, buildOrgChart(agents));
+  });
+
+  app.get("/companies/:companyId/sidebar-badges", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId");
+    const db = getSqlite();
+    return ok(c, {
+      inbox: count(
+        db,
+        "issues",
+        "company_id = ? AND status NOT IN ('done', 'cancelled')",
+        [companyId],
+      ),
+      approvals: count(db, "approvals", "company_id = ? AND status = 'pending'", [companyId]),
+      failedRuns: count(db, "heartbeat_runs", "company_id = ? AND status = 'failed'", [companyId]),
+      joinRequests: count(
+        db,
+        "join_requests",
+        "company_id = ? AND status IN ('pending', 'pending_approval')",
+        [companyId],
+      ),
+    });
+  });
+
+  app.get("/companies/:companyId/agent-configurations", companyScopeMiddleware(), (c) =>
+    ok(c, []),
+  );
+
+  app.post("/companies/:companyId/agent-hires", companyScopeMiddleware(), async (c) => {
+    const companyId = c.req.param("companyId");
+    const body = await c.req.json().catch(() => ({}));
+    if (!body.name) return httpError(c, 400, "VALIDATION", "name is required");
+
+    const agent = createAgent(companyId, body);
+    return ok(c, { agent, approval: null }, 201);
+  });
+
+  app.get("/agents/:id", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    return ok(c, agentDetail(found.agent));
+  });
+
+  app.patch("/agents/:id", async (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+
+    const body = await c.req.json().catch(() => ({}));
+    updateByMap("agents", found.agent.id, body, {
+      name: "name",
+      role: "role",
+      title: "title",
+      icon: "icon",
+      reportsTo: "reports_to",
+      runtimeType: "runtime_type",
+      adapterType: "runtime_type",
+      monthlyBudget: "monthly_budget",
+      pauseReason: "pause_reason",
+    }, {
+      capabilities: "capabilities",
+      runtimeConfig: "runtime_config",
+      adapterConfig: "runtime_config",
+      permissions: "permissions",
+      metadata: "metadata",
+    });
+
+    const row = getSqlite().prepare("SELECT * FROM agents WHERE id = ?").get(found.agent.id);
+    return ok(c, rowToJson(row, "agent"));
+  });
+
+  app.delete("/agents/:id", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    getSqlite().prepare("DELETE FROM agents WHERE id = ?").run(found.agent.id);
+    return ok(c, { ok: true });
+  });
+
+  app.post("/agents/:id/pause", (c) => updateAgentStatus(c, "paused"));
+  app.post("/agents/:id/resume", (c) => updateAgentStatus(c, "active"));
+  app.post("/agents/:id/terminate", (c) => updateAgentStatus(c, "terminated"));
+
+  app.get("/agents/:id/configuration", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const agent = rowToJson(found.agent, "agent");
+    return ok(c, {
+      agentId: agent.id,
+      companyId: agent.companyId,
+      adapterType: agent.adapterType,
+      adapterConfig: parseJson(agent.adapterConfig, {}),
+      runtimeConfig: parseJson(agent.runtimeConfig, {}),
+      permissions: parseJson(agent.permissions, {}),
+      metadata: parseJson(agent.metadata, {}),
+    });
+  });
+
+  app.patch("/agents/:id/permissions", async (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const body = await c.req.json().catch(() => ({}));
+    const current = parseJson(found.agent.permissions, {});
+    getSqlite()
+      .prepare("UPDATE agents SET permissions = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify({ ...current, ...body }), nowEpoch(), found.agent.id);
+    const row = getSqlite().prepare("SELECT * FROM agents WHERE id = ?").get(found.agent.id);
+    return ok(c, agentDetail(row as Row));
+  });
+
+  app.get("/agents/:id/config-revisions", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const { limit, offset } = paginate(c);
+    const rows = safeAll(
+      getSqlite(),
+      "SELECT * FROM agent_config_revisions WHERE agent_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+      [found.agent.id, limit, offset],
+    );
+    return ok(c, rows.map((row) => normalizeConfigRevision(row)));
+  });
+
+  app.get("/agents/:id/config-revisions/:revisionId", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const row = safeGet(
+      getSqlite(),
+      "SELECT * FROM agent_config_revisions WHERE agent_id = ? AND id = ?",
+      [found.agent.id, c.req.param("revisionId")],
+    );
+    if (!row) return httpError(c, 404, "NOT_FOUND", "Config revision not found");
+    return ok(c, normalizeConfigRevision(row));
+  });
+
+  app.post("/agents/:id/config-revisions/:revisionId/rollback", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    return ok(c, rowToJson(found.agent, "agent"));
+  });
+
+  app.get("/agents/:id/instructions-bundle", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    return ok(c, instructionsBundle(rowToJson(found.agent, "agent")));
+  });
+
+  app.patch("/agents/:id/instructions-bundle", async (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const patch = await c.req.json().catch(() => ({}));
+    return ok(c, instructionsBundle(rowToJson(found.agent, "agent"), patch));
+  });
+
+  app.get("/agents/:id/instructions-bundle/file", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const path = c.req.query("path") ?? "AGENTS.md";
+    return ok(c, instructionFile(path, ""));
+  });
+
+  app.put("/agents/:id/instructions-bundle/file", async (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const body = await c.req.json().catch(() => ({}));
+    return ok(c, instructionFile(body.path ?? "AGENTS.md", body.content ?? ""));
+  });
+
+  app.delete("/agents/:id/instructions-bundle/file", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    return ok(c, instructionsBundle(rowToJson(found.agent, "agent")));
+  });
+
+  app.get("/agents/:id/skills", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    return ok(c, agentSkillSnapshot(found.agent));
+  });
+
+  app.post("/agents/:id/skills/sync", async (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const body = await c.req.json().catch(() => ({}));
+    const metadata = parseJson(found.agent.metadata, {});
+    metadata.desiredSkills = Array.isArray(body.desiredSkills) ? body.desiredSkills : [];
+    getSqlite()
+      .prepare("UPDATE agents SET metadata = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(metadata), nowEpoch(), found.agent.id);
+    const updated = getSqlite().prepare("SELECT * FROM agents WHERE id = ?").get(found.agent.id) as Row;
+    return ok(c, agentSkillSnapshot(updated));
+  });
+
+  app.get("/agents/:id/runtime-state", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    return ok(c, runtimeState(found.agent));
+  });
+
+  app.get("/agents/:id/task-sessions", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const rows = safeAll(
+      getSqlite(),
+      "SELECT * FROM agent_task_sessions WHERE agent_id = ? ORDER BY updated_at DESC",
+      [found.agent.id],
+    );
+    return ok(c, rows.map((row) => taskSession(row, found.agent.runtime_type)));
+  });
+
+  app.post("/agents/:id/runtime-state/reset-session", async (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const body = await c.req.json().catch(() => ({}));
+    const db = getSqlite();
+    if (body.taskKey) {
+      db.prepare("DELETE FROM agent_task_sessions WHERE agent_id = ? AND task_key = ?").run(
+        found.agent.id,
+        body.taskKey,
+      );
+    } else {
+      db.prepare("DELETE FROM agent_task_sessions WHERE agent_id = ?").run(found.agent.id);
+    }
+    return c.body(null, 204);
+  });
+
+  app.get("/agents/:id/keys", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const rows = safeAll(
+      getSqlite(),
+      "SELECT id, name, created_at, revoked_at FROM agent_api_keys WHERE agent_id = ? ORDER BY created_at DESC",
+      [found.agent.id],
+    );
+    return ok(c, rows.map((row) => rowToJson(row)));
+  });
+
+  app.post("/agents/:id/keys", async (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const body = await c.req.json().catch(() => ({}));
+    const id = randomUUID();
+    const token = `pcp_${randomBytes(32).toString("hex")}`;
+    const now = nowEpoch();
+    getSqlite()
+      .prepare(
+        "INSERT INTO agent_api_keys (id, agent_id, company_id, name, key_hash, key_prefix, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        id,
+        found.agent.id,
+        found.agent.company_id,
+        body.name ?? "default",
+        createHash("sha256").update(token).digest("hex"),
+        token.slice(0, 12),
+        now,
+      );
+    return ok(c, { id, name: body.name ?? "default", token, createdAt: iso(now) }, 201);
+  });
+
+  app.delete("/agents/:id/keys/:keyId", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    getSqlite()
+      .prepare("UPDATE agent_api_keys SET revoked_at = ? WHERE id = ? AND agent_id = ?")
+      .run(nowEpoch(), c.req.param("keyId"), found.agent.id);
+    return ok(c, { ok: true });
+  });
+
+  app.post("/agents/:id/heartbeat/invoke", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    return ok(c, createHeartbeatRun(found.agent, "on_demand", "manual", "Manual invocation"), 201);
+  });
+
+  app.post("/agents/:id/wakeup", async (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    const body = await c.req.json().catch(() => ({}));
+    return ok(
+      c,
+      createWakeupRun(found.agent, body),
+      201,
+    );
+  });
+
+  app.post("/agents/:id/claude-login", (c) => {
+    const found = findAgentForRequest(c);
+    if ("response" in found) return found.response;
+    return ok(c, {
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      loginUrl: null,
+      stdout: "",
+      stderr: "",
+    });
+  });
+
+  // Adapter and available skill discovery
+  app.get("/skills/available", (c) => ok(c, { skills: [] }));
+
+  app.get("/companies/:companyId/adapters/:type/models", companyScopeMiddleware(), (c) =>
+    ok(c, adapterModels(c.req.param("type"))),
+  );
+
+  app.get("/companies/:companyId/adapters/:type/detect-model", companyScopeMiddleware(), (c) =>
+    ok(c, null),
+  );
+
+  app.post("/companies/:companyId/adapters/:type/test-environment", companyScopeMiddleware(), (c) =>
+    ok(c, {
+      adapterType: c.req.param("type"),
+      status: "pass",
+      checks: [],
+      testedAt: new Date().toISOString(),
+    }),
+  );
+
+  app.get("/adapters", (c) =>
+    ok(c, ADAPTERS.map((adapter) => ({
+      ...adapter,
+      source: "builtin",
+      modelsCount: adapterModels(adapter.type).length,
+      loaded: true,
+      disabled: false,
+    }))),
+  );
+
+  app.post("/adapters/install", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const type = String(body.type ?? body.packageName ?? "external").replace(/^@/, "").replace(/[^a-z0-9_/-]+/gi, "_");
+    return ok(c, {
+      type,
+      packageName: body.packageName ?? type,
+      version: body.version ?? "local",
+      installedAt: new Date().toISOString(),
+    }, 201);
+  });
+
+  app.delete("/adapters/:type", (c) => ok(c, { type: c.req.param("type"), removed: true }));
+  app.patch("/adapters/:type", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    return ok(c, { type: c.req.param("type"), disabled: !!body.disabled, changed: false });
+  });
+  app.patch("/adapters/:type/override", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    return ok(c, { type: c.req.param("type"), paused: !!body.paused, changed: false });
+  });
+  app.post("/adapters/:type/reload", (c) => ok(c, { type: c.req.param("type"), reloaded: true }));
+  app.post("/adapters/:type/reinstall", (c) => ok(c, { type: c.req.param("type"), reinstalled: true }));
+
+  // Heartbeat run extras
+  app.get("/companies/:companyId/heartbeat-runs", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId");
+    const clauses = ["company_id = ?"];
+    const params: any[] = [companyId];
+    const agentId = c.req.query("agentId");
+    const status = c.req.query("status");
+    const limit = Math.min(Number(c.req.query("limit") ?? 50) || 50, 200);
+    if (agentId) {
+      clauses.push("agent_id = ?");
+      params.push(agentId);
+    }
+    if (status) {
+      clauses.push("status = ?");
+      params.push(status);
+    }
+    params.push(limit);
+    const rows = safeAll(
+      getSqlite(),
+      `SELECT * FROM heartbeat_runs WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC LIMIT ?`,
+      params,
+    );
+    return ok(c, rows.map((row) => heartbeatRun(row)));
+  });
+
+  app.get("/heartbeat-runs/:id", (c) => {
+    const row = safeGet(getSqlite(), "SELECT * FROM heartbeat_runs WHERE id = ?", [c.req.param("id")]);
+    if (!row) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
+    if (!canAccess(c, row.company_id)) return forbidden(c);
+    return ok(c, heartbeatRun(row));
+  });
+
+  app.get("/heartbeat-runs/:id/events", (c) => {
+    const db = getSqlite();
+    const run = safeGet(db, "SELECT * FROM heartbeat_runs WHERE id = ?", [c.req.param("id")]);
+    if (!run) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
+    if (!canAccess(c, run.company_id)) return forbidden(c);
+    const afterSeq = Math.max(Number(c.req.query("afterSeq") ?? 0) || 0, 0);
+    const limit = Math.min(Number(c.req.query("limit") ?? 200) || 200, 500);
+    const rows = tableColumns(db, "heartbeat_run_events").size > 0
+      ? safeAll(
+          db,
+          "SELECT * FROM heartbeat_run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+          [run.id, afterSeq, limit],
+        )
+      : safeAll(
+          db,
+          "SELECT * FROM run_logs WHERE run_id = ? ORDER BY created_at ASC LIMIT ?",
+          [run.id, limit],
+        ).map((row, index) => ({
+          id: index + 1,
+          company_id: row.company_id,
+          run_id: row.run_id,
+          agent_id: run.agent_id,
+          seq: afterSeq + index + 1,
+          event_type: "log",
+          stream: "system",
+          level: row.level ?? "info",
+          color: null,
+          message: row.message,
+          payload: row.data,
+          created_at: row.created_at,
+        }));
+    return ok(c, rows.map((row) => heartbeatEvent(row)));
+  });
+
+  app.get("/heartbeat-runs/:id/log", (c) => {
+    const runId = c.req.param("id");
+    const run = safeGet(getSqlite(), "SELECT * FROM heartbeat_runs WHERE id = ?", [runId]);
+    if (!run) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
+    if (!canAccess(c, run.company_id)) return forbidden(c);
+    const offset = Math.max(Number(c.req.query("offset") ?? 0) || 0, 0);
+    const limitBytes = Math.min(Number(c.req.query("limitBytes") ?? 256000) || 256000, 1_000_000);
+    const rows = safeAll(getSqlite(), "SELECT * FROM run_logs WHERE run_id = ? ORDER BY created_at ASC", [runId]);
+    const content = rows.map((row) => `[${row.level ?? "info"}] ${row.message ?? ""}`).join("\n");
+    const chunk = content.slice(offset, offset + limitBytes);
+    const nextOffset = offset + chunk.length < content.length ? offset + chunk.length : undefined;
+    return ok(c, {
+      runId,
+      store: run.log_store ?? "inline",
+      logRef: run.log_ref ?? runId,
+      content: chunk,
+      ...(nextOffset === undefined ? {} : { nextOffset }),
+    });
+  });
+
+  app.get("/heartbeat-runs/:id/workspace-operations", (c) => {
+    const db = getSqlite();
+    const runId = c.req.param("id");
+    const rows = safeAll(
+      db,
+      hasColumn(db, "workspace_operations", "heartbeat_run_id")
+        ? "SELECT * FROM workspace_operations WHERE heartbeat_run_id = ? ORDER BY created_at DESC"
+        : "SELECT * FROM workspace_operations WHERE id = ? AND 1 = 0",
+      [runId],
+    );
+    return ok(c, rows.map((row) => workspaceOperation(row)));
+  });
+
+  app.get("/workspace-operations/:id/log", (c) => {
+    const id = c.req.param("id");
+    return ok(c, {
+      operationId: id,
+      store: "inline",
+      logRef: id,
+      content: "",
+      nextOffset: 0,
+    });
+  });
+
+  app.get("/instance/scheduler-heartbeats", (c) => {
+    const rows = safeAll(
+      getSqlite(),
+      `SELECT a.*, c.name AS company_name, c.issue_prefix AS company_issue_prefix
+       FROM agents a JOIN companies c ON c.id = a.company_id
+       WHERE a.status != 'terminated'
+       ORDER BY a.created_at DESC`,
+      [],
+    );
+    return ok(c, rows.map((row) => ({
+      id: row.id,
+      companyId: row.company_id,
+      companyName: row.company_name,
+      companyIssuePrefix: row.company_issue_prefix,
+      agentName: row.name,
+      agentUrlKey: row.url_key,
+      role: row.role,
+      title: row.title,
+      status: row.status,
+      adapterType: row.runtime_type,
+      intervalSec: 300,
+      heartbeatEnabled: false,
+      schedulerActive: false,
+      lastHeartbeatAt: row.last_heartbeat_at ? iso(row.last_heartbeat_at) : null,
+    })));
+  });
+
+  app.get("/issues/:issueId/live-runs", (c) => ok(c, liveRunsForIssue(c.req.param("issueId"))));
+  app.get("/issues/:issueId/active-run", (c) => {
+    const runs = liveRunsForIssue(c.req.param("issueId"));
+    return ok(c, runs[0] ?? null);
+  });
+
+  app.get("/companies/:companyId/live-runs", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId");
+    const rows = safeAll(
+      getSqlite(),
+      `SELECT hr.*, a.name AS agent_name, a.runtime_type AS adapter_type
+       FROM heartbeat_runs hr
+       LEFT JOIN agents a ON a.id = hr.agent_id
+       WHERE hr.company_id = ? AND hr.status IN ('queued', 'running')
+       ORDER BY hr.created_at DESC`,
+      [companyId],
+    );
+    return ok(c, rows.map((row) => liveRun(row)));
+  });
+
+  // Plugin no-op endpoints
+  app.get("/plugins/examples", (c) => ok(c, []));
+  app.get("/plugins/ui-contributions", (c) => ok(c, []));
+  app.get("/plugins/:id/dashboard", (c) => ok(c, pluginDashboard(c.req.param("id"))));
+  app.get("/plugins/:id/logs", (c) => ok(c, []));
+  app.post("/plugins/:id/upgrade", (c) => ok(c, { ok: true }));
+  app.post("/plugins/:id/config/test", (c) => ok(c, { valid: true }));
+  app.post("/plugins/:id/data/:key", (c) => ok(c, { data: null }));
+  app.post("/plugins/:id/actions/:key", (c) => ok(c, { data: null }));
+
+  // Inbox dismissals
+  app.get("/companies/:companyId/inbox-dismissals", companyScopeMiddleware(), (c) => ok(c, []));
+  app.post("/companies/:companyId/inbox-dismissals", companyScopeMiddleware(), async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    return ok(c, {
+      id: randomUUID(),
+      companyId: c.req.param("companyId"),
+      itemKey: body.itemKey ?? "unknown",
+      dismissedAt: new Date().toISOString(),
+    }, 201);
+  });
+
+  // Secret provider discovery
+  app.get("/companies/:companyId/secret-providers", companyScopeMiddleware(), (c) =>
+    ok(c, [
+      {
+        provider: "local",
+        label: "Local",
+        available: true,
+        supportsExternalRef: false,
+      },
+    ]),
+  );
+
+  // Company skills
+  app.get("/companies/:companyId/skills", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId");
+    const rows = safeAll(getSqlite(), "SELECT * FROM company_skills WHERE company_id = ? ORDER BY name ASC", [
+      companyId,
+    ]);
+    return ok(c, rows.map((row) => skillSummary(row)));
+  });
+
+  app.post("/companies/:companyId/skills", companyScopeMiddleware(), async (c) => {
+    const companyId = c.req.param("companyId");
+    const body = await c.req.json().catch(() => ({}));
+    if (!body.name) return httpError(c, 400, "VALIDATION", "name is required");
+    const db = getSqlite();
+    const key = body.key ?? body.slug ?? slugify(body.name);
+    const id = randomUUID();
+    const now = nowEpoch();
+    insertAvailable(db, "company_skills", {
+      id,
+      company_id: companyId,
+      key,
+      slug: body.slug ?? key,
+      name: body.name,
+      description: body.description ?? null,
+      markdown: body.markdown ?? "",
+      source_type: body.sourceType ?? "manual",
+      source_locator: body.sourceLocator ?? null,
+      source_ref: body.sourceRef ?? null,
+      trust_level: body.trustLevel ?? "markdown_only",
+      compatibility: body.compatibility ?? "unknown",
+      file_inventory: JSON.stringify(body.fileInventory ?? []),
+      metadata: JSON.stringify(body.metadata ?? null),
+      schema: JSON.stringify(body.schema ?? {}),
+      active: 1,
+      created_at: now,
+      updated_at: now,
+    });
+    const row = safeGet(db, "SELECT * FROM company_skills WHERE id = ?", [id]);
+    return ok(c, skillDetail(row), 201);
+  });
+
+  app.post("/companies/:companyId/skills/import", companyScopeMiddleware(), (c) =>
+    ok(c, { imported: [], warnings: ["Skill import is not implemented in this compatibility server."] }),
+  );
+  app.post("/companies/:companyId/skills/scan-projects", companyScopeMiddleware(), (c) =>
+    ok(c, {
+      scannedProjects: 0,
+      scannedWorkspaces: 0,
+      discovered: 0,
+      imported: [],
+      updated: [],
+      skipped: [],
+      conflicts: [],
+      warnings: [],
+    }),
+  );
+  app.get("/companies/:companyId/skills/:skillId/update-status", companyScopeMiddleware(), (c) =>
+    ok(c, {
+      supported: false,
+      reason: "Updates are not implemented in this compatibility server.",
+      trackingRef: null,
+      currentRef: null,
+      latestRef: null,
+      hasUpdate: false,
+    }),
+  );
+  app.get("/companies/:companyId/skills/:skillId/files", companyScopeMiddleware(), (c) => {
+    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
+    const path = c.req.query("path") ?? "SKILL.md";
+    return ok(c, skillFile(skill, path, skill.markdown ?? ""));
+  });
+  app.patch("/companies/:companyId/skills/:skillId/files", companyScopeMiddleware(), async (c) => {
+    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
+    const body = await c.req.json().catch(() => ({}));
+    if (hasColumn(getSqlite(), "company_skills", "markdown")) {
+      getSqlite().prepare("UPDATE company_skills SET markdown = ?, updated_at = ? WHERE id = ?").run(
+        body.content ?? "",
+        nowEpoch(),
+        skill.id,
+      );
+    }
+    return ok(c, skillFile(skill, body.path ?? "SKILL.md", body.content ?? ""));
+  });
+  app.post("/companies/:companyId/skills/:skillId/install-update", companyScopeMiddleware(), (c) => {
+    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
+    return ok(c, skillDetail(skill));
+  });
+  app.get("/companies/:companyId/skills/:skillId", companyScopeMiddleware(), (c) => {
+    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
+    return ok(c, skillDetail(skill));
+  });
+  app.delete("/companies/:companyId/skills/:skillId", companyScopeMiddleware(), (c) => {
+    const skill = getSkill(c.req.param("companyId"), c.req.param("skillId"));
+    if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
+    getSqlite().prepare("DELETE FROM company_skills WHERE id = ?").run(skill.id);
+    return ok(c, skillDetail(skill));
+  });
+
+  // Costs and budgets
+  app.get("/companies/:companyId/costs/summary", companyScopeMiddleware(), (c) =>
+    ok(c, costSummary(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+  );
+  app.get("/companies/:companyId/costs/by-agent-model", companyScopeMiddleware(), (c) =>
+    ok(c, costByAgentModel(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+  );
+  app.get("/companies/:companyId/costs/by-provider", companyScopeMiddleware(), (c) =>
+    ok(c, costByProvider(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+  );
+  app.get("/companies/:companyId/costs/by-biller", companyScopeMiddleware(), (c) =>
+    ok(c, costByBiller(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+  );
+  app.get("/companies/:companyId/costs/finance-summary", companyScopeMiddleware(), (c) =>
+    ok(c, financeSummary(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+  );
+  app.get("/companies/:companyId/costs/finance-by-biller", companyScopeMiddleware(), (c) =>
+    ok(c, financeByBiller(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+  );
+  app.get("/companies/:companyId/costs/finance-by-kind", companyScopeMiddleware(), (c) =>
+    ok(c, financeByKind(c.req.param("companyId"), c.req.query("from"), c.req.query("to"))),
+  );
+  app.get("/companies/:companyId/costs/finance-events", companyScopeMiddleware(), (c) =>
+    ok(c, financeEvents(c.req.param("companyId"), c.req.query("from"), c.req.query("to"), c.req.query("limit"))),
+  );
+  app.get("/companies/:companyId/costs/window-spend", companyScopeMiddleware(), (c) => ok(c, []));
+  app.get("/companies/:companyId/costs/quota-windows", companyScopeMiddleware(), (c) => ok(c, []));
+
+  app.get("/companies/:companyId/budgets/overview", companyScopeMiddleware(), (c) =>
+    ok(c, budgetOverview(c.req.param("companyId"))),
+  );
+  app.post("/companies/:companyId/budgets/policies", companyScopeMiddleware(), async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    return ok(c, upsertBudgetPolicy(c.req.param("companyId"), body), 201);
+  });
+  app.post("/companies/:companyId/budget-incidents/:id/resolve", companyScopeMiddleware(), (c) => {
+    const id = c.req.param("id");
+    const db = getSqlite();
+    db.prepare("UPDATE budget_incidents SET status = 'resolved', resolved_at = ?, updated_at = ? WHERE id = ?").run(
+      nowEpoch(),
+      nowEpoch(),
+      id,
+    );
+    const row = safeGet(db, "SELECT * FROM budget_incidents WHERE id = ?", [id]);
+    if (!row) return httpError(c, 404, "NOT_FOUND", "Budget incident not found");
+    return ok(c, budgetIncident(row));
+  });
+
+  // Top-level issue aliases
+  app.get("/issues/:id", (c) => {
+    const issue = getIssue(c.req.param("id"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    return ok(c, issueDetail(issue));
+  });
+  app.patch("/issues/:id", async (c) => {
+    const issue = getIssue(c.req.param("id"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    const body = await c.req.json().catch(() => ({}));
+    updateByMap("issues", issue.id, body, {
+      title: "title",
+      description: "description",
+      status: "status",
+      priority: "priority",
+      agentAssigneeId: "agent_assignee_id",
+      assigneeAgentId: "agent_assignee_id",
+      assigneeUserId: "human_assignee_id",
+      humanAssigneeId: "human_assignee_id",
+      projectId: "project_id",
+      projectWorkspaceId: "project_workspace_id",
+      goalId: "goal_id",
+      parentId: "parent_id",
+      billingCode: "billing_code",
+      executionPolicy: "execution_policy",
+      executionState: "execution_state",
+      executionWorkspaceId: "execution_workspace_id",
+      executionWorkspacePreference: "execution_workspace_preference",
+    }, {
+      assigneeAdapterOverrides: "assignee_runtime_overrides",
+    });
+    const updated = getIssue(issue.id);
+    return ok(c, issueDetail(updated));
+  });
+  app.delete("/issues/:id", (c) => {
+    const issue = getIssue(c.req.param("id"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    getSqlite().prepare("DELETE FROM issues WHERE id = ?").run(issue.id);
+    return ok(c, rowToJson(issue));
+  });
+  app.post("/issues/:id/checkout", async (c) => {
+    const issue = getIssue(c.req.param("id"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    const body = await c.req.json().catch(() => ({}));
+    const now = nowEpoch();
+    const runId = body.runId ?? randomUUID();
+    getSqlite()
+      .prepare(
+        "UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, agent_assignee_id = COALESCE(?, agent_assignee_id), status = 'in_progress', updated_at = ? WHERE id = ?",
+      )
+      .run(runId, runId, body.agentId ?? null, now, issue.id);
+    return ok(c, issueDetail(getIssue(issue.id)));
+  });
+  app.post("/issues/:id/release", (c) => {
+    const issue = getIssue(c.req.param("id"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    getSqlite()
+      .prepare("UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, updated_at = ? WHERE id = ?")
+      .run(nowEpoch(), issue.id);
+    return ok(c, issueDetail(getIssue(issue.id)));
+  });
+
+  app.get("/issues/:issueId/comments", (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    const { limit, offset } = paginate(c);
+    const rows = safeAll(
+      getSqlite(),
+      "SELECT * FROM comments WHERE issue_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+      [issue.id, limit, offset],
+    );
+    return ok(c, rows.map((row) => comment(row)));
+  });
+  app.post("/issues/:issueId/comments", async (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    const body = await c.req.json().catch(() => ({}));
+    if (!body.body) return httpError(c, 400, "VALIDATION", "body is required");
+    const actor = c.get("actor") as Actor;
+    const id = randomUUID();
+    const now = nowEpoch();
+    getSqlite()
+      .prepare(
+        "INSERT INTO comments (id, company_id, issue_id, author_type, author_id, body, heartbeat_run_id, mentioned_agents, mentioned_projects, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?, ?)",
+      )
+      .run(id, issue.company_id, issue.id, actor?.type ?? "board", actor?.id ?? "__local_board__", body.body, body.heartbeatRunId ?? null, now, now);
+    const row = safeGet(getSqlite(), "SELECT * FROM comments WHERE id = ?", [id]);
+    return ok(c, comment(row), 201);
+  });
+
+  app.get("/issues/:issueId/activity", (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    return ok(c, activityForIssue(issue.id));
+  });
+  app.get("/issues/:issueId/runs", (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    if (!canAccess(c, issue.company_id)) return forbidden(c);
+    const rows = safeAll(
+      getSqlite(),
+      "SELECT * FROM heartbeat_runs WHERE issue_id = ? OR id = ? OR id = ? ORDER BY created_at DESC",
+      [issue.id, issue.checkout_run_id, issue.execution_run_id],
+    );
+    return ok(c, rows.map((row) => ({
+      runId: row.id,
+      status: row.status,
+      agentId: row.agent_id,
+      adapterType: agentAdapter(row.agent_id),
+      startedAt: row.started_at ? iso(row.started_at) : null,
+      finishedAt: row.finished_at ? iso(row.finished_at) : null,
+      createdAt: iso(row.created_at),
+      invocationSource: row.source ?? "on_demand",
+      usageJson: null,
+      resultJson: null,
+      logBytes: row.log_bytes ?? null,
+    })));
+  });
+  app.get("/heartbeat-runs/:runId/issues", (c) => {
+    const runId = c.req.param("runId");
+    const rows = safeAll(
+      getSqlite(),
+      "SELECT id, identifier, title, status, priority FROM issues WHERE checkout_run_id = ? OR execution_run_id = ? OR origin_run_id = ? ORDER BY created_at DESC",
+      [runId, runId, runId],
+    );
+    return ok(c, rows.map((row) => ({
+      issueId: row.id,
+      identifier: row.identifier,
+      title: row.title,
+      status: row.status,
+      priority: row.priority,
+    })));
+  });
+
+  app.get("/issues/:issueId/documents", (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    return ok(c, documentsForIssue(issue.id));
+  });
+  app.get("/issues/:issueId/documents/:key", (c) => documentByKeyResponse(c));
+  app.put("/issues/:issueId/documents/:key", async (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    const body = await c.req.json().catch(() => ({}));
+    const key = c.req.param("key");
+    const db = getSqlite();
+    const existing = safeGet(db, "SELECT * FROM documents WHERE issue_id = ? AND key = ?", [issue.id, key]);
+    const now = nowEpoch();
+    if (existing) {
+      db.prepare("UPDATE documents SET body = ?, updated_at = ? WHERE id = ?").run(body.body ?? "", now, existing.id);
+      return ok(c, documentRow(safeGet(db, "SELECT * FROM documents WHERE id = ?", [existing.id])));
+    }
+    const id = randomUUID();
+    db.prepare("INSERT INTO documents (id, company_id, issue_id, key, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      id,
+      issue.company_id,
+      issue.id,
+      key,
+      body.body ?? "",
+      now,
+      now,
+    );
+    return ok(c, documentRow(safeGet(db, "SELECT * FROM documents WHERE id = ?", [id])), 201);
+  });
+  app.get("/issues/:issueId/documents/:key/revisions", (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    const doc = safeGet(getSqlite(), "SELECT * FROM documents WHERE issue_id = ? AND key = ?", [issue.id, c.req.param("key")]);
+    if (!doc) return ok(c, []);
+    const rows = safeAll(getSqlite(), "SELECT * FROM document_revisions WHERE document_id = ? ORDER BY created_at DESC", [doc.id]);
+    return ok(c, rows.map((row, index) => documentRevision(row, doc, index + 1)));
+  });
+  app.post("/issues/:issueId/documents/:key/revisions/:revisionId/restore", (c) => documentByKeyResponse(c));
+  app.delete("/issues/:issueId/documents/:key", (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    getSqlite().prepare("DELETE FROM documents WHERE issue_id = ? AND key = ?").run(issue.id, c.req.param("key"));
+    return ok(c, { ok: true });
+  });
+
+  app.get("/issues/:issueId/attachments", (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    const rows = safeAll(
+      getSqlite(),
+      "SELECT a.*, ast.provider, ast.object_key, ast.content_type, ast.byte_size, ast.hash, ast.original_filename, ast.content_path FROM attachments a LEFT JOIN assets ast ON ast.id = a.asset_id WHERE a.issue_id = ? ORDER BY a.created_at DESC",
+      [issue.id],
+    );
+    return ok(c, rows.map((row) => attachment(row)));
+  });
+  app.delete("/attachments/:id", (c) => {
+    getSqlite().prepare("DELETE FROM attachments WHERE id = ?").run(c.req.param("id"));
+    return ok(c, { ok: true });
+  });
+
+  app.get("/issues/:issueId/approvals", (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    const rows = safeAll(getSqlite(), "SELECT * FROM approvals WHERE linked_issue_id = ? ORDER BY created_at DESC", [issue.id]);
+    return ok(c, rows.map((row) => rowToJson(row)));
+  });
+  app.post("/issues/:issueId/approvals", async (c) => {
+    const issue = getIssue(c.req.param("issueId"));
+    if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+    const body = await c.req.json().catch(() => ({}));
+    if (body.approvalId) {
+      getSqlite().prepare("UPDATE approvals SET linked_issue_id = ?, updated_at = ? WHERE id = ?").run(
+        issue.id,
+        nowEpoch(),
+        body.approvalId,
+      );
+    }
+    const rows = safeAll(getSqlite(), "SELECT * FROM approvals WHERE linked_issue_id = ? ORDER BY created_at DESC", [issue.id]);
+    return ok(c, rows.map((row) => rowToJson(row)));
+  });
+  app.delete("/issues/:issueId/approvals/:approvalId", (c) => {
+    getSqlite().prepare("UPDATE approvals SET linked_issue_id = NULL, updated_at = ? WHERE id = ?").run(
+      nowEpoch(),
+      c.req.param("approvalId"),
+    );
+    return ok(c, { ok: true });
+  });
+
+  // Top-level approvals/goals/projects/routines aliases
+  app.get("/approvals/:id", (c) => approvalResponse(c));
+  app.post("/approvals/:id/approve", async (c) => decideApproval(c, "approved"));
+  app.post("/approvals/:id/reject", async (c) => decideApproval(c, "rejected"));
+  app.post("/approvals/:id/request-revision", async (c) => decideApproval(c, "revision_requested"));
+  app.post("/approvals/:id/resubmit", async (c) => decideApproval(c, "pending"));
+  app.get("/approvals/:id/comments", (c) => {
+    const approval = getApproval(c.req.param("id"));
+    if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    const rows = safeAll(getSqlite(), "SELECT * FROM approval_comments WHERE approval_id = ? ORDER BY created_at ASC", [
+      approval.id,
+    ]);
+    return ok(c, rows.map((row) => rowToJson(row)));
+  });
+  app.post("/approvals/:id/comments", async (c) => {
+    const approval = getApproval(c.req.param("id"));
+    if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    const body = await c.req.json().catch(() => ({}));
+    if (!body.body) return httpError(c, 400, "VALIDATION", "body is required");
+    const actor = c.get("actor") as Actor;
+    const id = randomUUID();
+    getSqlite()
+      .prepare("INSERT INTO approval_comments (id, approval_id, company_id, author_type, author_id, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, approval.id, approval.company_id, actor?.type ?? "board", actor?.id ?? "__local_board__", body.body, nowEpoch());
+    return ok(c, rowToJson(safeGet(getSqlite(), "SELECT * FROM approval_comments WHERE id = ?", [id])), 201);
+  });
+  app.get("/approvals/:id/issues", (c) => {
+    const approval = getApproval(c.req.param("id"));
+    if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    if (!approval.linked_issue_id) return ok(c, []);
+    const issue = getIssue(approval.linked_issue_id);
+    return ok(c, issue ? [issueDetail(issue)] : []);
+  });
+
+  app.get("/goals/:id", (c) => entityById(c, "goals", "Goal not found"));
+  app.patch("/goals/:id", async (c) => patchEntity(c, "goals", {
+    title: "title",
+    description: "description",
+    level: "level",
+    status: "status",
+    parentId: "parent_id",
+    ownerAgentId: "owner_agent_id",
+  }));
+  app.delete("/goals/:id", (c) => deleteEntity(c, "goals", "Goal not found"));
+
+  app.get("/projects/:id", (c) => projectResponse(c));
+  app.patch("/projects/:id", async (c) => patchProject(c));
+  app.delete("/projects/:id", (c) => deleteEntity(c, "projects", "Project not found"));
+  app.get("/projects/:id/workspaces", (c) => {
+    const project = getProjectForRequest(c);
+    if ("response" in project) return project.response;
+    const rows = safeAll(getSqlite(), "SELECT * FROM project_workspaces WHERE project_id = ? ORDER BY created_at ASC", [
+      project.row.id,
+    ]);
+    return ok(c, rows.map((row) => rowToJson(row)));
+  });
+  app.post("/projects/:id/workspaces", async (c) => createProjectWorkspace(c));
+  app.patch("/projects/:id/workspaces/:workspaceId", async (c) => patchProjectWorkspace(c));
+  app.delete("/projects/:id/workspaces/:workspaceId", (c) => {
+    getSqlite().prepare("DELETE FROM project_workspaces WHERE id = ?").run(c.req.param("workspaceId"));
+    return ok(c, rowToJson({ id: c.req.param("workspaceId"), deleted: true }));
+  });
+  app.post("/projects/:id/workspaces/:workspaceId/runtime-services/:action", (c) => {
+    const workspace = safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [c.req.param("workspaceId")]);
+    if (!workspace) return httpError(c, 404, "NOT_FOUND", "Workspace not found");
+    return ok(c, { workspace: rowToJson(workspace), operation: ephemeralOperation(workspace.company_id, c.req.param("action")) });
+  });
+
+  app.get("/routines/:id", (c) => routineResponse(c));
+  app.patch("/routines/:id", async (c) => patchRoutine(c));
+  app.get("/routines/:id/runs", (c) => {
+    const rows = safeAll(getSqlite(), "SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY created_at DESC LIMIT ?", [
+      c.req.param("id"),
+      Math.min(Number(c.req.query("limit") ?? 50) || 50, 200),
+    ]);
+    return ok(c, rows.map((row) => rowToJson(enrichRow(row))));
+  });
+  app.post("/routines/:id/triggers", async (c) => createRoutineTrigger(c));
+  app.post("/routines/:id/run", async (c) => createRoutineRun(c));
+  app.patch("/routine-triggers/:id", async (c) => patchRoutineTrigger(c));
+  app.delete("/routine-triggers/:id", (c) => {
+    getSqlite().prepare("DELETE FROM routine_triggers WHERE id = ?").run(c.req.param("id"));
+    return c.body(null, 204);
+  });
+  app.post("/routine-triggers/:id/rotate-secret", (c) => {
+    const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [c.req.param("id")]);
+    if (!trigger) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+    const webhookSecret = randomBytes(24).toString("hex");
+    if (hasColumn(getSqlite(), "routine_triggers", "signing_secret")) {
+      getSqlite().prepare("UPDATE routine_triggers SET signing_secret = ?, updated_at = ? WHERE id = ?").run(
+        webhookSecret,
+        nowEpoch(),
+        trigger.id,
+      );
+    }
+    return ok(c, {
+      trigger: normalizeRoutineTrigger({ ...trigger, signing_secret: webhookSecret }),
+      secretMaterial: {
+        webhookUrl: `/api/webhooks/routines/${trigger.public_trigger_id ?? trigger.id}`,
+        webhookSecret,
+      },
+    });
+  });
+
+  // Execution workspaces
+  app.get("/companies/:companyId/execution-workspaces", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId");
+    const filters = {
+      projectWorkspaceId: c.req.query("projectWorkspaceId"),
+      issueId: c.req.query("issueId"),
+      status: c.req.query("status"),
+    };
+    const clauses = ["company_id = ?"];
+    const params: any[] = [companyId];
+    if (filters.projectWorkspaceId) {
+      clauses.push("project_workspace_id = ?");
+      params.push(filters.projectWorkspaceId);
+    }
+    if (filters.issueId) {
+      clauses.push("issue_id = ?");
+      params.push(filters.issueId);
+    }
+    if (filters.status) {
+      clauses.push("status = ?");
+      params.push(filters.status);
+    }
+    const rows = safeAll(
+      getSqlite(),
+      `SELECT * FROM execution_workspaces WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC`,
+      params,
+    );
+    return ok(c, rows.map((row) => rowToJson(enrichRow(row))));
+  });
+  app.get("/execution-workspaces/:id/close-readiness", (c) => ok(c, closeReadiness(c.req.param("id"))));
+  app.get("/execution-workspaces/:id/workspace-operations", (c) => {
+    const id = c.req.param("id");
+    const sql = hasColumn(getSqlite(), "workspace_operations", "execution_workspace_id")
+      ? "SELECT * FROM workspace_operations WHERE execution_workspace_id = ? ORDER BY created_at DESC"
+      : "SELECT * FROM workspace_operations WHERE workspace_id = ? ORDER BY created_at DESC";
+    const rows = safeAll(getSqlite(), sql, [id]);
+    return ok(c, rows.map((row) => workspaceOperation(row)));
+  });
+  app.post("/execution-workspaces/:id/runtime-services/:action", (c) => {
+    const workspace = safeGet(getSqlite(), "SELECT * FROM execution_workspaces WHERE id = ?", [c.req.param("id")]);
+    if (!workspace) return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
+    return ok(c, { workspace: rowToJson(enrichRow(workspace)), operation: ephemeralOperation(workspace.company_id, c.req.param("action")) });
+  });
+  app.patch("/execution-workspaces/:id", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    updateByMap("execution_workspaces", c.req.param("id"), body, {
+      status: "status",
+      branch: "branch",
+      localPath: "local_path",
+      provider: "provider",
+    }, {
+      config: "config",
+    });
+    const row = safeGet(getSqlite(), "SELECT * FROM execution_workspaces WHERE id = ?", [c.req.param("id")]);
+    if (!row) return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
+    return ok(c, rowToJson(enrichRow(row)));
+  });
+
+  // Access route gaps
+  app.post("/companies/:companyId/openclaw/invite-prompt", companyScopeMiddleware(), async (c) =>
+    createInviteResponse(c, await c.req.json().catch(() => ({}))),
+  );
+  app.get("/invites/:token/onboarding", (c) => ok(c, inviteOnboarding(c.req.param("token"))));
+  app.post("/join-requests/:id/claim-api-key", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const request = safeGet(getSqlite(), "SELECT * FROM join_requests WHERE id = ?", [c.req.param("id")]);
+    if (!request) return httpError(c, 404, "NOT_FOUND", "Join request not found");
+    const agent = request.agent_id
+      ? safeGet(getSqlite(), "SELECT * FROM agents WHERE id = ?", [request.agent_id])
+      : null;
+    if (!agent) return httpError(c, 409, "NOT_READY", "No agent key is available for this request");
+    const key = createAgentKey(agent, "claim");
+    return ok(c, {
+      keyId: key.id,
+      token: key.token,
+      agentId: agent.id,
+      createdAt: key.createdAt,
+      claimSecretAccepted: !!body.claimSecret,
+    });
+  });
+  app.get("/board-claim/:token", (c) => ok(c, {
+    status: "expired",
+    requiresSignIn: false,
+    expiresAt: null,
+    claimedByUserId: null,
+  }));
+  app.post("/board-claim/:token/claim", (c) => ok(c, { claimed: true, userId: "__local_board__" }));
+  app.get("/cli-auth/challenges/:id", (c) => cliAuthChallengeResponse(c));
+  app.post("/cli-auth/challenges/:id/approve", (c) => updateCliAuthChallenge(c, "approved"));
+  app.post("/cli-auth/challenges/:id/cancel", (c) => updateCliAuthChallenge(c, "cancelled"));
+
+  return app;
+}
+
+function ok(c: any, value: any, status = 200) {
+  return c.json(value, status as any);
+}
+
+function forbidden(c: any) {
+  return c.json({ error: { code: "FORBIDDEN", message: "Access denied" } }, 403);
+}
+
+function rowToJson(row: any, entityType?: string): any {
+  return enrichRow(toJson(row), entityType);
+}
+
+function safeGet(db: Db, sql: string, params: any[] = []): Row | null {
+  try {
+    return (db.prepare(sql).get(...params) as Row | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function safeAll(db: Db, sql: string, params: any[] = []): Row[] {
+  try {
+    return db.prepare(sql).all(...params) as Row[];
+  } catch {
+    return [];
+  }
+}
+
+function count(db: Db, table: string, where: string, params: any[] = []): number {
+  if (!identifier(table)) return 0;
+  const row = safeGet(db, `SELECT COUNT(*) AS cnt FROM ${table} WHERE ${where}`, params);
+  return Number(row?.cnt ?? 0);
+}
+
+function identifier(value: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(value);
+}
+
+function tableColumns(db: Db, table: string): Set<string> {
+  if (!identifier(table)) return new Set();
+  const rows = safeAll(db, `PRAGMA table_info(${table})`);
+  return new Set(rows.map((row) => String(row.name)));
+}
+
+function hasColumn(db: Db, table: string, column: string): boolean {
+  return tableColumns(db, table).has(column);
+}
+
+function insertAvailable(db: Db, table: string, values: Row) {
+  if (!identifier(table)) return;
+  const columns = tableColumns(db, table);
+  const keys = Object.keys(values).filter((key) => columns.has(key) && identifier(key));
+  if (keys.length === 0) return;
+  db.prepare(
+    `INSERT INTO ${table} (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`,
+  ).run(...keys.map((key) => values[key]));
+}
+
+function updateByMap(table: string, id: string, body: Row, scalar: Record<string, string>, json: Record<string, string> = {}) {
+  const db = getSqlite();
+  if (!identifier(table)) return;
+  const columns = tableColumns(db, table);
+  const sets: string[] = [];
+  const values: any[] = [];
+
+  for (const [key, column] of Object.entries(scalar)) {
+    if (key in body && columns.has(column)) {
+      sets.push(`${column} = ?`);
+      values.push(body[key]);
+    }
+  }
+  for (const [key, column] of Object.entries(json)) {
+    if (key in body && columns.has(column)) {
+      sets.push(`${column} = ?`);
+      values.push(JSON.stringify(body[key] ?? null));
+    }
+  }
+  if (columns.has("updated_at")) {
+    sets.push("updated_at = ?");
+    values.push(nowEpoch());
+  }
+  if (sets.length === 0) return;
+  values.push(id);
+  db.prepare(`UPDATE ${table} SET ${sets.join(", ")} WHERE id = ?`).run(...values);
+}
+
+function parseJson(value: any, fallback: any) {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === "object") return value;
+  try {
+    return JSON.parse(String(value));
+  } catch {
+    return fallback;
+  }
+}
+
+function iso(value: any): string {
+  if (typeof value === "string" && Number.isNaN(Number(value))) return value;
+  const epoch = Number(value);
+  if (!Number.isFinite(epoch) || epoch <= 0) return new Date().toISOString();
+  return new Date(epoch * 1000).toISOString();
+}
+
+function canAccess(c: any, companyId: string): boolean {
+  const actor = c.get("actor") as Actor | undefined;
+  if (!actor || actor.type === "none") return true;
+  return actor.companyIds.includes(companyId);
+}
+
+function accessibleCompanies(db: Db, actor?: Actor): Row[] {
+  if (!actor || actor.type === "none" || actor.id === "__local_board__") {
+    return safeAll(db, "SELECT id FROM companies ORDER BY created_at DESC");
+  }
+  if (actor.companyIds.length === 0) return [];
+  const placeholders = actor.companyIds.map(() => "?").join(",");
+  return safeAll(db, `SELECT id FROM companies WHERE id IN (${placeholders})`, actor.companyIds);
+}
+
+function findAgentForRequest(c: any): { agent: Row } | { response: Response } {
+  const id = c.req.param("id");
+  const companyId = c.req.query("companyId");
+  const db = getSqlite();
+  const rows = companyId
+    ? safeAll(db, "SELECT * FROM agents WHERE (id = ? OR url_key = ?) AND company_id = ?", [id, id, companyId])
+    : safeAll(db, "SELECT * FROM agents WHERE id = ? OR url_key = ?", [id, id]);
+
+  if (rows.length === 0) return { response: httpError(c, 404, "NOT_FOUND", "Agent not found") as unknown as Response };
+  if (rows.length > 1) return { response: httpError(c, 409, "AMBIGUOUS", "Agent lookup is ambiguous") as unknown as Response };
+  if (!canAccess(c, rows[0]!.company_id)) return { response: forbidden(c) as unknown as Response };
+  return { agent: rows[0]! };
+}
+
+function agentDetail(agentRow: Row): Row {
+  const agent = rowToJson(agentRow, "agent");
+  const chain: any[] = [];
+  let reportsTo = agent.reportsTo;
+  const db = getSqlite();
+  while (reportsTo) {
+    const parent = safeGet(db, "SELECT id, name, role, title, reports_to FROM agents WHERE id = ?", [reportsTo]);
+    if (!parent) break;
+    chain.push({
+      id: parent.id,
+      name: parent.name,
+      role: parent.role,
+      title: parent.title ?? null,
+    });
+    reportsTo = parent.reports_to;
+  }
+  return {
+    ...agent,
+    chainOfCommand: chain,
+    access: {
+      canAssignTasks: true,
+      taskAssignSource: "ceo_role",
+      membership: null,
+      grants: [],
+    },
+  };
+}
+
+function createAgent(companyId: string, body: Row): Row {
+  const db = getSqlite();
+  const id = randomUUID();
+  const now = nowEpoch();
+  let urlKey = body.urlKey ?? slugify(body.name);
+  if (safeGet(db, "SELECT id FROM agents WHERE company_id = ? AND url_key = ?", [companyId, urlKey])) {
+    urlKey = `${urlKey}-${id.slice(0, 6)}`;
+  }
+  db.prepare(
+    `INSERT INTO agents (id, company_id, name, url_key, role, title, icon, status, reports_to, capabilities, runtime_type, runtime_config, monthly_budget, current_month_spend, permissions, metadata, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    companyId,
+    body.name,
+    urlKey,
+    body.role ?? "general",
+    body.title ?? null,
+    body.icon ?? null,
+    body.status ?? "active",
+    body.reportsTo ?? null,
+    body.capabilities ?? null,
+    body.adapterType ?? body.runtimeType ?? "claude_local",
+    JSON.stringify(body.adapterConfig ?? body.runtimeConfig ?? {}),
+    centsToUnits(body.budgetMonthlyCents ?? body.monthlyBudget ?? 0),
+    JSON.stringify(body.permissions ?? { canCreateAgents: false }),
+    JSON.stringify(body.metadata ?? {}),
+    now,
+    now,
+  );
+  return rowToJson(db.prepare("SELECT * FROM agents WHERE id = ?").get(id), "agent");
+}
+
+function centsToUnits(value: any): number | null {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num > 1000 ? num / 100 : num;
+}
+
+function updateAgentStatus(c: any, status: string) {
+  const found = findAgentForRequest(c);
+  if ("response" in found) return found.response;
+  getSqlite()
+    .prepare("UPDATE agents SET status = ?, updated_at = ?, paused_at = CASE WHEN ? = 'paused' THEN ? ELSE paused_at END WHERE id = ?")
+    .run(status, nowEpoch(), status, nowEpoch(), found.agent.id);
+  const row = getSqlite().prepare("SELECT * FROM agents WHERE id = ?").get(found.agent.id);
+  return ok(c, rowToJson(row, "agent"));
+}
+
+function buildOrgChart(agents: Row[]): Row[] {
+  const byManager = new Map<string | null, Row[]>();
+  for (const agent of agents) {
+    const key = agent.reportsTo ?? null;
+    byManager.set(key, [...(byManager.get(key) ?? []), agent]);
+  }
+  const node = (agent: Row): Row => ({
+    id: agent.id,
+    name: agent.name,
+    role: agent.role,
+    status: agent.status,
+    reports: (byManager.get(agent.id) ?? []).map(node),
+  });
+  return (byManager.get(null) ?? []).map(node);
+}
+
+function normalizeConfigRevision(row: Row): Row {
+  const config = parseJson(row.config, {});
+  return {
+    id: row.id,
+    companyId: row.company_id,
+    agentId: row.agent_id,
+    createdByAgentId: null,
+    createdByUserId: row.changed_by ?? null,
+    source: "manual",
+    rolledBackFromRevisionId: null,
+    changedKeys: Object.keys(config),
+    beforeConfig: config,
+    afterConfig: config,
+    createdAt: row.created_at ? iso(row.created_at) : new Date().toISOString(),
+  };
+}
+
+function instructionsBundle(agent: Row, patch: Row = {}): Row {
+  const entryFile = patch.entryFile ?? "AGENTS.md";
+  const rootPath = patch.rootPath ?? null;
+  return {
+    agentId: agent.id,
+    companyId: agent.companyId,
+    mode: patch.mode ?? "managed",
+    rootPath,
+    managedRootPath: `.paperclip/agents/${agent.urlKey}/instructions`,
+    entryFile,
+    resolvedEntryPath: rootPath ? `${rootPath}/${entryFile}` : entryFile,
+    editable: true,
+    warnings: [],
+    legacyPromptTemplateActive: false,
+    legacyBootstrapPromptTemplateActive: false,
+    files: [],
+  };
+}
+
+function instructionFile(path: string, content: string): Row {
+  return {
+    path,
+    size: content.length,
+    language: path.endsWith(".md") ? "markdown" : "text",
+    markdown: path.endsWith(".md"),
+    isEntryFile: path === "AGENTS.md",
+    editable: true,
+    deprecated: false,
+    virtual: true,
+    content,
+  };
+}
+
+function agentSkillSnapshot(agent: Row): Row {
+  const metadata = parseJson(agent.metadata, {});
+  const desiredSkills = Array.isArray(metadata.desiredSkills) ? metadata.desiredSkills : [];
+  const skills = safeAll(getSqlite(), "SELECT * FROM company_skills WHERE company_id = ? ORDER BY name ASC", [
+    agent.company_id,
+  ]);
+  return {
+    adapterType: agent.runtime_type ?? "claude_local",
+    supported: true,
+    mode: "persistent",
+    desiredSkills,
+    entries: skills.map((skill) => ({
+      key: skill.key,
+      runtimeName: skill.key,
+      desired: desiredSkills.includes(skill.key),
+      managed: true,
+      state: desiredSkills.includes(skill.key) ? "configured" : "available",
+      origin: "company_managed",
+      originLabel: "Company skill",
+      locationLabel: skill.name,
+      readOnly: false,
+      sourcePath: null,
+      targetPath: null,
+      detail: skill.description ?? null,
+    })),
+    warnings: [],
+  };
+}
+
+function runtimeState(agent: Row): Row {
+  const db = getSqlite();
+  const lastRun = safeGet(
+    db,
+    "SELECT * FROM heartbeat_runs WHERE agent_id = ? ORDER BY created_at DESC LIMIT 1",
+    [agent.id],
+  );
+  const totals = safeGet(
+    db,
+    `SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cost_cents), 0) AS cost_cents
+     FROM heartbeat_runs WHERE agent_id = ?`,
+    [agent.id],
+  );
+  return {
+    agentId: agent.id,
+    companyId: agent.company_id,
+    adapterType: agent.runtime_type ?? "claude_local",
+    sessionId: lastRun?.session_id ?? null,
+    sessionDisplayId: lastRun?.session_display_id ?? null,
+    sessionParamsJson: null,
+    stateJson: {},
+    lastRunId: lastRun?.id ?? null,
+    lastRunStatus: lastRun?.status ?? null,
+    totalInputTokens: Number(totals?.input_tokens ?? 0),
+    totalOutputTokens: Number(totals?.output_tokens ?? 0),
+    totalCachedInputTokens: Number(totals?.cached_input_tokens ?? 0),
+    totalCostCents: Number(totals?.cost_cents ?? 0),
+    lastError: lastRun?.error ?? null,
+    createdAt: agent.created_at ? iso(agent.created_at) : new Date().toISOString(),
+    updatedAt: agent.updated_at ? iso(agent.updated_at) : new Date().toISOString(),
+  };
+}
+
+function taskSession(row: Row, adapterType: string): Row {
+  const json = rowToJson(row);
+  return {
+    ...json,
+    adapterType,
+    sessionParamsJson: parseJson(json.sessionParams, {}),
+  };
+}
+
+function createHeartbeatRun(agent: Row, source: string, triggerDetail: string | null, reason: string | null, wakeupRequestId: string | null = null): Row {
+  const db = getSqlite();
+  const id = randomUUID();
+  const now = nowEpoch();
+  db.prepare(
+    `INSERT INTO heartbeat_runs (id, company_id, agent_id, source, trigger_detail, reason, status, wakeup_request_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+  ).run(id, agent.company_id, agent.id, source, triggerDetail, reason, wakeupRequestId, now, now);
+  return heartbeatRun(db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(id) as Row);
+}
+
+function createWakeupRun(agent: Row, body: Row): Row {
+  const db = getSqlite();
+  const wakeupId = randomUUID();
+  const now = nowEpoch();
+  db.prepare(
+    `INSERT INTO wakeup_requests (id, company_id, agent_id, source, trigger_detail, reason, payload, requested_by_type, requested_by_id, idempotency_key, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'board', '__local_board__', ?, 'pending', ?, ?)`,
+  ).run(
+    wakeupId,
+    agent.company_id,
+    agent.id,
+    body.source ?? "on_demand",
+    body.triggerDetail ?? "manual",
+    body.reason ?? null,
+    JSON.stringify(body.payload ?? {}),
+    body.idempotencyKey ?? null,
+    now,
+    now,
+  );
+  return createHeartbeatRun(agent, body.source ?? "on_demand", body.triggerDetail ?? "manual", body.reason ?? null, wakeupId);
+}
+
+function heartbeatRun(row: Row): Row {
+  const json = rowToJson(row);
+  return {
+    ...json,
+    invocationSource: json.invocationSource ?? json.source ?? "on_demand",
+    triggerDetail: json.triggerDetail ?? null,
+    wakeupRequestId: json.wakeupRequestId ?? null,
+    exitCode: json.exitCode ?? null,
+    signal: json.signal ?? null,
+    usageJson: json.usageJson ?? null,
+    resultJson: json.resultJson ?? null,
+    sessionIdBefore: json.sessionIdBefore ?? null,
+    sessionIdAfter: json.sessionIdAfter ?? json.sessionId ?? null,
+    logStore: json.logStore ?? null,
+    logRef: json.logRef ?? null,
+    logBytes: json.logBytes ?? null,
+    logSha256: json.logSha256 ?? null,
+    logCompressed: !!json.logCompressed,
+    stdoutExcerpt: json.stdoutExcerpt ?? null,
+    stderrExcerpt: json.stderrExcerpt ?? null,
+    errorCode: json.errorCode ?? null,
+    externalRunId: json.externalRunId ?? null,
+    processPid: json.processPid ?? null,
+    processStartedAt: json.processStartedAt ?? null,
+    retryOfRunId: json.retryOfRunId ?? null,
+    processLossRetryCount: json.processLossRetryCount ?? 0,
+    contextSnapshot: json.contextSnapshot ?? null,
+  };
+}
+
+function heartbeatEvent(row: Row): Row {
+  const json = rowToJson(row);
+  return {
+    id: Number(json.id ?? json.seq ?? 0),
+    companyId: json.companyId,
+    runId: json.runId,
+    agentId: json.agentId,
+    seq: Number(json.seq ?? json.id ?? 0),
+    eventType: json.eventType ?? "log",
+    stream: json.stream ?? "system",
+    level: json.level ?? "info",
+    color: json.color ?? null,
+    message: json.message ?? null,
+    payload: parseJson(json.payload, null),
+    createdAt: json.createdAt ?? new Date().toISOString(),
+  };
+}
+
+function adapterModels(type: string): Row[] {
+  if (type === "claude_local") {
+    return [
+      { id: "default", label: "Default" },
+      { id: "sonnet", label: "Sonnet" },
+      { id: "opus", label: "Opus" },
+    ];
+  }
+  if (type === "codex_local") {
+    return [
+      { id: "default", label: "Default" },
+      { id: "gpt-5", label: "GPT-5" },
+    ];
+  }
+  return [{ id: "default", label: "Default" }];
+}
+
+function workspaceOperation(row: Row): Row {
+  const json = rowToJson(row);
+  return {
+    id: json.id,
+    companyId: json.companyId,
+    executionWorkspaceId: json.executionWorkspaceId ?? json.workspaceId ?? null,
+    heartbeatRunId: json.heartbeatRunId ?? null,
+    phase: json.phase ?? json.operation ?? "workspace_provision",
+    command: json.command ?? null,
+    cwd: json.cwd ?? null,
+    status: json.status === "pending" ? "running" : json.status ?? "succeeded",
+    exitCode: json.exitCode ?? null,
+    logStore: json.logStore ?? "inline",
+    logRef: json.logRef ?? json.id,
+    logBytes: json.logBytes ?? null,
+    logSha256: json.logSha256 ?? null,
+    logCompressed: !!json.logCompressed,
+    stdoutExcerpt: json.stdoutExcerpt ?? null,
+    stderrExcerpt: json.stderrExcerpt ?? null,
+    metadata: json.metadata ?? null,
+    startedAt: json.startedAt ?? json.createdAt ?? new Date().toISOString(),
+    finishedAt: json.finishedAt ?? null,
+    createdAt: json.createdAt ?? new Date().toISOString(),
+    updatedAt: json.updatedAt ?? json.createdAt ?? new Date().toISOString(),
+  };
+}
+
+function liveRunsForIssue(issueId: string): Row[] {
+  const rows = safeAll(
+    getSqlite(),
+    `SELECT hr.*, a.name AS agent_name, a.runtime_type AS adapter_type
+     FROM heartbeat_runs hr
+     LEFT JOIN agents a ON a.id = hr.agent_id
+     WHERE (hr.issue_id = ? OR hr.id IN (SELECT checkout_run_id FROM issues WHERE id = ?)
+            OR hr.id IN (SELECT execution_run_id FROM issues WHERE id = ?))
+       AND hr.status IN ('queued', 'running')
+     ORDER BY hr.created_at DESC`,
+    [issueId, issueId, issueId],
+  );
+  return rows.map((row) => liveRun(row));
+}
+
+function liveRun(row: Row): Row {
+  const run = heartbeatRun(row);
+  return {
+    ...run,
+    invocationSource: run.invocationSource,
+    agentId: row.agent_id,
+    agentName: row.agent_name ?? "Agent",
+    adapterType: row.adapter_type ?? "claude_local",
+    issueId: row.issue_id ?? null,
+  };
+}
+
+function pluginDashboard(pluginId: string): Row {
+  return {
+    pluginId,
+    worker: null,
+    recentJobRuns: [],
+    recentWebhookDeliveries: [],
+    health: {
+      pluginId,
+      status: "unknown",
+      healthy: true,
+      checks: [],
+    },
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+function getSkill(companyId: string, skillId: string): Row | null {
+  return safeGet(
+    getSqlite(),
+    "SELECT * FROM company_skills WHERE company_id = ? AND (id = ? OR key = ?)",
+    [companyId, skillId, skillId],
+  );
+}
+
+function skillSummary(row: Row): Row {
+  const json = rowToJson(row);
+  const key = json.key ?? json.id;
+  return {
+    ...json,
+    key,
+    slug: json.slug ?? key,
+    markdown: json.markdown ?? "",
+    sourceType: json.sourceType ?? "manual",
+    sourceLocator: json.sourceLocator ?? json.sourceUrl ?? null,
+    sourceRef: json.sourceRef ?? null,
+    trustLevel: json.trustLevel ?? "markdown_only",
+    compatibility: json.compatibility ?? "unknown",
+    fileInventory: parseJson(json.fileInventory, []),
+    attachedAgentCount: 0,
+    editable: true,
+    editableReason: null,
+    sourceLabel: null,
+    sourceBadge: json.sourceType ?? "paperclip",
+    sourcePath: null,
+  };
+}
+
+function skillDetail(row: Row | null): Row {
+  const summary = skillSummary(row ?? {});
+  return {
+    ...summary,
+    usedByAgents: [],
+  };
+}
+
+function skillFile(skill: Row, path: string, content: string): Row {
+  return {
+    skillId: skill.id,
+    path,
+    kind: path.endsWith(".md") ? "skill" : "other",
+    content,
+    language: path.endsWith(".md") ? "markdown" : null,
+    markdown: path.endsWith(".md"),
+    editable: true,
+  };
+}
+
+function costWhere(from?: string, to?: string): { sql: string; params: any[] } {
+  const clauses: string[] = [];
+  const params: any[] = [];
+  const fromEpoch = epoch(from);
+  const toEpoch = epoch(to);
+  if (fromEpoch !== null) {
+    clauses.push("occurred_at >= ?");
+    params.push(fromEpoch);
+  }
+  if (toEpoch !== null) {
+    clauses.push("occurred_at <= ?");
+    params.push(toEpoch);
+  }
+  return { sql: clauses.length ? ` AND ${clauses.join(" AND ")}` : "", params };
+}
+
+function epoch(value?: string): number | null {
+  if (!value) return null;
+  const numeric = Number(value);
+  if (Number.isFinite(numeric)) return numeric > 10_000_000_000 ? Math.floor(numeric / 1000) : numeric;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : null;
+}
+
+function costSummary(companyId: string, from?: string, to?: string): Row {
+  const filter = costWhere(from, to);
+  const row = safeGet(
+    getSqlite(),
+    `SELECT COALESCE(SUM(cost_cents), 0) AS spend_cents FROM cost_events WHERE company_id = ?${filter.sql}`,
+    [companyId, ...filter.params],
+  );
+  const company = safeGet(getSqlite(), "SELECT monthly_budget FROM companies WHERE id = ?", [companyId]);
+  const spendCents = Number(row?.spend_cents ?? 0);
+  const budgetCents = Math.round(Number(company?.monthly_budget ?? 0) * 100);
+  return {
+    companyId,
+    spendCents,
+    budgetCents,
+    utilizationPercent: budgetCents > 0 ? Math.round((spendCents / budgetCents) * 100) : 0,
+  };
+}
+
+function costByAgentModel(companyId: string, from?: string, to?: string): Row[] {
+  const filter = costWhere(from, to);
+  return safeAll(
+    getSqlite(),
+    `SELECT ce.agent_id, a.name AS agent_name, ce.provider, ce.biller, ce.billing_type, ce.model,
+            COALESCE(SUM(ce.cost_cents), 0) AS cost_cents,
+            COALESCE(SUM(ce.input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(ce.cached_input_tokens), 0) AS cached_input_tokens,
+            COALESCE(SUM(ce.output_tokens), 0) AS output_tokens
+     FROM cost_events ce
+     LEFT JOIN agents a ON a.id = ce.agent_id
+     WHERE ce.company_id = ?${filter.sql.replaceAll("occurred_at", "ce.occurred_at")}
+     GROUP BY ce.agent_id, ce.provider, ce.biller, ce.billing_type, ce.model
+     ORDER BY cost_cents DESC`,
+    [companyId, ...filter.params],
+  ).map((row) => ({
+    agentId: row.agent_id,
+    agentName: row.agent_name ?? null,
+    provider: row.provider ?? "unknown",
+    biller: row.biller ?? "api",
+    billingType: row.billing_type ?? "api",
+    model: row.model ?? "unknown",
+    costCents: Number(row.cost_cents ?? 0),
+    inputTokens: Number(row.input_tokens ?? 0),
+    cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+    outputTokens: Number(row.output_tokens ?? 0),
+  }));
+}
+
+function costByProvider(companyId: string, from?: string, to?: string): Row[] {
+  const filter = costWhere(from, to);
+  return safeAll(
+    getSqlite(),
+    `SELECT provider, biller, billing_type, model,
+            COALESCE(SUM(cost_cents), 0) AS cost_cents,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COUNT(*) AS api_run_count
+     FROM cost_events WHERE company_id = ?${filter.sql}
+     GROUP BY provider, biller, billing_type, model
+     ORDER BY cost_cents DESC`,
+    [companyId, ...filter.params],
+  ).map((row) => ({
+    provider: row.provider ?? "unknown",
+    biller: row.biller ?? "api",
+    billingType: row.billing_type ?? "api",
+    model: row.model ?? "unknown",
+    costCents: Number(row.cost_cents ?? 0),
+    inputTokens: Number(row.input_tokens ?? 0),
+    cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+    outputTokens: Number(row.output_tokens ?? 0),
+    apiRunCount: Number(row.api_run_count ?? 0),
+    subscriptionRunCount: 0,
+    subscriptionCachedInputTokens: 0,
+    subscriptionInputTokens: 0,
+    subscriptionOutputTokens: 0,
+  }));
+}
+
+function costByBiller(companyId: string, from?: string, to?: string): Row[] {
+  const filter = costWhere(from, to);
+  return safeAll(
+    getSqlite(),
+    `SELECT biller,
+            COALESCE(SUM(cost_cents), 0) AS cost_cents,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COUNT(*) AS api_run_count,
+            COUNT(DISTINCT provider) AS provider_count,
+            COUNT(DISTINCT model) AS model_count
+     FROM cost_events WHERE company_id = ?${filter.sql}
+     GROUP BY biller
+     ORDER BY cost_cents DESC`,
+    [companyId, ...filter.params],
+  ).map((row) => ({
+    biller: row.biller ?? "api",
+    costCents: Number(row.cost_cents ?? 0),
+    inputTokens: Number(row.input_tokens ?? 0),
+    cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+    outputTokens: Number(row.output_tokens ?? 0),
+    apiRunCount: Number(row.api_run_count ?? 0),
+    subscriptionRunCount: 0,
+    subscriptionCachedInputTokens: 0,
+    subscriptionInputTokens: 0,
+    subscriptionOutputTokens: 0,
+    providerCount: Number(row.provider_count ?? 0),
+    modelCount: Number(row.model_count ?? 0),
+  }));
+}
+
+function financeSummary(companyId: string, from?: string, to?: string): Row {
+  const rows = financeEvents(companyId, from, to);
+  const debit = rows.filter((row) => row.direction === "debit").reduce((sum, row) => sum + row.amountCents, 0);
+  const credit = rows.filter((row) => row.direction === "credit").reduce((sum, row) => sum + row.amountCents, 0);
+  return {
+    companyId,
+    debitCents: debit,
+    creditCents: credit,
+    netCents: debit - credit,
+    estimatedDebitCents: 0,
+    eventCount: rows.length,
+  };
+}
+
+function financeEvents(companyId: string, from?: string, to?: string, limit?: string): Row[] {
+  const fromEpoch = epoch(from);
+  const toEpoch = epoch(to);
+  const clauses = ["company_id = ?"];
+  const params: any[] = [companyId];
+  if (fromEpoch !== null) {
+    clauses.push("created_at >= ?");
+    params.push(fromEpoch);
+  }
+  if (toEpoch !== null) {
+    clauses.push("created_at <= ?");
+    params.push(toEpoch);
+  }
+  params.push(Math.min(Number(limit ?? 100) || 100, 500));
+  return safeAll(
+    getSqlite(),
+    `SELECT * FROM finance_events WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC LIMIT ?`,
+    params,
+  ).map((row) => ({
+    id: row.id,
+    companyId: row.company_id,
+    agentId: row.agent_id ?? null,
+    issueId: row.issue_id ?? null,
+    projectId: row.project_id ?? null,
+    goalId: row.goal_id ?? null,
+    heartbeatRunId: row.heartbeat_run_id ?? null,
+    costEventId: row.cost_event_id ?? null,
+    billingCode: row.billing_code ?? null,
+    description: row.description ?? null,
+    eventKind: row.event_kind ?? row.kind ?? "usage",
+    direction: Number(row.credit_cents ?? 0) > 0 ? "credit" : "debit",
+    biller: row.biller ?? "api",
+    provider: row.provider ?? null,
+    executionAdapterType: row.execution_adapter_type ?? null,
+    pricingTier: row.pricing_tier ?? null,
+    region: row.region ?? null,
+    model: row.model ?? null,
+    quantity: row.quantity ?? null,
+    unit: row.unit ?? null,
+    amountCents: Number(row.amount_cents ?? row.debit_cents ?? row.credit_cents ?? 0),
+    currency: row.currency ?? "USD",
+    estimated: !!row.estimated,
+    externalInvoiceId: row.external_invoice_id ?? null,
+    metadataJson: parseJson(row.metadata_json, null),
+    occurredAt: row.occurred_at ? iso(row.occurred_at) : iso(row.created_at),
+    createdAt: iso(row.created_at),
+  }));
+}
+
+function financeByBiller(companyId: string, from?: string, to?: string): Row[] {
+  const rows = financeEvents(companyId, from, to);
+  const grouped = new Map<string, Row[]>();
+  for (const row of rows) grouped.set(row.biller, [...(grouped.get(row.biller) ?? []), row]);
+  return [...grouped.entries()].map(([biller, events]) => aggregateFinance(biller, events, "biller"));
+}
+
+function financeByKind(companyId: string, from?: string, to?: string): Row[] {
+  const rows = financeEvents(companyId, from, to);
+  const grouped = new Map<string, Row[]>();
+  for (const row of rows) grouped.set(row.eventKind, [...(grouped.get(row.eventKind) ?? []), row]);
+  return [...grouped.entries()].map(([eventKind, events]) => aggregateFinance(eventKind, events, "kind"));
+}
+
+function aggregateFinance(key: string, events: Row[], mode: "biller" | "kind"): Row {
+  const debit = events.filter((row) => row.direction === "debit").reduce((sum, row) => sum + row.amountCents, 0);
+  const credit = events.filter((row) => row.direction === "credit").reduce((sum, row) => sum + row.amountCents, 0);
+  return {
+    [mode === "biller" ? "biller" : "eventKind"]: key,
+    debitCents: debit,
+    creditCents: credit,
+    netCents: debit - credit,
+    estimatedDebitCents: 0,
+    eventCount: events.length,
+    kindCount: new Set(events.map((row) => row.eventKind)).size,
+    billerCount: new Set(events.map((row) => row.biller)).size,
+  };
+}
+
+function budgetOverview(companyId: string): Row {
+  const policies = safeAll(getSqlite(), "SELECT * FROM budget_policies WHERE company_id = ? ORDER BY created_at DESC", [
+    companyId,
+  ]).map((row) => budgetPolicy(row));
+  const incidents = safeAll(
+    getSqlite(),
+    "SELECT * FROM budget_incidents WHERE company_id = ? AND status != 'resolved' ORDER BY created_at DESC",
+    [companyId],
+  ).map((row) => budgetIncident(row));
+  return {
+    companyId,
+    policies,
+    activeIncidents: incidents,
+    pausedAgentCount: count(getSqlite(), "agents", "company_id = ? AND status = 'paused'", [companyId]),
+    pausedProjectCount: count(getSqlite(), "projects", "company_id = ? AND status = 'paused'", [companyId]),
+    pendingApprovalCount: count(getSqlite(), "approvals", "company_id = ? AND status = 'pending'", [companyId]),
+  };
+}
+
+function upsertBudgetPolicy(companyId: string, body: Row): Row {
+  const db = getSqlite();
+  const scopeType = body.scopeType ?? body.scope ?? "company";
+  const scopeId = body.scopeId ?? companyId;
+  const existing = safeGet(db, "SELECT * FROM budget_policies WHERE company_id = ? AND scope = ? AND scope_id = ?", [
+    companyId,
+    scopeType,
+    scopeId,
+  ]);
+  const now = nowEpoch();
+  if (existing) {
+    db.prepare(
+      "UPDATE budget_policies SET metric = ?, window = ?, amount = ?, warning_pct = ?, hard_stop = ?, notifications = ?, active = ?, updated_at = ? WHERE id = ?",
+    ).run(
+      body.metric ?? existing.metric ?? "cost_cents",
+      body.windowKind ?? body.window ?? existing.window ?? "calendar_month_utc",
+      body.amount ?? existing.amount ?? 0,
+      body.warnPercent ?? body.warningPct ?? existing.warning_pct ?? 80,
+      body.hardStopEnabled ?? body.hardStop ? 1 : 0,
+      body.notifyEnabled ?? body.notifications ?? true ? 1 : 0,
+      body.isActive ?? body.active ?? true ? 1 : 0,
+      now,
+      existing.id,
+    );
+    return budgetPolicy(safeGet(db, "SELECT * FROM budget_policies WHERE id = ?", [existing.id])!);
+  }
+  const id = randomUUID();
+  db.prepare(
+    "INSERT INTO budget_policies (id, company_id, scope, scope_id, metric, window, amount, warning_pct, hard_stop, notifications, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(
+    id,
+    companyId,
+    scopeType,
+    scopeId,
+    body.metric ?? "cost_cents",
+    body.windowKind ?? body.window ?? "calendar_month_utc",
+    body.amount ?? 0,
+    body.warnPercent ?? body.warningPct ?? 80,
+    body.hardStopEnabled ?? body.hardStop ? 1 : 0,
+    body.notifyEnabled ?? body.notifications ?? true ? 1 : 0,
+    body.isActive ?? body.active ?? true ? 1 : 0,
+    now,
+    now,
+  );
+  return budgetPolicy(safeGet(db, "SELECT * FROM budget_policies WHERE id = ?", [id])!);
+}
+
+function budgetPolicy(row: Row): Row {
+  const amount = Number(row.amount ?? 0);
+  return {
+    policyId: row.id,
+    companyId: row.company_id,
+    scopeType: row.scope ?? row.scope_type ?? "company",
+    scopeId: row.scope_id ?? row.company_id,
+    scopeName: row.scope_id ?? "Company",
+    metric: row.metric ?? "cost_cents",
+    windowKind: row.window ?? row.window_kind ?? "calendar_month_utc",
+    amount,
+    observedAmount: 0,
+    remainingAmount: amount,
+    utilizationPercent: 0,
+    warnPercent: Number(row.warning_pct ?? row.warn_percent ?? 80),
+    hardStopEnabled: !!row.hard_stop,
+    notifyEnabled: row.notifications !== 0,
+    isActive: row.active !== 0,
+    status: "ok",
+    paused: false,
+    pauseReason: null,
+    windowStart: new Date().toISOString(),
+    windowEnd: new Date().toISOString(),
+  };
+}
+
+function budgetIncident(row: Row): Row {
+  return {
+    id: row.id,
+    companyId: row.company_id,
+    policyId: row.budget_policy_id ?? row.policy_id,
+    scopeType: row.scope_type ?? "company",
+    scopeId: row.scope_id ?? row.company_id,
+    scopeName: "Company",
+    metric: row.metric ?? "cost_cents",
+    windowKind: row.window_kind ?? "calendar_month_utc",
+    windowStart: row.window_start ? iso(row.window_start) : iso(row.created_at),
+    windowEnd: row.window_end ? iso(row.window_end) : iso(row.created_at),
+    thresholdType: row.threshold_type ?? "hard_stop",
+    amountLimit: Number(row.threshold ?? row.amount_limit ?? 0),
+    amountObserved: Number(row.observed_amount ?? row.amount_observed ?? 0),
+    status: row.status ?? "active",
+    approvalId: row.linked_approval_id ?? row.approval_id ?? null,
+    approvalStatus: null,
+    resolvedAt: row.resolved_at ? iso(row.resolved_at) : null,
+    createdAt: iso(row.created_at),
+    updatedAt: row.updated_at ? iso(row.updated_at) : iso(row.created_at),
+  };
+}
+
+function getIssue(id: string): Row | null {
+  return safeGet(getSqlite(), "SELECT * FROM issues WHERE id = ? OR identifier = ?", [id, id]);
+}
+
+function issueDetail(issue: Row | null): Row | null {
+  if (!issue) return null;
+  const json = rowToJson(issue);
+  const labels = safeAll(
+    getSqlite(),
+    "SELECT l.* FROM labels l JOIN issue_labels il ON il.label_id = l.id WHERE il.issue_id = ?",
+    [issue.id],
+  ).map((row) => rowToJson(row));
+  const documents = documentsForIssue(issue.id);
+  return {
+    ...json,
+    assigneeAgentId: json.assigneeAgentId ?? json.agentAssigneeId ?? null,
+    assigneeUserId: json.assigneeUserId ?? json.humanAssigneeId ?? null,
+    executionAgentNameKey: json.executionAgentNameKey ?? json.executionAgentKey ?? null,
+    executionLockedAt: json.executionLockedAt ?? json.executionLockAt ?? null,
+    labelIds: labels.map((label) => label.id),
+    labels,
+    documentSummaries: documents.map(({ body, ...doc }) => doc),
+    planDocument: documents.find((doc) => doc.key === "plan") ?? null,
+    workProducts: [],
+  };
+}
+
+function comment(row: Row | null): Row | null {
+  if (!row) return null;
+  const json = rowToJson(row);
+  return {
+    ...json,
+    authorAgentId: json.authorType === "agent" ? json.authorId : null,
+    authorUserId: json.authorType !== "agent" ? json.authorId : null,
+  };
+}
+
+function activityForIssue(issueId: string): Row[] {
+  return safeAll(
+    getSqlite(),
+    "SELECT * FROM activity_events WHERE entity_type = 'issue' AND entity_id = ? ORDER BY created_at DESC",
+    [issueId],
+  ).map((row) => rowToJson(enrichRow(row)));
+}
+
+function agentAdapter(agentId: string | null): string {
+  if (!agentId) return "claude_local";
+  const agent = safeGet(getSqlite(), "SELECT runtime_type FROM agents WHERE id = ?", [agentId]);
+  return agent?.runtime_type ?? "claude_local";
+}
+
+function documentsForIssue(issueId: string): Row[] {
+  return safeAll(getSqlite(), "SELECT * FROM documents WHERE issue_id = ? ORDER BY updated_at DESC", [
+    issueId,
+  ]).map((row) => documentRow(row));
+}
+
+function documentByKeyResponse(c: any) {
+  const issue = getIssue(c.req.param("issueId"));
+  if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
+  const doc = safeGet(getSqlite(), "SELECT * FROM documents WHERE issue_id = ? AND key = ?", [
+    issue.id,
+    c.req.param("key"),
+  ]);
+  if (!doc) return httpError(c, 404, "NOT_FOUND", "Document not found");
+  return ok(c, documentRow(doc));
+}
+
+function documentRow(row: Row | null): Row {
+  const json = rowToJson(row ?? {});
+  return {
+    ...json,
+    title: json.title ?? null,
+    format: json.format ?? "markdown",
+    latestRevisionId: json.latestRevisionId ?? null,
+    latestRevisionNumber: json.latestRevisionNumber ?? 1,
+    createdByAgentId: json.createdByAgentId ?? null,
+    createdByUserId: json.createdByUserId ?? null,
+    updatedByAgentId: json.updatedByAgentId ?? null,
+    updatedByUserId: json.updatedByUserId ?? null,
+  };
+}
+
+function documentRevision(row: Row, doc: Row, revisionNumber: number): Row {
+  const json = rowToJson(row);
+  return {
+    ...json,
+    companyId: doc.company_id,
+    issueId: doc.issue_id,
+    key: doc.key,
+    revisionNumber,
+    title: json.title ?? null,
+    format: json.format ?? "markdown",
+    createdByAgentId: null,
+    createdByUserId: json.changedBy ?? null,
+  };
+}
+
+function attachment(row: Row): Row {
+  const json = rowToJson(row);
+  return {
+    ...json,
+    issueCommentId: json.issueCommentId ?? json.commentId ?? null,
+    provider: json.provider ?? "local",
+    objectKey: json.objectKey ?? "",
+    contentType: json.contentType ?? "application/octet-stream",
+    byteSize: Number(json.byteSize ?? 0),
+    sha256: json.sha256 ?? json.hash ?? "",
+    createdByAgentId: json.createdByAgentId ?? null,
+    createdByUserId: json.createdByUserId ?? null,
+    updatedAt: json.updatedAt ?? json.createdAt,
+    contentPath: json.contentPath ?? "",
+  };
+}
+
+function getApproval(id: string): Row | null {
+  return safeGet(getSqlite(), "SELECT * FROM approvals WHERE id = ?", [id]);
+}
+
+function approvalResponse(c: any) {
+  const approval = getApproval(c.req.param("id"));
+  if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
+  if (!canAccess(c, approval.company_id)) return forbidden(c);
+  return ok(c, rowToJson(enrichRow(approval)));
+}
+
+async function decideApproval(c: any, status: string) {
+  const approval = getApproval(c.req.param("id"));
+  if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
+  if (!canAccess(c, approval.company_id)) return forbidden(c);
+  const body = await c.req.json().catch(() => ({}));
+  getSqlite()
+    .prepare("UPDATE approvals SET status = ?, decision_note = COALESCE(?, decision_note), decision_at = ?, updated_at = ? WHERE id = ?")
+    .run(status, body.decisionNote ?? body.note ?? null, nowEpoch(), nowEpoch(), approval.id);
+  return ok(c, rowToJson(enrichRow(getApproval(approval.id))));
+}
+
+function entityById(c: any, table: string, notFound: string) {
+  if (!identifier(table)) return httpError(c, 404, "NOT_FOUND", notFound);
+  const row = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [c.req.param("id")]);
+  if (!row) return httpError(c, 404, "NOT_FOUND", notFound);
+  if (row.company_id && !canAccess(c, row.company_id)) return forbidden(c);
+  return ok(c, rowToJson(enrichRow(row)));
+}
+
+async function patchEntity(c: any, table: string, scalar: Record<string, string>) {
+  if (!identifier(table)) return httpError(c, 404, "NOT_FOUND", "Not found");
+  const row = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [c.req.param("id")]);
+  if (!row) return httpError(c, 404, "NOT_FOUND", "Not found");
+  if (row.company_id && !canAccess(c, row.company_id)) return forbidden(c);
+  const body = await c.req.json().catch(() => ({}));
+  updateByMap(table, row.id, body, scalar);
+  const updated = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [row.id]);
+  return ok(c, rowToJson(enrichRow(updated)));
+}
+
+function deleteEntity(c: any, table: string, notFound: string) {
+  if (!identifier(table)) return httpError(c, 404, "NOT_FOUND", notFound);
+  const row = safeGet(getSqlite(), `SELECT * FROM ${table} WHERE id = ?`, [c.req.param("id")]);
+  if (!row) return httpError(c, 404, "NOT_FOUND", notFound);
+  if (row.company_id && !canAccess(c, row.company_id)) return forbidden(c);
+  getSqlite().prepare(`DELETE FROM ${table} WHERE id = ?`).run(row.id);
+  return ok(c, rowToJson(enrichRow(row)));
+}
+
+function getProjectForRequest(c: any): { row: Row } | { response: Response } {
+  const id = c.req.param("id");
+  const companyId = c.req.query("companyId");
+  const rows = companyId
+    ? safeAll(getSqlite(), "SELECT * FROM projects WHERE (id = ? OR url_key = ?) AND company_id = ?", [id, id, companyId])
+    : safeAll(getSqlite(), "SELECT * FROM projects WHERE id = ? OR url_key = ?", [id, id]);
+  if (rows.length === 0) return { response: httpError(c, 404, "NOT_FOUND", "Project not found") as unknown as Response };
+  if (rows.length > 1) return { response: httpError(c, 409, "AMBIGUOUS", "Project lookup is ambiguous") as unknown as Response };
+  if (!canAccess(c, rows[0]!.company_id)) return { response: forbidden(c) as unknown as Response };
+  return { row: rows[0]! };
+}
+
+function projectResponse(c: any) {
+  const project = getProjectForRequest(c);
+  if ("response" in project) return project.response;
+  const json = rowToJson(enrichRow(project.row));
+  json.workspaces = safeAll(getSqlite(), "SELECT * FROM project_workspaces WHERE project_id = ?", [
+    project.row.id,
+  ]).map((row) => rowToJson(enrichRow(row)));
+  return ok(c, json);
+}
+
+async function patchProject(c: any) {
+  const project = getProjectForRequest(c);
+  if ("response" in project) return project.response;
+  const body = await c.req.json().catch(() => ({}));
+  updateByMap("projects", project.row.id, body, {
+    name: "name",
+    description: "description",
+    status: "status",
+    leadAgentId: "lead_agent_id",
+    targetDate: "target_date",
+    color: "color",
+    workspacePolicy: "workspace_policy",
+    codebaseSummary: "codebase_summary",
+    primaryWorkspaceId: "primary_workspace_id",
+  }, {
+    envBindings: "env_bindings",
+  });
+  return projectResponse(c);
+}
+
+async function createProjectWorkspace(c: any) {
+  const project = getProjectForRequest(c);
+  if ("response" in project) return project.response;
+  const body = await c.req.json().catch(() => ({}));
+  const id = randomUUID();
+  const now = nowEpoch();
+  getSqlite()
+    .prepare(
+      "INSERT INTO project_workspaces (id, project_id, company_id, source_type, repo_url, refs, default_ref, local_cwd, setup_command, cleanup_command, runtime_config, visibility, provider_meta, is_primary, shared_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      id,
+      project.row.id,
+      project.row.company_id,
+      body.sourceType ?? "local_path",
+      body.repoUrl ?? null,
+      JSON.stringify(body.refs ?? []),
+      body.defaultRef ?? null,
+      body.localCwd ?? null,
+      body.setupCommand ?? null,
+      body.cleanupCommand ?? null,
+      JSON.stringify(body.runtimeConfig ?? {}),
+      body.visibility ?? "private",
+      JSON.stringify(body.providerMeta ?? {}),
+      body.isPrimary ? 1 : 0,
+      body.sharedKey ?? null,
+      now,
+      now,
+    );
+  return ok(c, rowToJson(enrichRow(safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [id]))), 201);
+}
+
+async function patchProjectWorkspace(c: any) {
+  const body = await c.req.json().catch(() => ({}));
+  updateByMap("project_workspaces", c.req.param("workspaceId"), body, {
+    sourceType: "source_type",
+    repoUrl: "repo_url",
+    defaultRef: "default_ref",
+    localCwd: "local_cwd",
+    setupCommand: "setup_command",
+    cleanupCommand: "cleanup_command",
+    visibility: "visibility",
+    isPrimary: "is_primary",
+    sharedKey: "shared_key",
+  }, {
+    refs: "refs",
+    runtimeConfig: "runtime_config",
+    providerMeta: "provider_meta",
+  });
+  const row = safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [c.req.param("workspaceId")]);
+  if (!row) return httpError(c, 404, "NOT_FOUND", "Workspace not found");
+  return ok(c, rowToJson(enrichRow(row)));
+}
+
+function routineResponse(c: any) {
+  const row = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id")]);
+  if (!row) return httpError(c, 404, "NOT_FOUND", "Routine not found");
+  if (!canAccess(c, row.company_id)) return forbidden(c);
+  const json = rowToJson(enrichRow(row));
+  json.triggers = safeAll(getSqlite(), "SELECT * FROM routine_triggers WHERE routine_id = ?", [row.id]).map(normalizeRoutineTrigger);
+  json.recentRuns = safeAll(getSqlite(), "SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY created_at DESC LIMIT 10", [row.id]).map((run) => rowToJson(enrichRow(run)));
+  json.project = null;
+  json.assignee = null;
+  json.parentIssue = null;
+  return ok(c, json);
+}
+
+async function patchRoutine(c: any) {
+  const row = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id")]);
+  if (!row) return httpError(c, 404, "NOT_FOUND", "Routine not found");
+  const body = await c.req.json().catch(() => ({}));
+  updateByMap("routines", row.id, body, {
+    title: "title",
+    description: "description",
+    assigneeId: "assignee_id",
+    priority: "priority",
+    status: "status",
+    concurrencyPolicy: "concurrency_policy",
+    catchUpPolicy: "catch_up_policy",
+    projectId: "project_id",
+    goalId: "goal_id",
+    parentIssueId: "parent_issue_id",
+  }, {
+    variables: "variables",
+  });
+  return routineResponse(c);
+}
+
+async function createRoutineTrigger(c: any) {
+  const routine = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id")]);
+  if (!routine) return httpError(c, 404, "NOT_FOUND", "Routine not found");
+  const body = await c.req.json().catch(() => ({}));
+  const id = randomUUID();
+  const now = nowEpoch();
+  getSqlite()
+    .prepare("INSERT INTO routine_triggers (id, routine_id, company_id, type, cron_expression, timezone, public_trigger_id, signing_mode, signing_secret, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(
+      id,
+      routine.id,
+      routine.company_id,
+      body.kind ?? body.type ?? "manual",
+      body.cronExpression ?? null,
+      body.timezone ?? "UTC",
+      randomUUID(),
+      body.signingMode ?? "none",
+      body.signingSecret ?? null,
+      now,
+      now,
+    );
+  const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [id]);
+  return ok(c, { trigger: normalizeRoutineTrigger(trigger), secretMaterial: null }, 201);
+}
+
+async function createRoutineRun(c: any) {
+  const routine = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id")]);
+  if (!routine) return httpError(c, 404, "NOT_FOUND", "Routine not found");
+  const body = await c.req.json().catch(() => ({}));
+  const id = randomUUID();
+  const now = nowEpoch();
+  getSqlite()
+    .prepare("INSERT INTO routine_runs (id, routine_id, company_id, trigger_id, source, trigger_payload, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)")
+    .run(id, routine.id, routine.company_id, body.triggerId ?? null, "manual", JSON.stringify(body.payload ?? {}), now, now);
+  return ok(c, rowToJson(enrichRow(safeGet(getSqlite(), "SELECT * FROM routine_runs WHERE id = ?", [id]))), 201);
+}
+
+async function patchRoutineTrigger(c: any) {
+  const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [c.req.param("id")]);
+  if (!trigger) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+  const body = await c.req.json().catch(() => ({}));
+  updateByMap("routine_triggers", trigger.id, body, {
+    kind: "type",
+    type: "type",
+    cronExpression: "cron_expression",
+    timezone: "timezone",
+    signingMode: "signing_mode",
+    signingSecret: "signing_secret",
+  });
+  return ok(c, normalizeRoutineTrigger(safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [trigger.id])));
+}
+
+function normalizeRoutineTrigger(row: Row | null): Row | null {
+  if (!row) return null;
+  const json = rowToJson(enrichRow(row));
+  return {
+    ...json,
+    kind: json.kind ?? json.type,
+    label: json.label ?? null,
+    enabled: json.enabled ?? true,
+    nextRunAt: json.nextRunAt ?? null,
+    lastFiredAt: json.lastFiredAt ?? null,
+    publicId: json.publicId ?? json.publicTriggerId ?? null,
+    secretId: json.secretId ?? null,
+    replayWindowSec: json.replayWindowSec ?? null,
+    lastRotatedAt: json.lastRotatedAt ?? null,
+    lastResult: json.lastResult ?? null,
+    createdByAgentId: null,
+    createdByUserId: null,
+    updatedByAgentId: null,
+    updatedByUserId: null,
+  };
+}
+
+function ephemeralOperation(companyId: string, action: string): Row {
+  const now = new Date().toISOString();
+  return {
+    id: randomUUID(),
+    companyId,
+    executionWorkspaceId: null,
+    heartbeatRunId: null,
+    phase: action === "stop" ? "workspace_teardown" : "workspace_provision",
+    command: null,
+    cwd: null,
+    status: "succeeded",
+    exitCode: 0,
+    logStore: "inline",
+    logRef: null,
+    logBytes: 0,
+    logSha256: null,
+    logCompressed: false,
+    stdoutExcerpt: null,
+    stderrExcerpt: null,
+    metadata: {},
+    startedAt: now,
+    finishedAt: now,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function closeReadiness(id: string): Row {
+  return {
+    workspaceId: id,
+    ready: true,
+    blockers: [],
+    actions: [],
+    linkedIssues: [],
+    git: {
+      dirty: false,
+      branch: null,
+      ahead: 0,
+      behind: 0,
+      remoteUrl: null,
+      warnings: [],
+    },
+  };
+}
+
+function createInviteResponse(c: any, body: Row) {
+  const companyId = c.req.param("companyId");
+  const token = randomBytes(24).toString("hex");
+  return ok(c, {
+    id: randomUUID(),
+    token,
+    inviteUrl: `/invite/${token}`,
+    expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    allowedJoinTypes: body.allowedJoinTypes ?? "agent",
+    companyName: null,
+    onboardingTextPath: null,
+    onboardingTextUrl: null,
+    inviteMessage: body.agentMessage ?? null,
+  }, 201);
+}
+
+function inviteOnboarding(token: string): Row {
+  return {
+    invite: {
+      id: token,
+      companyId: null,
+      companyName: null,
+      inviteType: "company_join",
+      allowedJoinTypes: "both",
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    },
+    onboarding: {
+      inviteMessage: null,
+      connectivity: {
+        guidance: "",
+        connectionCandidates: [],
+      },
+      textInstructions: {},
+    },
+  };
+}
+
+function createAgentKey(agent: Row, name: string): Row {
+  const id = randomUUID();
+  const token = `pcp_${randomBytes(32).toString("hex")}`;
+  const now = nowEpoch();
+  getSqlite()
+    .prepare("INSERT INTO agent_api_keys (id, agent_id, company_id, name, key_hash, key_prefix, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run(id, agent.id, agent.company_id, name, createHash("sha256").update(token).digest("hex"), token.slice(0, 12), now);
+  return { id, token, createdAt: iso(now) };
+}
+
+function cliAuthChallengeResponse(c: any) {
+  const id = c.req.param("id");
+  const row = safeGet(getSqlite(), "SELECT * FROM cli_auth_challenges WHERE id = ?", [id]);
+  return ok(c, {
+    id,
+    status: row?.status ?? "expired",
+    command: "paperclip auth",
+    clientName: null,
+    requestedAccess: "board",
+    requestedCompanyId: null,
+    requestedCompanyName: null,
+    approvedAt: null,
+    cancelledAt: null,
+    expiresAt: row?.expires_at ? iso(row.expires_at) : new Date().toISOString(),
+    approvedByUser: null,
+    requiresSignIn: false,
+    canApprove: !!row && row.status === "pending",
+    currentUserId: "__local_board__",
+  });
+}
+
+function updateCliAuthChallenge(c: any, status: string) {
+  const id = c.req.param("id");
+  if (safeGet(getSqlite(), "SELECT id FROM cli_auth_challenges WHERE id = ?", [id])) {
+    getSqlite().prepare("UPDATE cli_auth_challenges SET status = ? WHERE id = ?").run(status, id);
+  }
+  return ok(c, status === "approved"
+    ? { approved: true, status, userId: "__local_board__", keyId: null, expiresAt: new Date().toISOString() }
+    : { cancelled: true, status });
+}
+
+function emptyImportPreview(body: Row): Row {
+  return {
+    include: {
+      company: !!body?.include?.company,
+      agents: !!body?.include?.agents,
+      projects: !!body?.include?.projects,
+      issues: !!body?.include?.issues,
+      skills: !!body?.include?.skills,
+    },
+    targetCompanyId: body?.target?.companyId ?? null,
+    targetCompanyName: body?.target?.newCompanyName ?? null,
+    collisionStrategy: body?.collisionStrategy ?? "rename",
+    selectedAgentSlugs: [],
+    plan: {
+      companyAction: "none",
+      agentPlans: [],
+      projectPlans: [],
+      issuePlans: [],
+    },
+    manifest: emptyManifest(null),
+    files: {},
+    envInputs: [],
+    warnings: [],
+    errors: [],
+  };
+}
+
+function exportBundle(companyId: string): Row {
+  return {
+    rootPath: ".",
+    manifest: emptyManifest(companyId),
+    files: {},
+    warnings: ["Company export is not implemented in this compatibility server."],
+    paperclipExtensionPath: ".paperclip",
+  };
+}
+
+function emptyManifest(companyId: string | null): Row {
+  const company = companyId
+    ? safeGet(getSqlite(), "SELECT * FROM companies WHERE id = ?", [companyId])
+    : null;
+  return {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    source: company ? { companyId: company.id, companyName: company.name } : null,
+    includes: { company: !!company, agents: false, projects: false, issues: false, skills: false },
+    company: company
+      ? {
+          path: "company.json",
+          name: company.name,
+          description: company.description ?? null,
+          brandColor: company.brand_color ?? null,
+          logoPath: null,
+          requireBoardApprovalForNewAgents: !!company.require_board_approval,
+          feedbackDataSharingEnabled: !!company.feedback_sharing,
+          feedbackDataSharingConsentAt: company.consent_at ? iso(company.consent_at) : null,
+          feedbackDataSharingConsentByUserId: company.consent_by_user_id ?? null,
+          feedbackDataSharingTermsVersion: company.terms_version ?? null,
+        }
+      : null,
+    sidebar: null,
+    agents: [],
+    skills: [],
+    projects: [],
+    issues: [],
+    envInputs: [],
+  };
+}

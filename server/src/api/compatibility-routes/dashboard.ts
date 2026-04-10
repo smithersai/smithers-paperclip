@@ -4,7 +4,7 @@
 
 import { Hono } from "hono";
 import { getSqlite } from "../../domain/db/client.js";
-import { httpError } from "../helpers.js";
+import { httpError, toJson } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 
@@ -15,7 +15,7 @@ export function dashboardRoutes() {
 
   // GET / — dashboard summary
   app.get("/", (c) => {
-    const companyId = c.req.param("companyId");
+    const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
 
     const company = db
@@ -31,7 +31,9 @@ export function dashboardRoutes() {
         `SELECT
            COUNT(*) as total,
            SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active,
+           SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) as running,
            SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) as paused,
+           SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error,
            SUM(CASE WHEN status = 'terminated' THEN 1 ELSE 0 END) as terminated
          FROM agents WHERE company_id = ?`
       )
@@ -88,13 +90,52 @@ export function dashboardRoutes() {
         .get(companyId) as { cnt: number }
     ).cnt;
 
+    const activeBudgetIncidents = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM budget_incidents WHERE company_id = ? AND status = 'active'"
+        )
+        .get(companyId) as { cnt: number }
+    ).cnt;
+    const pendingBudgetApprovals = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM approvals WHERE company_id = ? AND status = 'pending' AND type LIKE 'budget%'"
+        )
+        .get(companyId) as { cnt: number }
+    ).cnt;
+    const pausedAgents = agentCounts.paused ?? 0;
+    const pausedProjects = (
+      db
+        .prepare("SELECT COUNT(*) as cnt FROM projects WHERE company_id = ? AND status = 'paused'")
+        .get(companyId) as { cnt: number }
+    ).cnt;
+    const openTasks =
+      (issueCounts.backlog ?? 0) +
+      (issueCounts.todo ?? 0) +
+      (issueCounts.in_progress ?? 0) +
+      (issueCounts.in_review ?? 0);
+    const monthSpendCents = Math.round(Number(currentMonthSpend ?? 0));
+    const monthBudgetCents = Math.round(Number(monthlyBudget ?? 0));
+    const monthUtilizationPercent =
+      monthBudgetCents > 0 ? Math.round((monthSpendCents / monthBudgetCents) * 100) : 0;
+
     return c.json({
       data: {
+        companyId,
         agents: {
-          total: agentCounts.total ?? 0,
           active: agentCounts.active ?? 0,
+          running: agentCounts.running ?? 0,
           paused: agentCounts.paused ?? 0,
+          error: agentCounts.error ?? 0,
+          total: agentCounts.total ?? 0,
           terminated: agentCounts.terminated ?? 0,
+        },
+        tasks: {
+          open: openTasks,
+          inProgress: issueCounts.in_progress ?? 0,
+          blocked: 0,
+          done: issueCounts.done ?? 0,
         },
         issues: {
           total: issueCounts.total ?? 0,
@@ -108,19 +149,22 @@ export function dashboardRoutes() {
         projectCount,
         pendingApprovals,
         activeRuns,
+        costs: {
+          monthSpendCents,
+          monthBudgetCents,
+          monthUtilizationPercent,
+        },
+        budgets: {
+          activeIncidents: activeBudgetIncidents,
+          pendingApprovals: pendingBudgetApprovals,
+          pausedAgents,
+          pausedProjects,
+        },
         spend: {
           currentMonth: currentMonthSpend,
           budget: monthlyBudget,
         },
-        recentActivity: recentActivity.map((r: any) => ({
-          id: r.id,
-          actorType: r.actor_type,
-          actorId: r.actor_id,
-          action: r.action,
-          entityType: r.entity_type,
-          entityId: r.entity_id,
-          createdAt: r.created_at,
-        })),
+        recentActivity: recentActivity.map((r) => toJson(r)),
       },
     });
   });

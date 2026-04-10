@@ -1,7 +1,7 @@
 /** @jsxImportSource smithers-orchestrator */
-import { Approval } from "smithers-orchestrator";
+import { randomUUID } from "node:crypto";
 import { Workflow, Task, Sequence, smithers, outputs } from "./schemas.js";
-import { TokenLimiter, TryCatchFinally } from "smithers-orchestrator";
+import { TryCatchFinally } from "smithers-orchestrator";
 import { fromAgentRecord } from "../agents/factory.js";
 import { getSqlite } from "../domain/db/client.js";
 
@@ -21,6 +21,11 @@ export default smithers((ctx) => {
   const preflight = ctx.outputMaybe(outputs.preflight, { nodeId: "preflight" });
   const checkout = ctx.outputMaybe(outputs.checkout, { nodeId: "checkout" });
   const execution = ctx.outputMaybe(outputs.execution, { nodeId: "execute" });
+  const checkoutRequired = Boolean(preflight && !preflight.blocked && preflight.issueId);
+  const checkoutReady = !checkoutRequired || checkout?.acquired === true;
+  const checkoutFailed = Boolean(checkoutRequired && checkout && !checkout.acquired);
+  const shouldExecute = Boolean(preflight && !preflight.blocked && checkoutReady);
+  const shouldFinalizeWithoutExecution = Boolean(preflight?.blocked || checkoutFailed);
 
   return (
     <Workflow name="agent.heartbeat">
@@ -32,23 +37,61 @@ export default smithers((ctx) => {
               {() => {
                 const db = getSqlite();
                 const agent = db.prepare("SELECT * FROM agents WHERE id = ? AND company_id = ?").get(input.agentId, input.companyId) as any;
-                if (!agent) return { blocked: true, reason: "Agent not found", agentId: input.agentId, companyId: input.companyId, issueId: null, projectId: null, runtimeType: "unknown", runtimeConfig: {}, timeoutMs: 0 };
-                if (agent.status === "paused" || agent.status === "terminated" || agent.status === "pending_approval") {
-                  return { blocked: true, reason: `Agent is ${agent.status}`, agentId: input.agentId, companyId: input.companyId, issueId: null, projectId: null, runtimeType: agent.runtime_type, runtimeConfig: JSON.parse(agent.runtime_config || "{}"), timeoutMs: 0 };
+                if (!agent) {
+                  return blockedPreflight(input, "Agent not found", {
+                    runtimeType: "unknown",
+                    runtimeConfig: {},
+                  });
+                }
+
+                const config = parseRuntimeConfig(agent.runtime_config);
+                const issue = input.issueId
+                  ? db.prepare("SELECT id, project_id FROM issues WHERE id = ? AND company_id = ?").get(input.issueId, input.companyId) as any
+                  : null;
+                if (input.issueId && !issue) {
+                  return blockedPreflight(input, "Issue not found", {
+                    runtimeType: agent.runtime_type,
+                    runtimeConfig: config,
+                  });
+                }
+
+                if (agent.status === "paused" || agent.status === "terminated" || agent.status === "pending_approval" || agent.status === "running") {
+                  return blockedPreflight(input, `Agent is ${agent.status}`, {
+                    projectId: issue?.project_id || null,
+                    runtimeType: agent.runtime_type,
+                    runtimeConfig: config,
+                  });
                 }
                 // Check company status
                 const company = db.prepare("SELECT status FROM companies WHERE id = ?").get(input.companyId) as any;
-                if (company?.status === "paused") return { blocked: true, reason: "Company is paused", agentId: input.agentId, companyId: input.companyId, issueId: null, projectId: null, runtimeType: agent.runtime_type, runtimeConfig: {}, timeoutMs: 0 };
+                if (!company) {
+                  return blockedPreflight(input, "Company not found", {
+                    projectId: issue?.project_id || null,
+                    runtimeType: agent.runtime_type,
+                    runtimeConfig: config,
+                  });
+                }
+                if (company.status === "paused") {
+                  return blockedPreflight(input, "Company is paused", {
+                    projectId: issue?.project_id || null,
+                    runtimeType: agent.runtime_type,
+                    runtimeConfig: config,
+                  });
+                }
 
                 // Check budget hard stop
                 const incident = db.prepare("SELECT id FROM budget_incidents WHERE company_id = ? AND status = 'active'").get(input.companyId) as any;
-                if (incident) return { blocked: true, reason: "Budget hard stop active", agentId: input.agentId, companyId: input.companyId, issueId: null, projectId: null, runtimeType: agent.runtime_type, runtimeConfig: {}, timeoutMs: 0 };
-
-                const config = JSON.parse(agent.runtime_config || "{}");
-                const issue = input.issueId ? db.prepare("SELECT project_id FROM issues WHERE id = ?").get(input.issueId) as any : null;
+                if (incident) {
+                  return blockedPreflight(input, "Budget hard stop active", {
+                    projectId: issue?.project_id || null,
+                    runtimeType: agent.runtime_type,
+                    runtimeConfig: config,
+                  });
+                }
 
                 // Update agent to running
                 const now = Math.floor(Date.now() / 1000);
+                ensureHeartbeatRun(db, ctx.runId, input, issue?.project_id || null, now);
                 db.prepare("UPDATE agents SET status = 'running', last_heartbeat_at = ?, updated_at = ? WHERE id = ?").run(now, now, input.agentId);
 
                 return {
@@ -59,7 +102,7 @@ export default smithers((ctx) => {
                   projectId: issue?.project_id || null,
                   runtimeType: agent.runtime_type,
                   runtimeConfig: config,
-                  timeoutMs: config.timeoutMs || 30 * 60 * 1000,
+                  timeoutMs: typeof config.timeoutMs === "number" ? config.timeoutMs : 30 * 60 * 1000,
                 };
               }}
             </Task>
@@ -72,9 +115,12 @@ export default smithers((ctx) => {
                   const now = Math.floor(Date.now() / 1000);
                   const result = db.prepare(`
                     UPDATE issues SET agent_assignee_id = ?, status = 'in_progress',
-                    started_at = COALESCE(started_at, ?), execution_lock_at = ?, updated_at = ?
+                    started_at = COALESCE(started_at, ?), execution_lock_at = ?,
+                    checkout_run_id = COALESCE(checkout_run_id, ?),
+                    execution_run_id = COALESCE(execution_run_id, ?),
+                    updated_at = ?
                     WHERE id = ? AND company_id = ? AND status IN ('backlog', 'todo')
-                  `).run(input.agentId, now, now, now, preflight.issueId, input.companyId);
+                  `).run(input.agentId, now, now, ctx.runId, ctx.runId, now, preflight.issueId, input.companyId);
                   return {
                     issueId: preflight.issueId,
                     acquired: result.changes > 0,
@@ -84,37 +130,67 @@ export default smithers((ctx) => {
               </Task>
             ) : null}
 
-            {/* Step 3: Execute agent with Smithers Aspects for cost tracking */}
-            {preflight && !preflight.blocked ? (
-              <TokenLimiter max={200000} perTask={50000} onExceeded="warn">
-                <Task
-                  id="execute"
-                  output={outputs.execution}
-                  agent={fromAgentRecord({
-                    runtimeType: preflight.runtimeType,
-                    runtimeConfig: preflight.runtimeConfig,
-                    name: input.agentId,
-                  })}
-                  timeoutMs={preflight.timeoutMs}
-                >
-                  {buildPrompt(input, preflight, checkout)}
-                </Task>
-              </TokenLimiter>
+            {/* Step 3: Execute agent */}
+            {shouldExecute ? (
+              <Task
+                id="execute"
+                output={outputs.execution}
+                agent={fromAgentRecord({
+                  runtimeType: preflight.runtimeType,
+                  runtimeConfig: preflight.runtimeConfig,
+                  name: input.agentId,
+                })}
+                timeoutMs={preflight.timeoutMs}
+              >
+                {buildPrompt(input, preflight, checkout)}
+              </Task>
             ) : null}
 
             {/* Step 4: Post-process — record costs, update state */}
-            {execution ? (
+            {shouldFinalizeWithoutExecution ? (
               <Task id="postprocess" output={outputs.runResult}>
                 {() => {
                   const db = getSqlite();
                   const now = Math.floor(Date.now() / 1000);
+                  const error = preflight?.reason || checkout?.conflict || "Heartbeat did not run";
+
+                  if (preflight?.issueId && checkout?.acquired) {
+                    db.prepare("UPDATE issues SET execution_lock_at = NULL, updated_at = ? WHERE id = ?").run(now, preflight.issueId);
+                  }
+                  if (checkoutFailed) {
+                    db.prepare("UPDATE agents SET status = 'active', updated_at = ? WHERE id = ? AND status = 'running'").run(now, input.agentId);
+                  }
+                  finishHeartbeatRun(db, ctx.runId, {
+                    status: "failed",
+                    inputTokens: 0,
+                    outputTokens: 0,
+                    costCents: 0,
+                    sessionId: null,
+                    error,
+                    now,
+                  });
+                  updateWakeupStatus(db, input.wakeupRequestId, "failed", ctx.runId, now);
+
+                  return {
+                    status: "failed" as const,
+                    summary: error,
+                    costCents: 0,
+                    error,
+                  };
+                }}
+              </Task>
+            ) : execution ? (
+              <Task id="postprocess" output={outputs.runResult}>
+                {() => {
+                  const db = getSqlite();
+                  const now = Math.floor(Date.now() / 1000);
+                  const status = execution.error ? "failed" : "succeeded";
 
                   // Record cost
                   if (execution.costCents > 0) {
-                    const { randomUUID } = require("node:crypto");
-                    db.prepare(`INSERT INTO cost_events (id, company_id, agent_id, issue_id, cost_cents, input_tokens, output_tokens, occurred_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-                      randomUUID(), input.companyId, input.agentId, preflight?.issueId || null,
-                      execution.costCents, execution.inputTokens, execution.outputTokens, now, now
+                    db.prepare(`INSERT INTO cost_events (id, company_id, agent_id, issue_id, project_id, heartbeat_run_id, cost_cents, input_tokens, output_tokens, occurred_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+                      randomUUID(), input.companyId, input.agentId, preflight?.issueId || null, preflight?.projectId || null,
+                      ctx.runId, execution.costCents, execution.inputTokens, execution.outputTokens, now, now
                     );
                     db.prepare("UPDATE agents SET current_month_spend = current_month_spend + ?, updated_at = ? WHERE id = ?").run(execution.costCents, now, input.agentId);
                     db.prepare("UPDATE companies SET current_month_spend = current_month_spend + ?, updated_at = ? WHERE id = ?").run(execution.costCents, now, input.companyId);
@@ -127,12 +203,22 @@ export default smithers((ctx) => {
 
                   // Update agent status
                   db.prepare("UPDATE agents SET status = 'active', updated_at = ? WHERE id = ?").run(now, input.agentId);
+                  finishHeartbeatRun(db, ctx.runId, {
+                    status,
+                    inputTokens: execution.inputTokens,
+                    outputTokens: execution.outputTokens,
+                    costCents: execution.costCents,
+                    sessionId: execution.sessionId ?? null,
+                    error: execution.error ?? null,
+                    now,
+                  });
+                  updateWakeupStatus(db, input.wakeupRequestId, status === "succeeded" ? "completed" : "failed", ctx.runId, now);
 
                   return {
-                    status: execution.error ? "failed" : "succeeded" as const,
+                    status: status as "succeeded" | "failed",
                     summary: execution.output?.slice(0, 500),
                     costCents: execution.costCents,
-                    error: execution.error,
+                    error: execution.error ?? null,
                   };
                 }}
               </Task>
@@ -145,8 +231,22 @@ export default smithers((ctx) => {
               // Ensure agent returns to active on failure
               const db = getSqlite();
               const now = Math.floor(Date.now() / 1000);
+              const message = error instanceof Error ? error.message : String(error);
+              if (input.issueId) {
+                db.prepare("UPDATE issues SET execution_lock_at = NULL, updated_at = ? WHERE id = ? AND agent_assignee_id = ?").run(now, input.issueId, input.agentId);
+              }
+              finishHeartbeatRun(db, ctx.runId, {
+                status: "failed",
+                inputTokens: 0,
+                outputTokens: 0,
+                costCents: 0,
+                sessionId: null,
+                error: message,
+                now,
+              });
+              updateWakeupStatus(db, input.wakeupRequestId, "failed", ctx.runId, now);
               db.prepare("UPDATE agents SET status = 'error', updated_at = ? WHERE id = ?").run(now, input.agentId);
-              return { status: "failed" as const, costCents: 0, error: String(error) };
+              return { status: "failed" as const, costCents: 0, error: message };
             }}
           </Task>
         )}
@@ -154,6 +254,120 @@ export default smithers((ctx) => {
     </Workflow>
   );
 });
+
+function parseRuntimeConfig(value: unknown): Record<string, any> {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, any>;
+  }
+  if (typeof value !== "string" || !value.trim()) return {};
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function blockedPreflight(
+  input: HeartbeatInput,
+  reason: string,
+  details: {
+    projectId?: string | null;
+    runtimeType: string;
+    runtimeConfig: Record<string, unknown>;
+  },
+) {
+  return {
+    blocked: true,
+    reason,
+    agentId: input.agentId,
+    companyId: input.companyId,
+    issueId: input.issueId || null,
+    projectId: details.projectId ?? null,
+    runtimeType: details.runtimeType,
+    runtimeConfig: details.runtimeConfig,
+    timeoutMs: 0,
+  };
+}
+
+function ensureHeartbeatRun(
+  db: any,
+  runId: string,
+  input: HeartbeatInput,
+  projectId: string | null,
+  now: number,
+) {
+  db.prepare(`
+    INSERT OR IGNORE INTO heartbeat_runs
+    (id, company_id, agent_id, issue_id, project_id, source, trigger_detail, reason, status, wakeup_request_id, started_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
+  `).run(
+    runId,
+    input.companyId,
+    input.agentId,
+    input.issueId || null,
+    projectId,
+    input.source,
+    input.triggerDetail || null,
+    input.reason || null,
+    input.wakeupRequestId || null,
+    now,
+    now,
+    now,
+  );
+  db.prepare(`
+    UPDATE heartbeat_runs
+    SET status = 'running', project_id = COALESCE(project_id, ?), started_at = COALESCE(started_at, ?), updated_at = ?
+    WHERE id = ?
+  `).run(projectId, now, now, runId);
+  updateWakeupStatus(db, input.wakeupRequestId, "claimed", runId, now);
+}
+
+function finishHeartbeatRun(
+  db: any,
+  runId: string,
+  result: {
+    status: "succeeded" | "failed" | "cancelled";
+    inputTokens: number;
+    outputTokens: number;
+    costCents: number;
+    sessionId: string | null;
+    error: string | null;
+    now: number;
+  },
+) {
+  db.prepare(`
+    UPDATE heartbeat_runs
+    SET status = ?, input_tokens = ?, output_tokens = ?, cost_cents = ?, error = ?,
+        session_id = ?, finished_at = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    result.status,
+    result.inputTokens,
+    result.outputTokens,
+    result.costCents,
+    result.error,
+    result.sessionId,
+    result.now,
+    result.now,
+    runId,
+  );
+}
+
+function updateWakeupStatus(
+  db: any,
+  wakeupRequestId: string | null | undefined,
+  status: "claimed" | "completed" | "failed",
+  runId: string,
+  now: number,
+) {
+  if (!wakeupRequestId) return;
+  db.prepare(`
+    UPDATE wakeup_requests
+    SET status = ?, claimed_by_run_id = COALESCE(claimed_by_run_id, ?), updated_at = ?
+    WHERE id = ?
+  `).run(status, runId, now, wakeupRequestId);
+}
 
 function buildPrompt(input: HeartbeatInput, preflight: any, checkout: any): string {
   const db = getSqlite();

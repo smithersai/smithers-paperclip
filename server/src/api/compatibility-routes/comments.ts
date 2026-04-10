@@ -9,6 +9,7 @@ import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js"
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
+import { publishActivityLogged } from "../../events/live-events.js";
 
 export function commentRoutes() {
   const app = new Hono<AppEnv>();
@@ -24,8 +25,8 @@ export function commentRoutes() {
 
     // Verify issue exists and belongs to company
     const issue = db
-      .prepare("SELECT id FROM issues WHERE id = ? AND company_id = ?")
-      .get(issueId, companyId);
+      .prepare("SELECT id, identifier, title, status, priority, agent_assignee_id, human_assignee_id FROM issues WHERE id = ? AND company_id = ?")
+      .get(issueId, companyId) as any;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
@@ -53,8 +54,8 @@ export function commentRoutes() {
 
     // Verify issue exists
     const issue = db
-      .prepare("SELECT id FROM issues WHERE id = ? AND company_id = ?")
-      .get(issueId, companyId);
+      .prepare("SELECT id, identifier, title, status, priority, agent_assignee_id, human_assignee_id FROM issues WHERE id = ? AND company_id = ?")
+      .get(issueId, companyId) as any;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
@@ -132,6 +133,8 @@ export function commentRoutes() {
       now
     );
 
+    publishIssueCommentActivity(companyId, actor, issue, id, body.body, body.heartbeatRunId ?? null);
+
     const row = db.prepare("SELECT * FROM comments WHERE id = ?").get(id);
     return c.json({ data: toJson(enrichRow(row)) }, 201);
   });
@@ -189,4 +192,35 @@ export function commentRoutes() {
   });
 
   return app;
+}
+
+function publishIssueCommentActivity(
+  companyId: string | undefined,
+  actor: Actor | undefined,
+  issue: any,
+  commentId: string,
+  body: string,
+  heartbeatRunId: string | null,
+) {
+  publishActivityLogged(companyId, {
+    actorType: actor?.type ?? "system",
+    actorId: actor?.id ?? null,
+    action: "issue.comment_added",
+    entityType: "issue",
+    entityId: issue.id,
+    runId: heartbeatRunId,
+    details: {
+      commentId,
+      heartbeatRunId,
+      identifier: issue.identifier ?? null,
+      issueIdentifier: issue.identifier ?? null,
+      title: issue.title ?? null,
+      issueTitle: issue.title ?? null,
+      status: issue.status ?? null,
+      priority: issue.priority ?? null,
+      assigneeAgentId: issue.agent_assignee_id ?? null,
+      assigneeUserId: issue.human_assignee_id ?? null,
+      bodySnippet: body.replace(/\s+/g, " ").slice(0, 180),
+    },
+  });
 }

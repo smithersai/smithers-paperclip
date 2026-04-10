@@ -16,6 +16,7 @@ import {
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
+import { publishActivityLogged } from "../../events/live-events.js";
 
 const VALID_STATUSES = [
   "backlog",
@@ -202,7 +203,8 @@ export function issueRoutes() {
        VALUES (?, ?, ?, ?, 'created', 'issue', ?, ?)`
     ).run(randomUUID(), companyId, actor.type, actor.id, id, now);
 
-    const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id);
+    const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id) as any;
+    publishIssueActivity(companyId, actor, "issue.created", row);
     return c.json({ data: toJson(enrichRow(row)) }, 201);
   });
 
@@ -358,7 +360,8 @@ export function issueRoutes() {
       nowEpoch()
     );
 
-    const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id);
+    const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id) as any;
+    publishIssueActivity(companyId, actor, "issue.updated", row, buildIssueUpdateDetails(existing, row, body));
     return c.json({ data: toJson(enrichRow(row)) });
   });
 
@@ -375,6 +378,9 @@ export function issueRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
 
+    publishIssueActivity(companyId, c.get("actor") as Actor, "issue.deleted", { id }, {
+      deleted: true,
+    });
     db.prepare("DELETE FROM issues WHERE id = ?").run(id);
     return c.json({ data: { id, deleted: true } });
   });
@@ -435,7 +441,13 @@ export function issueRoutes() {
       return httpError(c, status, result.error as string, result.message as string);
     }
 
-    const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id);
+    const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id) as any;
+    publishIssueActivity(companyId, actor, "issue.updated", row, {
+      status: row.status,
+      checkoutRunId: result.runId,
+      executionRunId: result.runId,
+      source: "checkout",
+    });
     return c.json({ data: toJson(enrichRow(row)) });
   });
 
@@ -460,7 +472,12 @@ export function issueRoutes() {
       "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL, execution_agent_key = NULL, execution_lock_at = NULL, updated_at = ? WHERE id = ?"
     ).run(now, id);
 
-    const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id);
+    const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id) as any;
+    publishIssueActivity(companyId, c.get("actor") as Actor, "issue.updated", row, {
+      source: "release",
+      checkoutRunId: null,
+      executionRunId: null,
+    });
     return c.json({ data: toJson(enrichRow(row)) });
   });
 
@@ -502,6 +519,12 @@ export function issueRoutes() {
       "INSERT INTO issue_labels (id, issue_id, label_id) VALUES (?, ?, ?)"
     ).run(id, issueId, body.labelId);
 
+    const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(issueId) as any;
+    publishIssueActivity(companyId, c.get("actor") as Actor, "issue.updated", row, {
+      labelId: body.labelId,
+      labelsChanged: true,
+    });
+
     return c.json({ data: { id, issueId, labelId: body.labelId } }, 201);
   });
 
@@ -519,12 +542,79 @@ export function issueRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Label not applied to this issue");
     }
 
+    const row = db.prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?").get(issueId, companyId) as any;
     db.prepare("DELETE FROM issue_labels WHERE issue_id = ? AND label_id = ?").run(
       issueId,
       labelId
     );
+    if (row) {
+      publishIssueActivity(companyId, c.get("actor") as Actor, "issue.updated", row, {
+        labelId,
+        labelsChanged: true,
+        removed: true,
+      });
+    }
     return c.json({ data: { issueId, labelId, removed: true } });
   });
 
   return app;
+}
+
+function issueEventDetails(issue: any, extra: Record<string, unknown> = {}) {
+  return {
+    identifier: issue?.identifier ?? null,
+    issueIdentifier: issue?.identifier ?? null,
+    title: issue?.title ?? null,
+    issueTitle: issue?.title ?? null,
+    status: issue?.status ?? null,
+    priority: issue?.priority ?? null,
+    assigneeAgentId: issue?.agent_assignee_id ?? null,
+    assigneeUserId: issue?.human_assignee_id ?? null,
+    projectId: issue?.project_id ?? null,
+    goalId: issue?.goal_id ?? null,
+    ...extra,
+  };
+}
+
+function publishIssueActivity(
+  companyId: string | undefined,
+  actor: Actor | undefined,
+  action: string,
+  issue: any,
+  details: Record<string, unknown> = {},
+) {
+  publishActivityLogged(companyId, {
+    actorType: actor?.type ?? "system",
+    actorId: actor?.id ?? null,
+    action,
+    entityType: "issue",
+    entityId: issue?.id ?? null,
+    details: issueEventDetails(issue, details),
+  });
+}
+
+function buildIssueUpdateDetails(existing: any, updated: any, body: Record<string, unknown>) {
+  const details: Record<string, unknown> = {
+    fields: Object.keys(body),
+  };
+
+  if ("status" in body) {
+    details.status = updated.status;
+    if (
+      (existing.status === "done" || existing.status === "cancelled") &&
+      updated.status !== existing.status
+    ) {
+      details.reopened = true;
+      details.reopenedFrom = existing.status;
+    }
+  }
+  if ("priority" in body) details.priority = updated.priority;
+  if ("title" in body) details.title = updated.title;
+  if ("description" in body) details.description = updated.description;
+  if ("agentAssigneeId" in body) details.assigneeAgentId = updated.agent_assignee_id ?? null;
+  if ("humanAssigneeId" in body) details.assigneeUserId = updated.human_assignee_id ?? null;
+  if ("projectId" in body) details.projectId = updated.project_id ?? null;
+  if ("goalId" in body) details.goalId = updated.goal_id ?? null;
+
+  return details;
 }

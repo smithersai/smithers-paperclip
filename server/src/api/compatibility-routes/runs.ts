@@ -13,6 +13,7 @@ import {
 } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
+import { publishRunStatus } from "../../events/live-events.js";
 
 export function runRoutes() {
   const app = new Hono<AppEnv>();
@@ -137,7 +138,17 @@ export function runRoutes() {
       "UPDATE heartbeat_runs SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ?"
     ).run(now, now, id);
 
-    const updated = db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(id);
+    const updated = db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(id) as any;
+    publishRunStatus(updated.company_id, {
+      runId: updated.id,
+      agentId: updated.agent_id,
+      issueId: updated.issue_id ?? null,
+      projectId: updated.project_id ?? null,
+      status: updated.status,
+      triggerDetail: updated.trigger_detail ?? null,
+      source: updated.source ?? null,
+      finishedAt: new Date(now * 1000).toISOString(),
+    });
     return c.json({ data: toJson(enrichRow(updated)) });
   });
 

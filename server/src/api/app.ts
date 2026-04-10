@@ -10,11 +10,12 @@ import type { AppDatabase } from "../domain/db/client.js";
 import type { ServerConfig } from "../config.js";
 import { authMiddleware, requireAuth, requireBoard } from "./middleware/auth.js";
 import type { AppEnv } from "./types.js";
+import { normalizeResponseTimestamps } from "./helpers.js";
 
 // Route factories
 import { healthRoutes } from "./compatibility-routes/health.js";
 import { companyRoutes } from "./compatibility-routes/companies.js";
-import { agentRoutes } from "./compatibility-routes/agents.js";
+import { agentRoutes, agentTopLevelRoutes } from "./compatibility-routes/agents.js";
 import { goalRoutes } from "./compatibility-routes/goals.js";
 import { projectRoutes } from "./compatibility-routes/projects.js";
 import { issueRoutes } from "./compatibility-routes/issues.js";
@@ -49,6 +50,34 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   // ── Auth middleware (runs on all routes) ──────────────────────────
   app.use("*", authMiddleware(config));
 
+  // Compatibility routes historically returned { data: payload }. The Vite UI
+  // client consumes response bodies directly, so unwrap that envelope once.
+  app.use("*", async (c, next) => {
+    await next();
+
+    const res = c.res;
+    if (res.status >= 400) return;
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!contentType.includes("application/json")) return;
+
+    const body = await res.clone().json().catch(() => undefined);
+    if (!body || Array.isArray(body) || typeof body !== "object") return;
+    if (!Object.prototype.hasOwnProperty.call(body, "data")) return;
+
+    const keys = Object.keys(body);
+    const isDataEnvelope =
+      keys.length === 1 || keys.every((key) => key === "data" || key === "pagination");
+    if (!isDataEnvelope) return;
+
+    const headers = new Headers(res.headers);
+    headers.delete("content-length");
+    c.res = new Response(JSON.stringify(normalizeResponseTimestamps((body as { data: unknown }).data)), {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  });
+
   // ── Public routes ─────────────────────────────────────────────────
   app.route("/health", healthRoutes(config));
 
@@ -63,7 +92,7 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   app.route("/companies", companyRoutes());
 
   // Company-scoped routes (use relative paths within their Hono instances)
-  app.route("/companies/:companyId/agents", agentRoutes());
+  app.route("/companies/:companyId/agents", agentRoutes(config));
   app.route("/companies/:companyId/goals", goalRoutes());
   app.route("/companies/:companyId/projects", projectRoutes());
   app.route("/companies/:companyId/issues", issueRoutes());
@@ -80,6 +109,7 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   app.route("/companies/:companyId/labels", labelRoutes());
 
   // Routes with full internal paths — mount at root
+  app.route("/", agentTopLevelRoutes(config));
   app.route("/", runRoutes());
   app.route("/", assetRoutes());
   app.route("/", secretRoutes());

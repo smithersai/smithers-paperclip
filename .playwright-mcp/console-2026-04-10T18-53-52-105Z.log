@@ -1,0 +1,3 @@
+[  144152ms] [ERROR] Failed to load resource: the server responded with a status of 500 (Internal Server Error) @ http://localhost:5173/api/companies/04fa68d1-73a2-4119-b442-7f566b63d6e7/sidebar-badges:0
+[  145160ms] [ERROR] Failed to load resource: the server responded with a status of 500 (Internal Server Error) @ http://localhost:5173/api/companies/04fa68d1-73a2-4119-b442-7f566b63d6e7/live-runs:0
+[  149165ms] [ERROR] Failed to load resource: the server responded with a status of 500 (Internal Server Error) @ http://localhost:5173/api/companies/04fa68d1-73a2-4119-b442-7f566b63d6e7/live-runs:0

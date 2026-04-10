@@ -8,10 +8,11 @@
 
 import type { Context } from "hono";
 
-/** Convert a snake_case DB row object to camelCase for JSON output. */
-export function toJson(row: any): any {
+/** Convert a snake_case DB row object to camelCase. */
+function camelizeRow(row: any): any {
   if (row === null || row === undefined) return row;
-  if (Array.isArray(row)) return row.map(toJson);
+  if (Array.isArray(row)) return row.map(camelizeRow);
+  if (row instanceof Date) return row.toISOString();
   if (typeof row !== "object") return row;
 
   const out: Record<string, any> = {};
@@ -22,9 +23,15 @@ export function toJson(row: any): any {
   return out;
 }
 
+/** Convert a snake_case DB row object to the UI JSON shape. */
+export function toJson(row: any): any {
+  return enrichRow(row);
+}
+
 /** Parse a JSON text column, returning null on failure. */
-export function parseJsonField(val: string | null | undefined): any {
+export function parseJsonField(val: any): any {
   if (val === null || val === undefined) return null;
+  if (typeof val !== "string") return val;
   try {
     return JSON.parse(val);
   } catch {
@@ -59,6 +66,34 @@ export function nowEpoch(): number {
   return Math.floor(Date.now() / 1000);
 }
 
+/** Convert Unix epoch seconds/milliseconds to an ISO string. */
+export function epochToIso(value: number): string {
+  const millis = value > 1_000_000_000_000 ? value : value * 1000;
+  return new Date(millis).toISOString();
+}
+
+function isTimestampField(key: string): boolean {
+  return key === "timestamp" ? false : /(?:At|Start|End)$/.test(key);
+}
+
+/** Recursively normalize timestamp-like fields in ad hoc response objects. */
+export function normalizeResponseTimestamps(value: any): any {
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) return value.map(normalizeResponseTimestamps);
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value !== "object") return value;
+
+  const out: Record<string, any> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === "number" && isTimestampField(key)) {
+      out[key] = item > 0 ? epochToIso(item) : null;
+    } else {
+      out[key] = normalizeResponseTimestamps(item);
+    }
+  }
+  return out;
+}
+
 /** Generate a URL-safe slug from a name. */
 export function slugify(name: string): string {
   return name
@@ -71,16 +106,20 @@ export function slugify(name: string): string {
 /** Enrich a DB row by parsing known JSON text columns into objects. */
 export function enrichRow(row: any, entityType?: string): any {
   if (!row) return row;
+  if (Array.isArray(row)) return row.map((item) => enrichRow(item, entityType));
   const jsonFields = [
-    "capabilities", "runtimeConfig", "permissions", "metadata",
-    "envBindings", "payload", "variables", "details", "config",
+    "adapterConfig", "capabilities", "runtimeConfig", "permissions", "metadata",
+    "envBindings", "payload", "variables", "details", "config", "data",
     "schema", "categories", "mentionedAgents", "mentionedProjects",
-    "ancestors", "refs", "sessionParams",
+    "ancestors", "refs", "sessionParams", "sessionParamsJson", "stateJson",
     "defaultGrants", "assigneeRuntimeOverrides", "executionPolicy",
     "executionState", "providerMeta", "configSchema",
-    "triggerPayload", "bundleData", "logs", "result",
+    "triggerPayload", "bundleData", "logs", "result", "usageJson",
+    "resultJson", "contextSnapshot", "metadataJson", "stopPolicy",
+    "manifestJson", "configJson", "valueJson", "headers", "changedKeys",
+    "beforeConfig", "afterConfig",
   ];
-  const out = { ...row };
+  const out = { ...camelizeRow(row) };
   for (const field of jsonFields) {
     if (field in out && typeof out[field] === "string") {
       out[field] = parseJsonField(out[field]);
@@ -89,39 +128,57 @@ export function enrichRow(row: any, entityType?: string): any {
 
   // Map DB field names to UI-expected field names
   if (entityType === "company" || out.issuePrefix !== undefined) {
-    // Company: monthlyBudget (real) -> budgetMonthlyCents (cents integer)
-    if ("monthlyBudget" in out) {
-      out.budgetMonthlyCents = out.monthlyBudget ? Math.round(out.monthlyBudget * 100) : 0;
+    if (!("budgetMonthlyCents" in out) && "monthlyBudget" in out) {
+      out.budgetMonthlyCents = out.monthlyBudget ?? 0;
     }
-    if ("currentMonthSpend" in out) {
-      out.spentMonthlyCents = out.currentMonthSpend ? Math.round(out.currentMonthSpend * 100) : 0;
+    if (!("spentMonthlyCents" in out) && "currentMonthSpend" in out) {
+      out.spentMonthlyCents = out.currentMonthSpend ?? 0;
     }
-    if ("requireBoardApproval" in out) {
+    if (!("requireBoardApprovalForNewAgents" in out) && "requireBoardApproval" in out) {
       out.requireBoardApprovalForNewAgents = !!out.requireBoardApproval;
     }
-    if ("feedbackSharing" in out) {
+    if (!("feedbackDataSharingEnabled" in out) && "feedbackSharing" in out) {
       out.feedbackDataSharingEnabled = !!out.feedbackSharing;
-      out.feedbackDataSharingConsentAt = out.consentAt ? new Date(out.consentAt * 1000).toISOString() : null;
+    }
+    if (!("feedbackDataSharingConsentAt" in out)) {
+      out.feedbackDataSharingConsentAt = out.consentAt ? epochToIso(out.consentAt) : null;
+    }
+    if (!("feedbackDataSharingConsentByUserId" in out)) {
       out.feedbackDataSharingConsentByUserId = out.consentByUserId || null;
+    }
+    if (!("feedbackDataSharingTermsVersion" in out)) {
       out.feedbackDataSharingTermsVersion = out.termsVersion || null;
     }
     if ("logoAssetId" in out) {
       out.logoUrl = out.logoAssetId ? `/api/assets/${out.logoAssetId}/content` : null;
     }
+    out.budgetMonthlyCents = Math.round(Number(out.budgetMonthlyCents ?? 0));
+    out.spentMonthlyCents = Math.round(Number(out.spentMonthlyCents ?? 0));
+    out.requireBoardApprovalForNewAgents = !!out.requireBoardApprovalForNewAgents;
+    out.feedbackDataSharingEnabled = !!out.feedbackDataSharingEnabled;
   }
 
-  if (entityType === "agent" || out.runtimeType !== undefined) {
-    // Agent: runtimeType -> adapterType, runtimeConfig -> adapterConfig
-    if ("runtimeType" in out) {
+  if (entityType === "agent" || out.runtimeType !== undefined || out.adapterType !== undefined) {
+    if (!("adapterType" in out) && "runtimeType" in out) {
       out.adapterType = out.runtimeType;
+    }
+    if (!("adapterConfig" in out)) {
       out.adapterConfig = out.runtimeConfig || {};
     }
-    if ("monthlyBudget" in out) {
-      out.budgetMonthlyCents = out.monthlyBudget ? Math.round(out.monthlyBudget * 100) : 0;
+    if (!("runtimeConfig" in out)) {
+      out.runtimeConfig = {};
     }
-    if ("currentMonthSpend" in out) {
-      out.spentMonthlyCents = out.currentMonthSpend ? Math.round(out.currentMonthSpend * 100) : 0;
+    if (!("budgetMonthlyCents" in out) && "monthlyBudget" in out) {
+      out.budgetMonthlyCents = out.monthlyBudget ?? 0;
     }
+    if (!("spentMonthlyCents" in out) && "currentMonthSpend" in out) {
+      out.spentMonthlyCents = out.currentMonthSpend ?? 0;
+    }
+    out.adapterConfig = out.adapterConfig || {};
+    out.runtimeConfig = out.runtimeConfig || {};
+    out.permissions = out.permissions || {};
+    out.budgetMonthlyCents = Math.round(Number(out.budgetMonthlyCents ?? 0));
+    out.spentMonthlyCents = Math.round(Number(out.spentMonthlyCents ?? 0));
   }
 
   // Convert epoch timestamps to ISO strings for the UI
@@ -131,12 +188,19 @@ export function enrichRow(row: any, entityType?: string): any {
     "expiresAt", "claimedAt", "revokedAt", "decidedAt", "decisionAt",
     "archivedAt", "stoppedAt", "lastTriggeredAt", "lastEnqueuedAt",
     "lastRunAt", "lastDeliveryAt", "lastInvokedAt", "occurredAt",
-    "resolvedAt", "readAt",
+    "resolvedAt", "readAt", "installedAt", "nextRunAt", "lastFiredAt",
+    "triggeredAt", "requestedAt", "lastUsedAt", "openedAt", "closedAt",
+    "cleanupEligibleAt", "processStartedAt", "executionLockAt",
+    "approvedAt", "lastCrashAt", "nextRestartAt", "windowStart", "windowEnd",
   ];
   for (const field of timestampFields) {
-    if (field in out && typeof out[field] === "number" && out[field] > 0) {
-      out[field] = new Date(out[field] * 1000).toISOString();
+    if (field in out && typeof out[field] === "number") {
+      out[field] = out[field] > 0 ? epochToIso(out[field]) : null;
     }
+  }
+
+  if ("executionLockAt" in out && !("executionLockedAt" in out)) {
+    out.executionLockedAt = out.executionLockAt;
   }
 
   return out;

@@ -8,6 +8,7 @@ import { getSqlite } from "../../domain/db/client.js";
 import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import type { AppEnv } from "../types.js";
+import { publishActivityLogged } from "../../events/live-events.js";
 
 export function companyRoutes() {
   const app = new Hono<AppEnv>();
@@ -47,6 +48,7 @@ export function companyRoutes() {
     }
 
     const db = getSqlite();
+    const actor = c.get("actor") as Actor;
     const id = randomUUID();
 
     // Generate a unique 3-letter prefix
@@ -62,9 +64,14 @@ export function companyRoutes() {
     }
 
     const now = nowEpoch();
+    const budgetMonthlyCents = body.budgetMonthlyCents ?? body.monthlyBudget ?? null;
+    const requireBoardApproval =
+      body.requireBoardApprovalForNewAgents ?? body.requireBoardApproval ?? false;
+    const feedbackSharing =
+      body.feedbackDataSharingEnabled ?? body.feedbackSharing ?? false;
     db.prepare(
-      `INSERT INTO companies (id, name, description, issue_prefix, issue_counter, brand_color, logo_asset_id, monthly_budget, require_board_approval, feedback_sharing, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'active', ?, ?)`
+      `INSERT INTO companies (id, name, description, issue_prefix, issue_counter, brand_color, logo_asset_id, monthly_budget, require_board_approval, feedback_sharing, consent_at, consent_by_user_id, terms_version, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`
     ).run(
       id,
       body.name,
@@ -72,14 +79,18 @@ export function companyRoutes() {
       prefix,
       body.brandColor ?? null,
       body.logoAssetId ?? null,
-      body.monthlyBudget ?? null,
-      body.requireBoardApproval ? 1 : 0,
-      body.feedbackSharing ? 1 : 0,
+      budgetMonthlyCents,
+      requireBoardApproval ? 1 : 0,
+      feedbackSharing ? 1 : 0,
+      feedbackSharing ? now : null,
+      feedbackSharing ? actor.id : null,
+      feedbackSharing ? (body.feedbackDataSharingTermsVersion ?? null) : null,
       now,
       now
     );
 
-    const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id);
+    const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id) as any;
+    publishCompanyActivity(id, c.get("actor") as Actor, "company.created", row);
     return c.json({ data: toJson(enrichRow(row)) }, 201);
   });
 
@@ -119,10 +130,20 @@ export function companyRoutes() {
 
     const sets: string[] = [];
     const vals: any[] = [];
+    const patch = { ...body };
+    if ("budgetMonthlyCents" in body && !("monthlyBudget" in patch)) {
+      patch.monthlyBudget = body.budgetMonthlyCents;
+    }
+    if ("requireBoardApprovalForNewAgents" in body && !("requireBoardApproval" in patch)) {
+      patch.requireBoardApproval = body.requireBoardApprovalForNewAgents;
+    }
+    if ("feedbackDataSharingEnabled" in body && !("feedbackSharing" in patch)) {
+      patch.feedbackSharing = body.feedbackDataSharingEnabled;
+    }
     for (const [camel, snake] of Object.entries(allowedFields)) {
-      if (camel in body) {
+      if (camel in patch) {
         sets.push(`${snake} = ?`);
-        let val = body[camel];
+        let val = patch[camel];
         if (snake === "require_board_approval" || snake === "feedback_sharing") {
           val = val ? 1 : 0;
         }
@@ -130,9 +151,17 @@ export function companyRoutes() {
       }
     }
 
-    if (body.status === "paused" && body.pauseReason) {
+    if (patch.status === "paused" && patch.pauseReason) {
       sets.push("paused_at = ?");
       vals.push(nowEpoch());
+    }
+    if ("feedbackSharing" in patch) {
+      if (patch.feedbackSharing) {
+        sets.push("consent_at = ?", "consent_by_user_id = ?");
+        vals.push(nowEpoch(), (c.get("actor") as Actor).id);
+      } else {
+        sets.push("consent_at = NULL", "consent_by_user_id = NULL", "terms_version = NULL");
+      }
     }
 
     if (sets.length === 0) {
@@ -145,7 +174,10 @@ export function companyRoutes() {
 
     db.prepare(`UPDATE companies SET ${sets.join(", ")} WHERE id = ?`).run(...vals);
 
-    const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id);
+    const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id) as any;
+    publishCompanyActivity(id, c.get("actor") as Actor, "company.updated", row, {
+      fields: Object.keys(body),
+    });
     return c.json({ data: toJson(enrichRow(row)) });
   });
 
@@ -159,6 +191,9 @@ export function companyRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Company not found");
     }
 
+    publishCompanyActivity(id, c.get("actor") as Actor, "company.deleted", existing, {
+      deleted: true,
+    });
     db.prepare("DELETE FROM companies WHERE id = ?").run(id);
     return c.json({ data: { id, deleted: true } });
   });
@@ -261,7 +296,11 @@ export function companyRoutes() {
 
     db.prepare(`UPDATE companies SET ${sets.join(", ")} WHERE id = ?`).run(...vals);
 
-    const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id);
+    const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id) as any;
+    publishCompanyActivity(id, c.get("actor") as Actor, "company.updated", row, {
+      fields: Object.keys(body),
+      branding: true,
+    });
     return c.json({ data: toJson(enrichRow(row)) });
   });
 
@@ -283,4 +322,25 @@ function generateRandomPrefix(): string {
     chars[Math.floor(Math.random() * 26)] +
     chars[Math.floor(Math.random() * 26)]
   );
+}
+
+function publishCompanyActivity(
+  companyId: string | undefined,
+  actor: Actor | undefined,
+  action: string,
+  company: any,
+  details: Record<string, unknown> = {},
+) {
+  publishActivityLogged(companyId, {
+    actorType: actor?.type ?? "system",
+    actorId: actor?.id ?? null,
+    action,
+    entityType: "company",
+    entityId: companyId,
+    details: {
+      name: company?.name ?? null,
+      status: company?.status ?? null,
+      ...details,
+    },
+  });
 }

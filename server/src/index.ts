@@ -19,8 +19,14 @@ import { initDatabase, closeDatabase } from "./domain/db/client.js";
 import { migrateDatabase } from "./domain/db/migrate.js";
 import { createApiApp } from "./api/app.js";
 import { initSecrets } from "./secrets/index.js";
-import { Gateway } from "smithers-orchestrator";
-import { registerWorkflows } from "./workflows/index.js";
+import { createWorkflowGateway, gatewayPortForConfig } from "./workflows/gateway.js";
+import {
+  closeLiveEventsSocket,
+  handleLiveEventsUpgrade,
+  messageLiveEventsSocket,
+  openLiveEventsSocket,
+} from "./events/live-events.js";
+import { attachGatewayLiveEventBridge } from "./events/compatibility-translator.js";
 
 async function main() {
   const config = resolveConfig();
@@ -42,13 +48,12 @@ async function main() {
   initSecrets(instancePath);
 
   // Initialize Smithers Gateway
-  const gateway = new Gateway({
-    auth: { mode: "token", tokens: { "internal": { role: "operator", scopes: ["*"] } } },
-  });
-  registerWorkflows(gateway);
+  const gateway = createWorkflowGateway();
+  attachGatewayLiveEventBridge(gateway);
   // Gateway listens on port+1 for workflow RPC
-  await gateway.listen({ port: config.port + 1 });
-  console.log(`[paperclip-smithers] gateway ready on port ${config.port + 1}`);
+  const gatewayPort = gatewayPortForConfig(config);
+  await gateway.listen({ port: gatewayPort });
+  console.log(`[paperclip-smithers] gateway ready on port ${gatewayPort}`);
 
   // Create Hono app
   const app = new Hono();
@@ -70,24 +75,31 @@ async function main() {
   const server = Bun.serve({
     port: config.port,
     hostname: config.host,
-    fetch: app.fetch,
+    fetch(req, server) {
+      const upgradeResponse = handleLiveEventsUpgrade(req, server);
+      if (upgradeResponse !== null) return upgradeResponse;
+      return app.fetch(req);
+    },
+    websocket: {
+      open: openLiveEventsSocket,
+      message: messageLiveEventsSocket,
+      close: closeLiveEventsSocket,
+    },
   });
 
   console.log(`[paperclip-smithers] listening on http://localhost:${server.port}`);
 
   // Graceful shutdown
-  process.on("SIGINT", () => {
+  const shutdown = () => {
     console.log(`[paperclip-smithers] shutting down...`);
-    closeDatabase();
-    server.stop();
-    process.exit(0);
-  });
-  process.on("SIGTERM", () => {
-    console.log(`[paperclip-smithers] shutting down...`);
-    closeDatabase();
-    server.stop();
-    process.exit(0);
-  });
+    void gateway.close().finally(() => {
+      closeDatabase();
+      server.stop();
+      process.exit(0);
+    });
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
 
 main().catch((err) => {

@@ -1,4 +1,4 @@
-# 047 - Execution Decisions Use Smithers Signals and Approvals as Source of Truth
+# 063 - Execution Decisions Use Smithers Signals and Approvals as Source of Truth
 
 Status: todo
 Owner: unassigned
@@ -7,7 +7,7 @@ Phase: smithers-native-correction
 Depends on:
 
 - `018-execution-policy-workflow.md`
-- `045-smithers-native-server-boundary.md`
+- `061-smithers-native-server-boundary.md`
 
 References:
 

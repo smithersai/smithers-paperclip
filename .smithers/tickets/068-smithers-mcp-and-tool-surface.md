@@ -1,4 +1,4 @@
-# 052 - Smithers MCP and Tool Surface
+# 068 - Smithers MCP and Tool Surface
 
 Status: todo
 Owner: unassigned
@@ -6,8 +6,8 @@ Type: implementation
 Phase: smithers-native-correction
 Depends on:
 
-- `045-smithers-native-server-boundary.md`
-- `048-smithers-native-approvals-inbox.md`
+- `061-smithers-native-server-boundary.md`
+- `064-smithers-native-approvals-inbox.md`
 
 References:
 

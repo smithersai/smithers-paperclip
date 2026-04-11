@@ -1,4 +1,4 @@
-# 055 - E2E Playwright: Instance Settings
+# 073 - E2E Playwright: Instance Settings
 
 Status: todo
 Owner: unassigned

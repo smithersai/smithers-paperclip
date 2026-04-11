@@ -1,4 +1,4 @@
-# 055 - Smithers Native Plugin Runtime
+# 071 - Smithers Native Plugin Runtime
 
 Status: todo
 Owner: unassigned
@@ -7,8 +7,8 @@ Phase: smithers-native-correction
 Depends on:
 
 - `024-plugin-system-core.md`
-- `045-smithers-native-server-boundary.md`
-- `050-routines-single-smithers-cron-path.md`
+- `061-smithers-native-server-boundary.md`
+- `066-routines-single-smithers-cron-path.md`
 
 References:
 

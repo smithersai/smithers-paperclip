@@ -1,4 +1,4 @@
-# 057 - E2E Playwright: Adapter Management UI
+# 075 - E2E Playwright: Adapter Management UI
 
 Status: todo
 Owner: unassigned

@@ -1,4 +1,4 @@
-# 045 - Smithers Native Server Boundary
+# 061 - Smithers Native Server Boundary
 
 Status: todo
 Owner: unassigned
@@ -57,7 +57,7 @@ The target architecture is:
 - There is a checked-in architecture note that names Smithers as the backend source of truth.
 - Every current compatibility route has an assigned Smithers-native destination or a documented exception.
 - CI or a local script can flag new direct write SQL in compatibility routes.
-- Follow-up tickets 046 through 053 have enough detail to implement the migration without re-deciding the architecture.
+- Follow-up tickets 062 through 071 have enough detail to implement the migration without re-deciding the architecture.
 
 ## Verification
 

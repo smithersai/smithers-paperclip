@@ -1,4 +1,4 @@
-# 054 - Smithers Cost, Usage, and Budget Gates
+# 070 - Smithers Cost, Usage, and Budget Gates
 
 Status: todo
 Owner: unassigned
@@ -6,8 +6,8 @@ Type: implementation
 Phase: smithers-native-correction
 Depends on:
 
-- `045-smithers-native-server-boundary.md`
-- `046-route-mutations-through-smithers.md`
+- `061-smithers-native-server-boundary.md`
+- `062-route-mutations-through-smithers.md`
 
 References:
 
@@ -49,7 +49,7 @@ The product can keep cost and finance projections for UI compatibility, but usag
 - Agent/token usage from Smithers is enough to recreate product cost rows for completed runs.
 - Budget gates run inside Smithers before expensive tasks execute.
 - Budget hard stops cancel or prevent Smithers work, not only product `heartbeat_runs` rows.
-- Budget override approvals use the Smithers approval path from ticket 048.
+- Budget override approvals use the Smithers approval path from ticket 064.
 - Product dashboards still show cost and budget summaries.
 
 ## Verification

@@ -1,4 +1,4 @@
-# 056 - E2E Playwright: Plugin Management UI
+# 074 - E2E Playwright: Plugin Management UI
 
 Status: todo
 Owner: unassigned

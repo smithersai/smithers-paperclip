@@ -1,4 +1,4 @@
-# 050 - Routines Use One Smithers Cron Path
+# 066 - Routines Use One Smithers Cron Path
 
 Status: todo
 Owner: unassigned
@@ -7,7 +7,7 @@ Phase: smithers-native-correction
 Depends on:
 
 - `020-routine-cron-scheduling.md`
-- `045-smithers-native-server-boundary.md`
+- `061-smithers-native-server-boundary.md`
 
 References:
 

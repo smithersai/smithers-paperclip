@@ -1,4 +1,4 @@
-# 046 - Route All Product Mutations Through Smithers
+# 062 - Route All Product Mutations Through Smithers
 
 Status: todo
 Owner: unassigned
@@ -6,7 +6,7 @@ Type: implementation
 Phase: smithers-native-correction
 Depends on:
 
-- `045-smithers-native-server-boundary.md`
+- `061-smithers-native-server-boundary.md`
 
 References:
 

@@ -87,17 +87,17 @@ The April 11 diff review found that the current implementation is a compatibilit
 
 The Smithers usage review found that the server currently mixes Smithers workflows with custom Hono mutations, custom realtime pub/sub, custom approval state, custom MCP protocol handling, custom routine scheduling, and custom memory persistence. These tickets supersede older remediation language wherever that language implies rebuilding Paperclip runtime infrastructure that Smithers already provides.
 
-45. `045-smithers-native-server-boundary.md`
-46. `046-route-mutations-through-smithers.md`
-47. `047-execution-decisions-smithers-source-of-truth.md`
-48. `048-smithers-native-approvals-inbox.md`
-49. `049-smithers-gateway-realtime-events.md`
-50. `050-routines-single-smithers-cron-path.md`
-51. `051-smithers-memory-rag-service.md`
-52. `052-smithers-mcp-and-tool-surface.md`
-53. `053-workflow-graph-hygiene-and-legacy-cleanup.md`
-54. `054-smithers-cost-budget-aspects.md`
-55. `055-smithers-native-plugin-runtime.md`
+61. `061-smithers-native-server-boundary.md`
+62. `062-route-mutations-through-smithers.md`
+63. `063-execution-decisions-smithers-source-of-truth.md`
+64. `064-smithers-native-approvals-inbox.md`
+65. `065-smithers-gateway-realtime-events.md`
+66. `066-routines-single-smithers-cron-path.md`
+67. `067-smithers-memory-rag-service.md`
+68. `068-smithers-mcp-and-tool-surface.md`
+69. `069-workflow-graph-hygiene-and-legacy-cleanup.md`
+70. `070-smithers-cost-budget-aspects.md`
+71. `071-smithers-native-plugin-runtime.md`
 
 Correction batch principle: if behavior can be represented as a Smithers workflow, task, approval, signal, timer, cron row, event stream, memory operation, tool, sandbox, or MCP surface, that is the default implementation. Non-Smithers backend code is a transport adapter or compatibility projection until it can be removed.
 

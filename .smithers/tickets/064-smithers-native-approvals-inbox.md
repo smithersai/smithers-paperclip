@@ -1,4 +1,4 @@
-# 048 - Smithers Native Approvals and Inbox
+# 064 - Smithers Native Approvals and Inbox
 
 Status: todo
 Owner: unassigned
@@ -6,8 +6,8 @@ Type: implementation
 Phase: smithers-native-correction
 Depends on:
 
-- `045-smithers-native-server-boundary.md`
-- `047-execution-decisions-smithers-source-of-truth.md`
+- `061-smithers-native-server-boundary.md`
+- `063-execution-decisions-smithers-source-of-truth.md`
 
 References:
 

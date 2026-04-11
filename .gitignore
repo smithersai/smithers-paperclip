@@ -37,3 +37,6 @@ server/.paperclip-test/
 
 .claude/worktrees/
 .paperclip/
+
+# Smithers execution logs
+**/.smithers/executions/

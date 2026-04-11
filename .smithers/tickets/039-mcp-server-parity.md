@@ -1,11 +1,12 @@
 # 039 - MCP Server Parity
 
 Status: todo
-Owner: unassigned
+Owner: mcp-platform
 Type: remediation
 Phase: review-remediation
 Depends on:
 
+- 032
 - 033
 - 035
 - 040
@@ -16,6 +17,20 @@ References:
 - `apps/server/src/mcp`
 - `paperclip/packages/mcp-server`
 - `paperclip/packages/mcp-server/src/tools.test.ts`
+
+## Original Paperclip Source Areas
+
+- `paperclip/packages/mcp-server/src/index.ts`
+- `paperclip/packages/mcp-server/src/stdio.ts`
+- `paperclip/packages/mcp-server/src/client.ts`
+- `paperclip/packages/mcp-server/src/tools.ts`
+- `paperclip/packages/mcp-server/src/format.ts`
+
+## Parity Test Sources
+
+- `paperclip/packages/mcp-server/src/tools.test.ts`
+- `paperclip/packages/mcp-server/vitest.config.ts`
+- `paperclip/tests`
 
 ## Goal
 

@@ -1,6 +1,6 @@
 # 001 - Foundation, Copied UI, and Smithers Scaffold
 
-Status: todo
+Status: done
 Owner: unassigned
 Type: implementation
 Phase: 0

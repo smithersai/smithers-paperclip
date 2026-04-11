@@ -1,6 +1,6 @@
 # 006 - Copy Paperclip Board UI with Live Data
 
-Status: todo
+Status: done
 Owner: unassigned
 Type: implementation
 Phase: 5

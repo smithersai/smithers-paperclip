@@ -1,7 +1,7 @@
 # 043 - UI Workspace Parity and Duplicate UI Cleanup
 
 Status: todo
-Owner: unassigned
+Owner: ui-workspace
 Type: remediation
 Phase: review-remediation
 Depends on:
@@ -16,6 +16,19 @@ References:
 - `apps/ui/ui/src`
 - `paperclip/ui/src`
 - `pnpm-workspace.yaml`
+
+## Original Paperclip Source Areas
+
+- `paperclip/ui/src`
+- `paperclip/ui/src/components`
+- `paperclip/ui/src/pages`
+- `paperclip/ui/src/lib`
+
+## Parity Test Sources
+
+- `paperclip/ui/src/**/*.test.tsx`
+- `paperclip/tests`
+- `tests/e2e-browser`
 
 ## Goal
 

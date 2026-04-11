@@ -1,7 +1,7 @@
 # 026 - Authenticated Deployment Mode and Sessions
 
-Status: todo
-Owner: unassigned
+Status: done
+Owner: claude
 Type: implementation
 Phase: tier-2
 Depends on: 004

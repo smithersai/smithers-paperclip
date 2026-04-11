@@ -1,7 +1,7 @@
 # 002 - Product Schemas and Compatibility DTOs
 
-Status: todo
-Owner: unassigned
+Status: done
+Owner: claude
 Type: implementation
 Phase: 1
 Depends on: `001-foundation-ui-smithers-scaffold.md`

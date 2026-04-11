@@ -1,11 +1,12 @@
 # 037 - Orchestration Service Parity
 
 Status: todo
-Owner: unassigned
+Owner: orchestration-parity
 Type: remediation
 Phase: review-remediation
 Depends on:
 
+- 032
 - 034
 - 035
 - 036
@@ -16,6 +17,23 @@ References:
 - `apps/server/src/workflows/paperclip-unified.workflow.tsx`
 - `apps/server/src/workflows/schemas.ts`
 - `paperclip/server/src`
+- `paperclip/server/src/__tests__/heartbeat-*.test.ts`
+- `paperclip/server/src/__tests__/issue-execution-policy*.test.ts`
+- `paperclip/server/src/__tests__/routines*.test.ts`
+- `paperclip/server/src/__tests__/approvals-service.test.ts`
+- `paperclip/server/src/__tests__/execution-workspaces-service.test.ts`
+
+## Original Paperclip Source Areas
+
+- `paperclip/server/src`
+- `paperclip/server/src/services`
+- `paperclip/server/src/services/heartbeat.ts`
+- `paperclip/server/src/services/routines.ts`
+- `paperclip/server/src/services/issue-execution-policy.ts`
+- `paperclip/server/src/services/execution-workspaces.ts`
+
+## Parity Test Sources
+
 - `paperclip/server/src/__tests__/heartbeat-*.test.ts`
 - `paperclip/server/src/__tests__/issue-execution-policy*.test.ts`
 - `paperclip/server/src/__tests__/routines*.test.ts`

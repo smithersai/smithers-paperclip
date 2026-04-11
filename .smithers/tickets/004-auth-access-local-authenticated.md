@@ -1,6 +1,6 @@
 # 004 - Auth and Access
 
-Status: todo
+Status: done
 Owner: unassigned
 Type: implementation
 Phase: 3

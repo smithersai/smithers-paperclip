@@ -1,7 +1,7 @@
 # 032 - Typecheck and Build Gate
 
-Status: todo
-Owner: unassigned
+Status: done
+Owner: build-and-types
 Type: remediation
 Phase: review-remediation
 Depends on: none
@@ -16,9 +16,28 @@ References:
 - `paperclip/server/vitest.config.ts`
 - `paperclip/packages/db/package.json`
 
+## Original Paperclip Source Areas
+
+- `paperclip/tsconfig.base.json`
+- `paperclip/tsconfig.json`
+- `paperclip/server/tsconfig.json`
+- `paperclip/package.json`
+- `paperclip/server/vitest.config.ts`
+
+## Parity Test Sources
+
+- `paperclip/server/src/__tests__`
+- `paperclip/cli/src/__tests__`
+- `paperclip/packages/db/src/*test.ts`
+
 ## Goal
 
 Restore a clean compile/build baseline before deeper parity work. The current server typecheck fails, so no compatibility or fidelity claim is credible until this gate is green.
+
+## Compile Gate Contract
+
+- Ticket 032 is a blocking prerequisite for remediation implementation tickets 033 through 043.
+- If `pnpm typecheck` or `pnpm build` is red, remediation implementation work is blocked until this gate is restored.
 
 ## Scope
 

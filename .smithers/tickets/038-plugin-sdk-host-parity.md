@@ -1,11 +1,12 @@
 # 038 - Plugin SDK and Host Parity
 
 Status: todo
-Owner: unassigned
+Owner: plugin-platform
 Type: remediation
 Phase: review-remediation
 Depends on:
 
+- 032
 - 033
 - 035
 - 037
@@ -16,6 +17,22 @@ References:
 - `apps/server/src/api/compatibility-routes/plugins.ts`
 - `paperclip/packages/plugins/sdk`
 - `paperclip/packages/plugins/create-paperclip-plugin`
+- `paperclip/server/src/__tests__/plugin-*.test.ts`
+
+## Original Paperclip Source Areas
+
+- `paperclip/packages/plugins/sdk`
+- `paperclip/packages/plugins/create-paperclip-plugin`
+- `paperclip/server/src`
+- `paperclip/server/src/routes/plugins.ts`
+- `paperclip/server/src/services/plugin-worker-manager.ts`
+- `paperclip/server/src/services/plugin-host-services.ts`
+
+## Parity Test Sources
+
+- `paperclip/server/src/__tests__/plugin-worker-manager.test.ts`
+- `paperclip/server/src/__tests__/plugin-dev-watcher.test.ts`
+- `paperclip/server/src/__tests__/plugin-telemetry-bridge.test.ts`
 - `paperclip/server/src/__tests__/plugin-*.test.ts`
 
 ## Goal

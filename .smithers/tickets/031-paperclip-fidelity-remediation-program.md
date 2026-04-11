@@ -1,7 +1,7 @@
 # 031 - Paperclip Fidelity Remediation Program
 
 Status: todo
-Owner: unassigned
+Owner: remediation-program
 Type: remediation
 Phase: review-remediation
 Depends on: 017
@@ -29,6 +29,7 @@ The April 11 review found that the current build copies the UI and shared DTOs b
 - Missing packages can be reintroduced when package boundaries are part of Paperclip's operational contract.
 - Smithers primitives may replace internal orchestration code only when Paperclip-visible behavior is preserved and covered by tests.
 - Every known divergence must have a ticket, an owner, and a test or explicit deferral.
+- Ticket 032 compile/build gate is a hard prerequisite for tickets 033 through 043; remediation implementation cannot start or merge while the gate is red.
 - Release gates must fail on typecheck errors, broad compatibility fallbacks, missing supported adapters, and untriaged Paperclip test gaps.
 
 ## Remediation Ticket Order
@@ -46,6 +47,30 @@ The April 11 review found that the current build copies the UI and shared DTOs b
 11. `042-storage-secrets-provider-parity.md`
 12. `043-ui-workspace-parity.md`
 13. `044-paperclip-parity-test-matrix.md`
+
+## Review Divergence Coverage Map
+
+| Diff report divergence | Owning remediation tickets | Owner | Required verification anchor |
+| --- | --- | --- | --- |
+| Typecheck/build gate is red (`apps/server/tsconfig.json` and downstream errors) | 032 | `build-and-types` | `pnpm typecheck` and `pnpm build` pass at root and package levels |
+| Monorepo package boundaries collapsed to server/ui/shared | 033 | `package-topology` | Workspace package diff against `paperclip/pnpm-workspace.yaml` plus package-level tests |
+| Database schema and migrations replaced with centralized SQLite tables | 034 | `database-parity` | Ported DB package tests plus schema/migration inventory diff |
+| API has broad compatibility catch-all (`ui-missing.ts`) | 035 | `api-parity` | Route inventory test proves no catch-all serves canonical Paperclip paths |
+| Adapter runtime set is reduced and falls back generically | 036 | `adapter-parity` | Adapter package and server adapter tests for each supported runtime type |
+| Orchestration services collapsed into `paperclip.unified` flow | 037 | `orchestration-parity` | Ported heartbeat/routines/execution-policy/approvals/workspace tests |
+| Plugin SDK/host reduced to manifest plus local tool execution | 038 | `plugin-platform` | Plugin worker/host tests plus end-to-end local plugin fixture |
+| MCP is embedded and direct-DB oriented | 039 | `mcp-platform` | `packages/mcp-server` tests and stdio smoke via public HTTP API |
+| Auth/access is simplified compared to original Paperclip | 040 | `auth-access` | Ported invite/auth/hostname/agent-jwt/CLI-auth tests |
+| CLI is reduced to a small Bun command set | 041 | `cli-platform` | Ported CLI tests plus smoke for `--help`, onboarding, doctor, import/export |
+| Storage and secrets providers are reduced (local-only/shortcut crypto) | 042 | `storage-secrets` | Ported storage/redaction/check tests plus runtime secret-resolution tests |
+| UI workspace has duplicate tree and can be masked by placeholders | 043 | `ui-workspace` | `git diff --no-index` parity review and Playwright regression flows |
+| No full parity matrix/release gate for all features and test sources | 044 | `parity-qa` | Parity matrix inventory check and final release gate command |
+
+## Ownership And Deferral Policy
+
+- Tickets 032 through 044 now carry explicit owners and required verification anchors.
+- Any remaining gap must be documented as an explicit deferral linked to one of these tickets before release gating can pass.
+- A divergence without ticket, owner, and verification anchor is a release blocker.
 
 ## Acceptance Criteria
 

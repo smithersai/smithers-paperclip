@@ -1,11 +1,12 @@
 # 041 - CLI Parity
 
 Status: todo
-Owner: unassigned
+Owner: cli-platform
 Type: remediation
 Phase: review-remediation
 Depends on:
 
+- 032
 - 033
 - 039
 - 040
@@ -16,6 +17,20 @@ References:
 - `apps/server/src/cli`
 - `paperclip/cli/src`
 - `paperclip/cli/src/__tests__`
+
+## Original Paperclip Source Areas
+
+- `paperclip/cli/src`
+- `paperclip/cli/src/commands`
+- `paperclip/cli/src/checks`
+- `paperclip/cli/package.json`
+- `paperclip/cli/vitest.config.ts`
+
+## Parity Test Sources
+
+- `paperclip/cli/src/__tests__`
+- `paperclip/tests`
+- `paperclip/tests/release-smoke`
 
 ## Goal
 

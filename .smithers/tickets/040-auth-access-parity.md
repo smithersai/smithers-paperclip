@@ -1,11 +1,12 @@
 # 040 - Auth and Access Control Parity
 
 Status: todo
-Owner: unassigned
+Owner: auth-access
 Type: remediation
 Phase: review-remediation
 Depends on:
 
+- 032
 - 034
 - 035
 
@@ -21,6 +22,22 @@ References:
 - `paperclip/server/src/__tests__/private-hostname-guard.test.ts`
 - `paperclip/server/src/__tests__/invite-*.test.ts`
 - `paperclip/cli/src/__tests__/board-auth.test.ts`
+
+## Original Paperclip Source Areas
+
+- `paperclip/server/src/agent-auth-jwt.ts`
+- `paperclip/server/src/board-claim.ts`
+- `paperclip/server/src`
+- `paperclip/cli/src`
+
+## Parity Test Sources
+
+- `paperclip/server/src/__tests__/agent-auth-jwt.test.ts`
+- `paperclip/server/src/__tests__/board-mutation-guard.test.ts`
+- `paperclip/server/src/__tests__/private-hostname-guard.test.ts`
+- `paperclip/server/src/__tests__/invite-*.test.ts`
+- `paperclip/cli/src/__tests__/board-auth.test.ts`
+- `paperclip/tests/release-smoke/docker-auth-onboarding.spec.ts`
 
 ## Goal
 

@@ -1,12 +1,11 @@
 // smithers-display-name: Kanban
 /** @jsxImportSource smithers-orchestrator */
-import { createSmithers, Sequence, Parallel, Worktree } from "smithers-orchestrator";
-import { readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createSmithers, Sequence, Parallel, Loop, Worktree } from "smithers-orchestrator";
 import { z } from "zod/v4";
 import { agents } from "../agents";
 import { ValidationLoop, implementOutputSchema, validateOutputSchema } from "../components/ValidationLoop";
 import { reviewOutputSchema } from "../components/Review";
+import { discoverTickets, type Ticket } from "../lib/tickets";
 import MergeTicketsPrompt from "../prompts/merge-tickets.mdx";
 
 const ticketResultSchema = z.object({
@@ -30,42 +29,29 @@ const { Workflow, Task, smithers, outputs } = createSmithers({
   merge: mergeResultSchema,
 });
 
-function discoverTickets(): Array<{ id: string; slug: string; content: string }> {
-  const ticketsDir = resolve(process.cwd(), ".smithers/tickets");
-  try {
-    return readdirSync(ticketsDir, { withFileTypes: true })
-      .filter((e) => e.isFile() && e.name.endsWith(".md") && e.name !== ".gitkeep")
-      .map((e) => {
-        const content = readFileSync(resolve(ticketsDir, e.name), "utf8");
-        const slug = e.name.replace(/\.md$/, "");
-        return { id: e.name, slug, content };
-      })
-      .sort((a, b) => a.id.localeCompare(b.id));
-  } catch {
-    return [];
-  }
+const terminalTicketStatuses = new Set(["done", "cancelled"]);
+
+function isTerminalStatus(status: string | null): boolean {
+  if (!status) return false;
+  return terminalTicketStatuses.has(status);
 }
 
 /** Build feedback string from validation + review outputs for a ticket. */
 function buildFeedback(
   ctx: any,
   slug: string,
-): { feedback: string | null; done: boolean } {
+): { feedback: string | null; done: boolean; hasValidated: boolean } {
   const validate = ctx.outputMaybe("validate", { nodeId: `${slug}:validate` });
-  const reviews = ctx.outputs.review ?? [];
+  const ticketReviews = agents.smart
+    .map((_, index) => ctx.outputMaybe("review", { nodeId: `${slug}:review:${index}` }))
+    .filter((review: any) => review !== undefined);
 
-  // Filter reviews for this ticket's prefix
-  const ticketReviews = reviews.filter(
-    (r: any) => r.reviewer?.startsWith?.("reviewer-"),
-  );
-
-  // done = false until validate has actually run AND passed, AND at least one reviewer approved
   const hasValidated = validate !== undefined;
   const validationPassed = hasValidated && validate.allPassed !== false;
   const anyReviewApproved = ticketReviews.length > 0 && ticketReviews.some((r: any) => r.approved === true);
   const done = validationPassed && anyReviewApproved;
 
-  if (!hasValidated) return { feedback: null, done: false };
+  if (!hasValidated) return { feedback: null, done: false, hasValidated: false };
 
   const parts: string[] = [];
 
@@ -87,60 +73,116 @@ function buildFeedback(
   return {
     feedback: parts.length > 0 ? parts.join("\n\n") : null,
     done,
+    hasValidated,
   };
 }
 
+function summarizeBlockedTickets(blockedTickets: Ticket[]): string | null {
+  if (blockedTickets.length === 0) return null;
+  return blockedTickets
+    .map((ticket) => {
+      const pendingDependencies = ticket.dependencies.join(", ");
+      return `- ${ticket.id}: waiting on ${pendingDependencies}`;
+    })
+    .join("\n");
+}
+
 export default smithers((ctx) => {
-  const tickets = discoverTickets();
+  const tickets = discoverTickets()
+    .filter((ticket) => ticket.type !== "index");
   const maxConcurrency = Number(ctx.input.maxConcurrency) || 3;
-  const ticketResults = ctx.outputs.ticketResult ?? [];
+  const ticketResults = (ctx.outputs.ticketResult ?? []) as Array<{
+    ticketId: string;
+    branch: string;
+    status: "success" | "partial" | "failed";
+    summary: string;
+  }>;
+
+  const successfulTicketIds = new Set(
+    ticketResults
+      .filter((result) => result.status === "success")
+      .map((result) => result.ticketId),
+  );
+  const finalizedTicketIds = new Set(ticketResults.map((result) => result.ticketId));
+  const terminalTicketIds = new Set(
+    tickets
+      .filter((ticket) => isTerminalStatus(ticket.status))
+      .map((ticket) => ticket.id),
+  );
+
+  const resolvedDependencies = new Set([...successfulTicketIds, ...terminalTicketIds]);
+  const remainingTickets = tickets.filter(
+    (ticket) => !finalizedTicketIds.has(ticket.id) && !terminalTicketIds.has(ticket.id),
+  );
+  const runnableTickets = remainingTickets.filter((ticket) => ticket.dependencies.every((dep) => resolvedDependencies.has(dep)));
+  const blockedTickets = remainingTickets.filter((ticket) => !runnableTickets.includes(ticket));
+  const blockedSummary = summarizeBlockedTickets(blockedTickets);
+  const loopMaxIterations = Math.max(1, tickets.length + 1);
 
   return (
     <Workflow name="kanban">
       <Sequence>
-        {/* Implement each ticket in its own worktree branch, in parallel */}
-        <Parallel maxConcurrency={maxConcurrency}>
-          {tickets.map((ticket) => {
-            const { feedback, done } = buildFeedback(ctx, ticket.slug);
-            return (
-              <Worktree
-                key={ticket.slug}
-                path={`.worktrees/${ticket.slug}`}
-                branch={`ticket/${ticket.slug}`}
-              >
-                <Sequence>
-                  <ValidationLoop
-                    idPrefix={ticket.slug}
-                    prompt={`Implement the ticket below.\n\nTICKET FILE: .smithers/tickets/${ticket.id}\n\n${ticket.content}`}
-                    implementAgents={agents.smart}
-                    validateAgents={agents.smart}
-                    reviewAgents={agents.smart}
-                    feedback={feedback}
-                    done={done}
-                    maxIterations={3}
-                  />
-                  <Task
-                    id={`result-${ticket.slug}`}
-                    output={outputs.ticketResult}
-                    continueOnFail
-                  >
-                    {{
-                      ticketId: ticket.id,
-                      branch: `ticket/${ticket.slug}`,
-                      status: "success",
-                      summary: `Implemented ${ticket.slug}`,
-                    }}
-                  </Task>
-                </Sequence>
-              </Worktree>
-            );
-          })}
-        </Parallel>
+        <Loop id="ticket-batches" until={runnableTickets.length === 0} maxIterations={loopMaxIterations} onMaxReached="return-last">
+          <Parallel maxConcurrency={maxConcurrency}>
+            {runnableTickets.map((ticket) => {
+              const { feedback, done, hasValidated } = buildFeedback(ctx, ticket.slug);
+              const implementation = ctx.outputMaybe("implement", { nodeId: `${ticket.slug}:implement` });
+              const resultStatus = done
+                ? "success"
+                : hasValidated
+                  ? "partial"
+                  : "failed";
+              const summary = implementation?.summary && implementation.summary.length > 0
+                ? implementation.summary
+                : done
+                  ? `Implemented ${ticket.slug}`
+                  : hasValidated
+                    ? `Implemented ${ticket.slug} with remaining validation/review issues`
+                    : `Implementation of ${ticket.slug} did not produce a validation result`;
+
+              return (
+                <Worktree
+                  key={ticket.slug}
+                  path={`.worktrees/${ticket.slug}`}
+                  branch={`ticket/${ticket.slug}`}
+                >
+                  <Sequence>
+                    <ValidationLoop
+                      idPrefix={ticket.slug}
+                      prompt={`Implement the ticket below.\n\nTICKET FILE: .smithers/tickets/${ticket.id}\n\n${ticket.content}`}
+                      implementAgents={agents.smart}
+                      validateAgents={agents.smart}
+                      reviewAgents={agents.smart}
+                      feedback={feedback}
+                      done={done}
+                      maxIterations={3}
+                    />
+                    <Task
+                      id={`result-${ticket.slug}`}
+                      output={outputs.ticketResult}
+                      continueOnFail
+                    >
+                      {{
+                        ticketId: ticket.id,
+                        branch: `ticket/${ticket.slug}`,
+                        status: resultStatus,
+                        summary,
+                      }}
+                    </Task>
+                  </Sequence>
+                </Worktree>
+              );
+            })}
+          </Parallel>
+        </Loop>
 
         {/* Agent merges completed branches back into main */}
         <Task id="merge" output={outputs.merge} agent={agents.smart}>
-          <MergeTicketsPrompt ticketSummary={ticketResults
-            .map((r) => `- ${r.ticketId}: branch "${r.branch}" — ${r.status} (${r.summary})`)
+          <MergeTicketsPrompt ticketSummary={[
+            ...ticketResults.map((r) => `- ${r.ticketId}: branch "${r.branch}" — ${r.status} (${r.summary})`),
+            blockedSummary ? `\nBlocked tickets:\n${blockedSummary}` : null,
+          ]
+            .filter((line): line is string => line !== null)
             .join("\n")} />
         </Task>
       </Sequence>

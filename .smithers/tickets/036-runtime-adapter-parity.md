@@ -1,7 +1,7 @@
 # 036 - Runtime Adapter Parity
 
 Status: todo
-Owner: unassigned
+Owner: adapter-parity
 Type: remediation
 Phase: review-remediation
 Depends on:
@@ -18,6 +18,20 @@ References:
 - `paperclip/packages/adapter-utils/src`
 - `paperclip/packages/adapters`
 - `paperclip/server/src/__tests__/*adapter*.test.ts`
+
+## Original Paperclip Source Areas
+
+- `paperclip/packages/adapters`
+- `paperclip/packages/adapter-utils/src`
+- `paperclip/server/src`
+- `paperclip/packages/shared/src`
+
+## Parity Test Sources
+
+- `paperclip/server/src/__tests__/*adapter*.test.ts`
+- `paperclip/packages/adapter-utils/src/billing.test.ts`
+- `paperclip/packages/adapter-utils/src/server-utils.test.ts`
+- `paperclip/packages/adapters`
 
 ## Goal
 

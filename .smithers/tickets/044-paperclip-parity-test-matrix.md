@@ -1,7 +1,7 @@
 # 044 - Paperclip Parity Test Matrix and Release Gate
 
 Status: todo
-Owner: unassigned
+Owner: parity-qa
 Type: verification
 Phase: review-remediation
 Depends on:
@@ -28,6 +28,28 @@ References:
 - `paperclip/cli/src/__tests__`
 - `paperclip/packages`
 - `paperclip/tests`
+
+## Original Paperclip Source Areas
+
+- `paperclip/server/src`
+- `paperclip/cli/src`
+- `paperclip/packages/db/src`
+- `paperclip/packages/adapter-utils/src`
+- `paperclip/packages/adapters`
+- `paperclip/packages/mcp-server/src`
+- `paperclip/packages/plugins`
+- `paperclip/ui/src`
+- `paperclip/tests`
+
+## Parity Test Sources
+
+- `paperclip/server/src/__tests__`
+- `paperclip/cli/src/__tests__`
+- `paperclip/packages/db/src/*test.ts`
+- `paperclip/packages/adapter-utils/src/*test.ts`
+- `paperclip/packages/mcp-server/src/tools.test.ts`
+- `paperclip/ui/src/**/*.test.tsx`
+- `paperclip/tests/release-smoke`
 
 ## Goal
 

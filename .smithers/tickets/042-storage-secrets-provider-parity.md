@@ -1,11 +1,12 @@
 # 042 - Storage and Secrets Provider Parity
 
 Status: todo
-Owner: unassigned
+Owner: storage-secrets
 Type: remediation
 Phase: review-remediation
 Depends on:
 
+- 032
 - 034
 - 035
 - 040
@@ -19,6 +20,22 @@ References:
 - `paperclip/server/src/__tests__/log-redaction.test.ts`
 - `paperclip/cli/src/checks/storage-check.ts`
 - `paperclip/cli/src/checks/secrets-check.ts`
+
+## Original Paperclip Source Areas
+
+- `paperclip/server/src`
+- `paperclip/cli/src/checks/storage-check.ts`
+- `paperclip/cli/src/checks/secrets-check.ts`
+- `paperclip/packages/db/src/schema/company_secrets.ts`
+- `paperclip/packages/db/src/schema/company_secret_versions.ts`
+
+## Parity Test Sources
+
+- `paperclip/server/src/__tests__/storage-local-provider.test.ts`
+- `paperclip/server/src/__tests__/redaction.test.ts`
+- `paperclip/server/src/__tests__/log-redaction.test.ts`
+- `paperclip/cli/src/__tests__/doctor.test.ts`
+- `paperclip/tests`
 
 ## Goal
 

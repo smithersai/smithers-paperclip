@@ -1,7 +1,7 @@
 # 035 - API Contract Parity and Removal of UI Missing Catch-All
 
 Status: todo
-Owner: unassigned
+Owner: api-parity
 Type: remediation
 Phase: review-remediation
 Depends on:
@@ -17,6 +17,19 @@ References:
 - `paperclip/server/src`
 - `paperclip/server/src/__tests__`
 - `paperclip/packages/shared/src/api.ts`
+
+## Original Paperclip Source Areas
+
+- `paperclip/server/src`
+- `paperclip/server/src/routes`
+- `paperclip/server/src/services`
+- `paperclip/packages/shared/src/api.ts`
+
+## Parity Test Sources
+
+- `paperclip/server/src/__tests__`
+- `paperclip/tests`
+- `paperclip/ui/src`
 
 ## Goal
 

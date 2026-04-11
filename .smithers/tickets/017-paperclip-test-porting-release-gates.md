@@ -1,7 +1,7 @@
 # 017 - Paperclip Test Porting and Release Gates
 
-Status: todo
-Owner: unassigned
+Status: done
+Owner: codex
 Type: verification
 Phase: cross-cutting
 Depends on: all implementation tickets

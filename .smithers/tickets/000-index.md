@@ -67,6 +67,8 @@ Product behavior is defined by `prd.md`. Architecture is defined by `design.md`.
 ## Review Remediation Wave
 
 The April 11 diff review found that the current implementation is a compatibility clone rather than a faithful Paperclip reimplementation. Tickets 031 through 044 supersede any older ticket language that favored smaller Smithers replacements over Paperclip parity.
+Controlling rule: when Paperclip and Smithers-native simplifications diverge, release behavior must match Paperclip unless an explicit approved divergence is documented and tested.
+Compile gate rule: ticket 032 must stay green before and during implementation of every remediation implementation ticket (033 through 043).
 
 31. `031-paperclip-fidelity-remediation-program.md`
 32. `032-typecheck-build-gate.md`

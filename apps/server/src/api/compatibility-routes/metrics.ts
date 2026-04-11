@@ -3,11 +3,12 @@
  */
 
 import { Hono } from "hono";
-import { prometheusContentType } from "smithers-orchestrator";
 import { getSqlite } from "../../domain/db/client.js";
 import { renderAllMetrics } from "../../observability/metrics.js";
 import type { Actor } from "../middleware/auth.js";
 import type { AppEnv } from "../types.js";
+
+const PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8";
 
 export function metricsRoutes() {
   const app = new Hono<AppEnv>();
@@ -31,7 +32,7 @@ export function metricsRoutes() {
     }
 
     return c.body(renderAllMetrics(), 200, {
-      "Content-Type": prometheusContentType,
+      "Content-Type": PROMETHEUS_CONTENT_TYPE,
     });
   });
 

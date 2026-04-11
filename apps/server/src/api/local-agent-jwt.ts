@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { AppDatabase as Database } from "../domain/db/client.js";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 const AGENT_JWT_SIGNING_SECRET_KEY = "auth.agentJwtSigningSecret";

@@ -4,7 +4,7 @@
  * Creates all tables via raw SQL. Idempotent — safe to call on startup.
  */
 
-import type { Database } from "bun:sqlite";
+import type { AppDatabase as Database } from "./client.js";
 
 const REQUIRED_BASE_TABLES = [
   "instance_settings",

@@ -251,7 +251,8 @@
       "name": "DATABASE_LAYER",
       "owner": "platform-core",
       "verificationPaths": [
-        { "layer": "integration", "path": "apps/server/e2e/company-portability.test.ts" }
+        { "layer": "integration", "path": "apps/server/e2e/company-portability.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/database-operations.test.ts" }
       ]
     },
     {
@@ -320,6 +321,7 @@
       "name": "LLM_TEXT_REFLECTION",
       "owner": "server-runtime",
       "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/text-reflection-github.test.ts" },
         { "layer": "integration", "path": "apps/server/e2e/workflow-foundation.test.ts" },
         { "layer": "ui", "path": "apps/ui/src/lib/transcriptPresentation.test.ts" }
       ]
@@ -328,6 +330,7 @@
       "name": "GITHUB_INTEGRATION",
       "owner": "platform-runtime",
       "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/text-reflection-github.test.ts" },
         { "layer": "integration", "path": "apps/server/e2e/company-portability.test.ts" }
       ]
     }

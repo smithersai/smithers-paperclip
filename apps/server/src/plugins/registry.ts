@@ -6,7 +6,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { Database } from "bun:sqlite";
+import type { AppDatabase as Database } from "../domain/db/client.js";
 import { dirname } from "node:path";
 import type {
   LoadedPlugin,

@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "../../../packages/db/src/test-embedded-postgres.js";
 
 const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const SERVER_BOOTSTRAP = "import { main } from './apps/server/src/index.ts'; await main({ registerSignalHandlers: true });";
@@ -37,6 +41,15 @@ db.close();
 
 const workspaces: string[] = [];
 const runningServers: StartedServer[] = [];
+const postgresCleanups: Array<() => Promise<void>> = [];
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const itEmbeddedPostgres = embeddedPostgresSupport.supported ? it : it.skip;
+
+if (!embeddedPostgresSupport.supported) {
+  console.warn(
+    `Skipping PostgreSQL database-operations e2e coverage on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
+  );
+}
 
 describe("Database operations", () => {
   afterEach(async () => {
@@ -44,6 +57,12 @@ describe("Database operations", () => {
       const server = runningServers.pop();
       if (server) {
         await server.stop();
+      }
+    }
+    while (postgresCleanups.length > 0) {
+      const cleanup = postgresCleanups.pop();
+      if (cleanup) {
+        await cleanup();
       }
     }
     while (workspaces.length > 0) {
@@ -149,6 +168,52 @@ describe("Database operations", () => {
     expect(body.schema?.missingTables ?? []).toEqual([]);
   });
 
+  itEmbeddedPostgres(
+    "Migration listing and status - embedded PostgreSQL reports pending migrations then up-to-date",
+    async () => {
+      const workspace = registerWorkspace("paperclip-db-pg-migration-status-");
+      const configPath = join(workspace, "paperclip-config.json");
+      const embeddedDataDir = join(workspace, "embedded-postgres");
+      const embeddedPort = await freePort();
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          database: {
+            mode: "embedded-postgres",
+            embeddedPostgresDataDir: embeddedDataDir,
+            embeddedPostgresPort: embeddedPort,
+          },
+        }),
+        "utf8",
+      );
+
+      const env = postgresCliEnv({
+        PAPERCLIP_CONFIG: configPath,
+        DATABASE_URL: "",
+      });
+
+      const before = runBun(["packages/db/src/migration-status.ts", "--json"], env, 120_000);
+      expect(before.status).toBe(0);
+      const beforeStatus = parseLastJsonLine<MigrationStatusPayload>(before.output);
+      expect(beforeStatus.source ?? "").toMatch(/^embedded-postgres@\d+$/);
+      expect(beforeStatus.status).toBe("needsMigrations");
+      expect(beforeStatus.pendingMigrations?.length ?? 0).toBeGreaterThan(0);
+      expect(beforeStatus.pendingMigrations?.[0]).toMatch(/\.sql$/);
+
+      const migrate = runBun(["packages/db/src/migrate.ts"], env, 120_000);
+      expect(migrate.status).toBe(0);
+      expect(migrate.output).toContain("Migrating database via embedded-postgres@");
+
+      const after = runBun(["packages/db/src/migration-status.ts", "--json"], env, 120_000);
+      expect(after.status).toBe(0);
+      const afterStatus = parseLastJsonLine<MigrationStatusPayload>(after.output);
+      expect(afterStatus.source ?? "").toMatch(/^embedded-postgres@\d+$/);
+      expect(afterStatus.status).toBe("upToDate");
+      expect(afterStatus.pendingMigrations ?? []).toEqual([]);
+    },
+    120_000,
+  );
+
   it("Migration auto-apply - pending migrations run on startup", async () => {
     const workspace = registerWorkspace("paperclip-db-migration-auto-apply-");
     const instanceDir = join(workspace, "instance");
@@ -180,6 +245,27 @@ describe("Database operations", () => {
     expect(body.schema?.status).toBe("ok");
     expect(body.dependencies?.schema?.status).toBe("ok");
   });
+
+  itEmbeddedPostgres(
+    "PostgreSQL support - migration status resolves external DATABASE_URL targets",
+    async () => {
+      const db = await startEmbeddedPostgresTestDatabase("paperclip-db-pg-external-status-");
+      postgresCleanups.push(db.cleanup);
+
+      const status = runBun(
+        ["packages/db/src/migration-status.ts", "--json"],
+        postgresCliEnv({ DATABASE_URL: db.connectionString }),
+        120_000,
+      );
+      expect(status.status).toBe(0);
+
+      const payload = parseLastJsonLine<MigrationStatusPayload>(status.output);
+      expect(payload.source).toBe("DATABASE_URL");
+      expect(payload.status).toBe("upToDate");
+      expect(payload.pendingMigrations ?? []).toEqual([]);
+    },
+    120_000,
+  );
 
   it("Migration history reconciliation - startup reconciles legacy workspace rows", async () => {
     const workspace = registerWorkspace("paperclip-db-migration-reconciliation-");
@@ -235,6 +321,13 @@ type BunRunResult = {
   output: string;
 };
 
+type MigrationStatusPayload = {
+  source?: string;
+  status?: "upToDate" | "needsMigrations";
+  tableCount?: number;
+  pendingMigrations?: string[];
+};
+
 type ExitedServerResult = {
   code: number | null;
   signal: NodeJS.Signals | null;
@@ -282,11 +375,19 @@ function runtimeEnv(
   };
 }
 
-function runBun(args: string[], env: NodeJS.ProcessEnv): BunRunResult {
+function postgresCliEnv(overrides: Record<string, string>): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    ...overrides,
+  };
+}
+
+function runBun(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 30_000): BunRunResult {
   const result = spawnSync("bun", args, {
     cwd: REPO_ROOT,
     env,
     encoding: "utf8",
+    timeout: timeoutMs,
   });
   return {
     status: result.status,

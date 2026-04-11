@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { AppDatabase as Database } from "../domain/db/client.js";
 import type { Context } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../domain/db/client.js";

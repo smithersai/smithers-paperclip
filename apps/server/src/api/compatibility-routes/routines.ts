@@ -10,8 +10,9 @@ import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js"
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
+import type { ServerTelemetry } from "../../telemetry.js";
 
-export function routineRoutes() {
+export function routineRoutes(telemetry: ServerTelemetry) {
   const app = new Hono<AppEnv>();
   routineService.ensureRoutineSchedulingSchema();
 
@@ -98,6 +99,7 @@ export function routineRoutes() {
     }
 
     const row = db.prepare("SELECT * FROM routines WHERE id = ?").get(id);
+    await telemetry.trackRoutineCreated();
     return c.json(toJson(enrichRow(row, "routine")), 201);
   });
 

@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { AppDatabase } from "../domain/db/client.js";
 
 export type HeartbeatRunStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timed_out";
 export type WakeupStatus = "queued" | "claimed" | "completed" | "failed" | "cancelled";
@@ -44,7 +44,7 @@ export function isTerminalHeartbeatStatus(status: string | null | undefined): bo
   return status === "succeeded" || status === "failed" || status === "cancelled" || status === "timed_out";
 }
 
-export function ensureHeartbeatRunQueued(db: Database, args: EnsureQueuedArgs) {
+export function ensureHeartbeatRunQueued(db: AppDatabase, args: EnsureQueuedArgs) {
   db.prepare(`
     INSERT OR IGNORE INTO heartbeat_runs
     (id, company_id, agent_id, issue_id, project_id, source, trigger_detail, reason, status, wakeup_request_id, created_at, updated_at)
@@ -64,7 +64,7 @@ export function ensureHeartbeatRunQueued(db: Database, args: EnsureQueuedArgs) {
   );
 }
 
-export function markHeartbeatRunRunning(db: Database, args: MarkRunningArgs) {
+export function markHeartbeatRunRunning(db: AppDatabase, args: MarkRunningArgs) {
   db.prepare(`
     INSERT OR IGNORE INTO heartbeat_runs
     (id, company_id, agent_id, issue_id, project_id, source, trigger_detail, reason, status, wakeup_request_id, started_at, created_at, updated_at)
@@ -95,7 +95,7 @@ export function markHeartbeatRunRunning(db: Database, args: MarkRunningArgs) {
   `).run(args.issueId, args.projectId, args.now, args.now, args.runId);
 }
 
-export function finalizeHeartbeatRun(db: Database, args: FinalizeArgs): HeartbeatRunStatus {
+export function finalizeHeartbeatRun(db: AppDatabase, args: FinalizeArgs): HeartbeatRunStatus {
   const existing = db
     .prepare("SELECT status FROM heartbeat_runs WHERE id = ?")
     .get(args.runId) as { status?: string } | undefined;
@@ -131,7 +131,7 @@ export function finalizeHeartbeatRun(db: Database, args: FinalizeArgs): Heartbea
 }
 
 export function setWakeupRequestStatus(
-  db: Database,
+  db: AppDatabase,
   args: {
     wakeupRequestId: string | null | undefined;
     status: WakeupStatus;

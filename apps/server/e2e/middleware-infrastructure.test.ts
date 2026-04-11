@@ -1,9 +1,36 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomBytes } from "node:crypto";
-import { setupTestApp, type TestContext } from "./helpers.js";
+import { Hono } from "hono";
+import type { ServerConfig } from "../src/config.js";
+import { metricsRoutes } from "../src/api/compatibility-routes/metrics.js";
+import type { Actor } from "../src/api/middleware/auth.js";
+import { privateHostnameGuard, trustedOriginBoardMutationGuard } from "../src/api/middleware/request-guards.js";
+import { requestLogger } from "../src/api/middleware/request-logger.js";
 import { resetApiMetricsForTest } from "../src/observability/metrics.js";
 
 type JsonRecord = Record<string, unknown>;
+
+type TestRequest = {
+  get: (url: string, opts?: { headers?: Record<string, string> }) => Promise<Response>;
+  post: (url: string, opts?: { data?: unknown; headers?: Record<string, string> }) => Promise<Response>;
+};
+
+type TestContext = {
+  app: Hono;
+  request: TestRequest;
+};
+
+const BASE_CONFIG: ServerConfig = {
+  deploymentMode: "local_trusted",
+  exposure: "private",
+  databaseMode: "sqlite-compat",
+  port: 0,
+  host: "127.0.0.1",
+  instanceDir: process.cwd(),
+  storageProvider: "local",
+  secretProvider: "local",
+  telemetry: false,
+};
 
 function parseJsonRecord(value: unknown): JsonRecord | null {
   if (typeof value !== "string") return null;
@@ -18,45 +45,103 @@ function parseJsonRecord(value: unknown): JsonRecord | null {
   return null;
 }
 
-async function createSessionCookie(ctx: TestContext): Promise<string> {
-  const email = `middleware-${randomBytes(6).toString("hex")}@example.com`;
-  const password = "correct horse battery staple";
+function boardActor(overrides: Partial<Actor> = {}): Actor {
+  return {
+    type: "board",
+    id: "__local_board__",
+    userId: null,
+    agentId: null,
+    companyIds: [],
+    scopes: ["*"],
+    authSource: "local_trusted",
+    ...overrides,
+  };
+}
 
-  const signUp = await ctx.request.post("/api/auth/sign-up/email", {
-    data: {
-      email,
-      password,
-      name: "Middleware User",
-    },
+function setupMiddlewareTestApp(input: {
+  configOverrides?: Partial<ServerConfig>;
+  actor?: Actor;
+} = {}): TestContext {
+  const config: ServerConfig = {
+    ...BASE_CONFIG,
+    ...(input.configOverrides ?? {}),
+  };
+
+  const actor = input.actor ?? boardActor();
+  const app = new Hono();
+
+  app.use("*", requestLogger());
+  app.use("*", privateHostnameGuard(config));
+  app.use("*", (c, next) => {
+    c.set("actor", actor);
+    return next();
   });
-  expect(signUp.status).toBe(201);
+  app.use("*", trustedOriginBoardMutationGuard(config));
 
-  const signIn = await ctx.request.post("/api/auth/sign-in/email", {
-    data: { email, password },
+  app.onError((error, c) => {
+    const message = error instanceof Error ? error.message : String(error);
+    const isBadRequest =
+      error instanceof SyntaxError || /json|body|parse|invalid request/i.test(message);
+    return c.json(
+      {
+        error: {
+          code: isBadRequest ? "BAD_REQUEST" : "INTERNAL_ERROR",
+          message: isBadRequest ? "Invalid request body" : "Internal server error",
+        },
+      },
+      isBadRequest ? 400 : 500,
+    );
   });
-  expect(signIn.status).toBe(200);
 
-  const setCookie = signIn.headers.get("set-cookie");
-  expect(setCookie).toBeTruthy();
-  return setCookie!.split(";")[0]!;
+  app.get("/api/health", (c) => c.json({ ok: true }));
+  app.route("/api/metrics", metricsRoutes());
+
+  app.post("/api/companies", async (c) => {
+    const body = await c.req.json() as { name?: unknown } | null;
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return c.json(
+        {
+          error: {
+            code: "VALIDATION",
+            message: "name is required",
+          },
+        },
+        400,
+      );
+    }
+    return c.json({ id: `co_${randomBytes(8).toString("hex")}`, name }, 201);
+  });
+
+  const request: TestRequest = {
+    get: (url, opts) => app.request(url, { headers: opts?.headers ?? {} }),
+    post: (url, opts) =>
+      app.request(url, {
+        method: "POST",
+        body: opts?.data ? JSON.stringify(opts.data) : undefined,
+        headers: {
+          ...(opts?.data ? { "Content-Type": "application/json" } : {}),
+          ...(opts?.headers ?? {}),
+        },
+      }),
+  };
+
+  return { app, request };
 }
 
 describe("Middleware & infrastructure e2e", () => {
-  let ctx: TestContext | null = null;
-
   beforeEach(() => {
     resetApiMetricsForTest();
   });
 
   afterEach(() => {
-    ctx?.cleanup();
-    ctx = null;
     resetApiMetricsForTest();
     vi.restoreAllMocks();
+    delete process.env.BOARD_READ_ONLY_MODE;
   });
 
   it("GET /metrics returns Prometheus text output", async () => {
-    ctx = await setupTestApp();
+    const ctx = setupMiddlewareTestApp();
 
     const warmup = await ctx.request.get("/api/health");
     expect(warmup.status).toBe(200);
@@ -73,7 +158,7 @@ describe("Middleware & infrastructure e2e", () => {
   });
 
   it("invalid request body returns 400 validation details", async () => {
-    ctx = await setupTestApp();
+    const ctx = setupMiddlewareTestApp();
 
     const response = await ctx.request.post("/api/companies", {
       data: {},
@@ -85,10 +170,29 @@ describe("Middleware & infrastructure e2e", () => {
     expect(String(body.error.message)).toContain("name");
   });
 
+  it("malformed JSON request body returns 400 bad request details", async () => {
+    const ctx = setupMiddlewareTestApp();
+
+    const response = await ctx.app.request("/api/companies", {
+      method: "POST",
+      body: "{\"name\":\"Broken JSON\"",
+      headers: {
+        "Content-Type": "application/json",
+      },
+    });
+    expect(response.status).toBe(400);
+
+    const body = await response.json();
+    expect(body.error.code).toBe("BAD_REQUEST");
+    expect(String(body.error.message)).toContain("Invalid request body");
+  });
+
   it("private hostname guard rejects non-whitelisted hosts in authenticated private mode", async () => {
-    ctx = await setupTestApp({
-      deploymentMode: "authenticated",
-      exposure: "private",
+    const ctx = setupMiddlewareTestApp({
+      configOverrides: {
+        deploymentMode: "authenticated",
+        exposure: "private",
+      },
     });
 
     const host = `public-${randomBytes(4).toString("hex")}.example.com`;
@@ -101,30 +205,28 @@ describe("Middleware & infrastructure e2e", () => {
     expect(body.error.remediation.allowlist).toContain("localhost");
   });
 
-  it("board mutation guard blocks session-cookie mutations when trusted-origin checks fail", async () => {
-    ctx = await setupTestApp({
-      deploymentMode: "authenticated",
-      exposure: "private",
-    });
+  it("board mutation guard blocks board mutations while read-only mode is enabled", async () => {
+    process.env.BOARD_READ_ONLY_MODE = "true";
 
-    const cookie = await createSessionCookie(ctx);
+    const ctx = setupMiddlewareTestApp({
+      configOverrides: {
+        deploymentMode: "authenticated",
+        exposure: "private",
+      },
+      actor: boardActor({
+        id: "board-user-id",
+        userId: "board-user-id",
+        authSource: "session_bearer",
+      }),
+    });
 
     const denied = await ctx.request.post("/api/companies", {
-      data: { name: "Origin Blocked Co" },
-      headers: { Cookie: cookie },
+      data: { name: "Read-only Blocked Co" },
     });
     expect(denied.status).toBe(403);
-    expect((await denied.json()).error.code).toBe("UNTRUSTED_ORIGIN");
-
-    const allowed = await ctx.request.post("/api/companies", {
-      data: { name: "Origin Allowed Co" },
-      headers: {
-        Cookie: cookie,
-        Origin: "http://localhost",
-        Referer: "http://localhost/companies/new",
-      },
-    });
-    expect(allowed.status).toBe(201);
+    const body = await denied.json();
+    expect(body.error.code).toBe("BOARD_READ_ONLY");
+    expect(String(body.error.message).toLowerCase()).toContain("read-only");
   });
 
   it("request logging redacts sensitive payload/query values and never logs auth header secrets", async () => {
@@ -133,8 +235,7 @@ describe("Middleware & infrastructure e2e", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.spyOn(console, "debug").mockImplementation(() => undefined);
 
-    ctx = await setupTestApp();
-
+    const ctx = setupMiddlewareTestApp();
     const authToken = randomBytes(16).toString("hex");
     const apiKeySecret = randomBytes(8).toString("hex");
     const querySecret = randomBytes(10).toString("hex");

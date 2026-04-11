@@ -6,6 +6,7 @@ import type { AppEnv } from "../types.js";
 
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const TRUTHY_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
 
 function normalizeHost(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -148,6 +149,14 @@ function trustedOriginHosts(config: ServerConfig): Set<string> {
   return out;
 }
 
+function boardReadOnlyMode(config: ServerConfig): boolean {
+  const raw = getRuntimeEnvValue("BOARD_READ_ONLY_MODE", {
+    instanceDir: config.instanceDir,
+  });
+  if (!raw) return false;
+  return TRUTHY_ENV_VALUES.has(raw.trim().toLowerCase());
+}
+
 export function trustedOriginBoardMutationGuard(config: ServerConfig) {
   return createMiddleware<AppEnv>(async (c, next) => {
     if (!MUTATION_METHODS.has(c.req.method.toUpperCase())) return next();
@@ -155,6 +164,17 @@ export function trustedOriginBoardMutationGuard(config: ServerConfig) {
 
     const actor = c.get("actor") as Actor | undefined;
     if (!actor || actor.type !== "board") return next();
+    if (boardReadOnlyMode(config)) {
+      return c.json(
+        {
+          error: {
+            code: "BOARD_READ_ONLY",
+            message: "Board mutations are disabled while read-only mode is enabled",
+          },
+        },
+        403,
+      );
+    }
     if (actor.id === "__local_board__") return next();
     if (actor.authSource !== "session_cookie") return next();
 

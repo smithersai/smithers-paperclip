@@ -64,6 +64,16 @@ type IssueDocumentRecord = {
   latestRevisionId: string | null;
 };
 
+type HeartbeatRunRecord = {
+  id: string;
+  status: string;
+};
+
+type LiveRunRecord = {
+  id: string;
+  status: string;
+};
+
 test.beforeEach(async () => { await resetCompanies(); });
 test.afterEach(async ({ page }, testInfo) => { await attachFailureDiagnostics(page, testInfo); });
 
@@ -156,6 +166,34 @@ test("theme toggle switches between dark and light modes", async ({ page }) => {
 
   const storedTheme = await page.evaluate(() => window.localStorage.getItem("paperclip.theme"));
   expect(storedTheme).toBe(initialDark ? "light" : "dark");
+});
+
+test("mobile navigation (MOBILE_BOTTOM_NAV) shows bottom nav links and supports sidebar toggle", async ({ page }) => {
+  const stamp = Date.now();
+  const company = await createCompany(`E2E Mobile Nav Co ${stamp}`);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`/${company.issuePrefix}/dashboard`);
+
+  const mobileNav = page.getByRole("navigation", { name: "Mobile navigation" });
+  await expect(mobileNav).toBeVisible();
+  await expect(mobileNav.getByRole("link", { name: "Home" })).toBeVisible();
+  await expect(mobileNav.getByRole("link", { name: "Issues" })).toBeVisible();
+  await expect(mobileNav.getByRole("link", { name: "Agents" })).toBeVisible();
+  await expect(mobileNav.getByRole("link", { name: "Inbox" })).toBeVisible();
+
+  await mobileNav.getByRole("link", { name: "Issues" }).click();
+  await expect(page).toHaveURL(new RegExp(`/${escapeRegExp(company.issuePrefix)}/issues$`));
+  await expect(mobileNav.getByRole("link", { name: "Issues" })).toHaveAttribute("aria-current", "page");
+
+  const openSidebar = page.getByRole("button", { name: "Open sidebar" });
+  await expect(openSidebar).toBeVisible();
+  await openSidebar.click();
+
+  const closeSidebar = page.getByRole("button", { name: "Close sidebar" });
+  await expect(closeSidebar).toBeVisible();
+  await closeSidebar.click({ position: { x: 380, y: 20 } });
+  await expect(closeSidebar).toHaveCount(0);
 });
 
 test("issues list supports multi-facet filtering", async ({ page }) => {
@@ -371,27 +409,35 @@ test("toast notification appears after action and can be dismissed", async ({ pa
   await expect(toast).toHaveCount(0);
 });
 
-test("mine inbox tab shows my touched issues", async ({ page }) => {
+test("mine inbox tab supports only-assigned issue filtering", async ({ page }) => {
   const stamp = Date.now();
   const company = await createCompany(`E2E Mine Co ${stamp}`);
-  const agent = await createAgent(company.id, `E2E Mine Agent ${stamp}`);
-  await createIssue(company.id, agent.id, `Reference Issue ${stamp}`, { status: "todo" });
-  const mineTitle = `Mine Issue ${stamp}`;
+  const mineAgent = await createAgent(company.id, `E2E Mine Agent ${stamp}`);
+  const otherAgent = await createAgent(company.id, `E2E Other Agent ${stamp}`);
 
-  await page.goto(`/${company.issuePrefix}/issues`);
-  await page.getByRole("button", { name: /New Issue/i }).first().click();
-
-  const dialog = page.getByRole("dialog");
-  await expect(dialog).toBeVisible();
-  await dialog.getByPlaceholder("Issue title").fill(mineTitle);
-  await dialog.getByRole("button", { name: /Create/i }).click();
-
-  await expect(page.getByText(mineTitle).first()).toBeVisible();
+  const assignedToMine = await createIssue(company.id, mineAgent.id, `Mine Assigned Issue ${stamp}`, { status: "todo" });
+  const alsoAssignedToMine = await createIssue(company.id, mineAgent.id, `Mine Assigned Issue 2 ${stamp}`, { status: "todo" });
+  const assignedToOther = await createIssue(company.id, otherAgent.id, `Other Assigned Issue ${stamp}`, { status: "todo" });
 
   await page.goto(`/${company.issuePrefix}/inbox/mine`);
   await expect(page).toHaveURL(new RegExp(`/${escapeRegExp(company.issuePrefix)}/inbox/mine$`));
   await expect(page.getByRole("tab", { name: "Mine" })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByText(mineTitle).first()).toBeVisible();
+
+  await expect(page.locator('[data-inbox-issue-link]').filter({ hasText: assignedToMine.title })).toHaveCount(1);
+  await expect(page.locator('[data-inbox-issue-link]').filter({ hasText: alsoAssignedToMine.title })).toHaveCount(1);
+  await expect(page.locator('[data-inbox-issue-link]').filter({ hasText: assignedToOther.title })).toHaveCount(1);
+
+  await page.getByRole("button", { name: /Filter/i }).first().click();
+  await expect(page.getByText("Quick filters")).toBeVisible();
+  await page.locator("label").filter({ hasText: mineAgent.name }).first().click();
+  await page.keyboard.press("Escape");
+
+  const visibleIssueLinks = page.locator('[data-inbox-issue-link]');
+  await expect(visibleIssueLinks).toHaveCount(2);
+  await expect(visibleIssueLinks.first()).toContainText(/Mine Assigned Issue/);
+  await expect(page.locator('[data-inbox-issue-link]').filter({ hasText: assignedToMine.title })).toHaveCount(1);
+  await expect(page.locator('[data-inbox-issue-link]').filter({ hasText: alsoAssignedToMine.title })).toHaveCount(1);
+  await expect(page.locator('[data-inbox-issue-link]').filter({ hasText: assignedToOther.title })).toHaveCount(0);
 });
 
 test("unprefixed board routes redirect to company-prefixed navigation", async ({ page }) => {
@@ -432,26 +478,39 @@ test("dashboard active agents panel renders live agent runs", async ({ page }) =
   const company = await createCompany(`E2E Active Agents Co ${stamp}`);
   const agent = await createAgent(company.id, `Active Agent ${stamp}`, {
     adapterType: "test_mock",
-    adapterConfig: { delayMs: 12_000, output: `Live agent ${stamp}` },
-    runtimeConfig: { delayMs: 12_000, output: `Live agent ${stamp}` },
+    adapterConfig: { delayMs: 45_000, output: `Live agent ${stamp}` },
+    runtimeConfig: { delayMs: 45_000, output: `Live agent ${stamp}` },
   });
+  const issue = await createIssue(company.id, agent.id, `Active Run Issue ${stamp}`, { status: "todo" });
 
-  let invokeSucceeded = true;
-  try {
-    await api(`/agents/${agent.id}/heartbeat/invoke?companyId=${company.id}`, {
-      method: "POST",
-      body: {},
-    });
-  } catch {
-    invokeSucceeded = false;
-  }
+  const run = await api<HeartbeatRunRecord>(`/agents/${agent.id}/heartbeat/invoke?companyId=${company.id}`, {
+    method: "POST",
+    body: { issueId: issue.id },
+  });
+  expect(run.id).toBeTruthy();
+  expect(run.status).toBe("queued");
+
+  await expect
+    .poll(async () => {
+      const liveRuns = await api<LiveRunRecord[]>(`/companies/${company.id}/live-runs`);
+      return liveRuns.find((candidate) => candidate.id === run.id)?.status ?? null;
+    })
+    .toMatch(/^(queued|running)$/);
+  await expect
+    .poll(async () => {
+      const liveRuns = await api<LiveRunRecord[]>(`/companies/${company.id}/live-runs`);
+      return liveRuns.some((candidate) => candidate.id === run.id);
+    })
+    .toBe(true);
 
   await page.goto(`/${company.issuePrefix}/dashboard`);
-  await expect(page.getByRole("heading", { name: "Agents" }).first()).toBeVisible();
+  await expect.poll(async () => (await page.locator("#root").innerText()).trim().length).toBeGreaterThan(0);
 
-  if (invokeSucceeded) {
-    await expect(page.getByText(agent.name).first()).toBeVisible();
-  } else {
-    await expect(page.getByText("No recent agent runs.")).toBeVisible();
-  }
+  const runLink = page.locator(`a[href*="/agents/${agent.id}/runs/${run.id}"]`).first();
+  await expect(runLink).toBeVisible({ timeout: 20_000 });
+
+  // Scope active-state assertions to the exact run card to avoid page-level text false positives.
+  const runCard = runLink.locator("xpath=ancestor::div[contains(@class,'rounded-xl')][1]");
+  await expect(runCard).toContainText(issue.identifier);
+  await expect(runCard.getByText(/^Live now$/)).toBeVisible();
 });

@@ -1,21 +1,70 @@
 /**
  * Database client.
  *
- * Uses Bun's built-in SQLite for zero-dependency local persistence.
+ * Uses Bun's SQLite in Bun runtime and node:sqlite in Node runtime.
  */
 
-import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname } from "node:path";
 
-let _db: Database | null = null;
+export type SqliteStatement = {
+  run: (...args: any[]) => any;
+  get: (...args: any[]) => any;
+  all: (...args: any[]) => any;
+  [key: string]: any;
+};
+
+export type AppDatabase = {
+  prepare: (sql: string) => SqliteStatement;
+  exec: (sql: string) => any;
+  transaction?: <TArgs extends any[], TResult>(
+    fn: (...args: TArgs) => TResult
+  ) => (...args: TArgs) => TResult;
+  close: () => void;
+  [key: string]: any;
+};
+
+type DatabaseConstructor = new (path: string) => AppDatabase;
+
+function resolveDatabaseConstructor(): DatabaseConstructor {
+  const require = createRequire(import.meta.url);
+  const bunSqliteSpecifier = ["bun", "sqlite"].join(":");
+  const nodeSqliteSpecifier = ["node", "sqlite"].join(":");
+
+  if (typeof (globalThis as { Bun?: unknown }).Bun !== "undefined") {
+    try {
+      const module = require(bunSqliteSpecifier) as { Database?: DatabaseConstructor };
+      if (typeof module.Database === "function") {
+        return module.Database;
+      }
+    } catch {
+      // Bun module unavailable in this runtime.
+    }
+  }
+
+  try {
+    const module = require(nodeSqliteSpecifier) as { DatabaseSync?: DatabaseConstructor };
+    if (typeof module.DatabaseSync === "function") {
+      return module.DatabaseSync as unknown as DatabaseConstructor;
+    }
+  } catch {
+    // Node SQLite module unavailable in this runtime.
+  }
+
+  throw new Error("Unable to initialize SQLite database constructor");
+}
+
+const Database = resolveDatabaseConstructor();
+
+let _db: AppDatabase | null = null;
 
 export interface DbOptions {
   /** Path to SQLite file, or ":memory:" for in-memory */
   path: string;
 }
 
-export function initDatabase(opts: DbOptions): Database {
+export function initDatabase(opts: DbOptions): AppDatabase {
   if (_db) return _db;
 
   if (opts.path !== ":memory:") {
@@ -23,6 +72,7 @@ export function initDatabase(opts: DbOptions): Database {
   }
 
   _db = new Database(opts.path);
+  ensureTransactionApi(_db);
 
   // Performance pragmas
   _db.exec("PRAGMA journal_mode = WAL");
@@ -33,13 +83,39 @@ export function initDatabase(opts: DbOptions): Database {
   return _db;
 }
 
-export function getDb(): Database {
+function ensureTransactionApi(db: AppDatabase): void {
+  if (typeof db.transaction === "function") {
+    return;
+  }
+
+  db.transaction = <TArgs extends any[], TResult>(
+    fn: (...args: TArgs) => TResult
+  ) => {
+    return (...args: TArgs): TResult => {
+      db.exec("BEGIN");
+      try {
+        const result = fn(...args);
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // Ignore rollback failures and rethrow original error.
+        }
+        throw error;
+      }
+    };
+  };
+}
+
+export function getDb(): AppDatabase {
   if (!_db) throw new Error("Database not initialized. Call initDatabase() first.");
   return _db;
 }
 
 /** Alias for getDb() — used by services and routes */
-export function getSqlite(): Database {
+export function getSqlite(): AppDatabase {
   return getDb();
 }
 
@@ -49,5 +125,3 @@ export function closeDatabase() {
     _db = null;
   }
 }
-
-export type AppDatabase = Database;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Database as SqliteDb } from "bun:sqlite";
+import type { AppDatabase as SqliteDb } from "../domain/db/client.js";
 
 const tableColumnCache = new WeakMap<object, Map<string, Set<string>>>();
 

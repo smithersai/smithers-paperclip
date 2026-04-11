@@ -16,8 +16,9 @@ import {
 } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
+import type { ServerTelemetry } from "../../telemetry.js";
 
-export function projectRoutes() {
+export function projectRoutes(telemetry: ServerTelemetry) {
   const app = new Hono<AppEnv>();
 
   app.use("/*", companyScopeMiddleware());
@@ -85,6 +86,7 @@ export function projectRoutes() {
     );
 
     const row = db.prepare("SELECT * FROM projects WHERE id = ?").get(id);
+    await telemetry.trackProjectCreated();
     return c.json(toJson(enrichRow(row, "project")), 201);
   });
 

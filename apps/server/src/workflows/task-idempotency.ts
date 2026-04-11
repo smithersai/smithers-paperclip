@@ -1,6 +1,6 @@
-import type { Database } from "bun:sqlite";
+import type { AppDatabase } from "../domain/db/client.js";
 
-function ensureTable(db: Database) {
+function ensureTable(db: AppDatabase) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS workflow_task_idempotency (
       key TEXT PRIMARY KEY,
@@ -9,7 +9,7 @@ function ensureTable(db: Database) {
   `);
 }
 
-export function claimWorkflowTaskKey(db: Database, key: string): boolean {
+export function claimWorkflowTaskKey(db: AppDatabase, key: string): boolean {
   ensureTable(db);
   const result = db
     .prepare("INSERT OR IGNORE INTO workflow_task_idempotency (key, created_at) VALUES (?, ?)")
@@ -18,7 +18,7 @@ export function claimWorkflowTaskKey(db: Database, key: string): boolean {
 }
 
 export function withWorkflowTaskIdempotency<T>(
-  db: Database,
+  db: AppDatabase,
   key: string,
   action: () => T,
 ): { created: boolean; value: T | null } {

@@ -6,10 +6,15 @@ import { describe, expect, it } from "vitest";
 const apiDir = dirname(fileURLToPath(import.meta.url));
 const compatibilityDir = join(apiDir, "compatibility-routes");
 const compatibilityFiles = readdirSync(compatibilityDir).filter((file) => file.endsWith(".ts"));
-const compatibilitySources = compatibilityFiles.map((file) => ({
-  file,
-  source: readFileSync(join(compatibilityDir, file), "utf8"),
-}));
+const routePathPattern = /\bapp\.(?:get|post|put|patch|delete|all)\(\s*["'`]([^"'`]+)["'`]/g;
+const compatibilitySources = compatibilityFiles.map((file) => {
+  const source = readFileSync(join(compatibilityDir, file), "utf8");
+  const routes = new Set<string>();
+  for (const match of source.matchAll(routePathPattern)) {
+    routes.add(match[1] as string);
+  }
+  return { file, source, routes };
+});
 const paritySource = readFileSync(join(compatibilityDir, "paperclip-parity.ts"), "utf8");
 
 const appSource = readFileSync(join(apiDir, "app.ts"), "utf8");
@@ -24,12 +29,16 @@ const canonicalPaperclipRoutes = [
   "/companies/:companyId/exports/preview",
   "/companies/:companyId/org",
   "/companies/:companyId/sidebar-badges",
+  "/companies/:companyId/heartbeat-runs",
+  "/companies/:companyId/live-runs",
+  "/companies/:companyId/execution-workspaces",
   "/companies/:companyId/agent-hires",
   "/companies/:companyId/openclaw/invite-prompt",
   "/companies/:companyId/inbox-dismissals",
   "/companies/:companyId/secret-providers",
   "/companies/:companyId/costs/summary",
   "/companies/:companyId/budgets/overview",
+  "/instance/scheduler-heartbeats",
   "/agents/:id",
   "/agents/:id/permissions",
   "/agents/:id/runtime-state",
@@ -48,6 +57,8 @@ const canonicalPaperclipRoutes = [
   "/issues/:issueId/activity",
   "/issues/:issueId/runs",
   "/issues/:issueId/approvals",
+  "/issues/:issueId/live-runs",
+  "/issues/:issueId/active-run",
   "/issues/:issueId/documents/:key/revisions/:revisionId/restore",
   "/approvals/:id",
   "/approvals/:id/approve",
@@ -61,13 +72,19 @@ const canonicalPaperclipRoutes = [
   "/routines/:id",
   "/routines/:id/run",
   "/routines/:id/triggers",
+  "/execution-workspaces/:id",
   "/execution-workspaces/:id/close-readiness",
+  "/execution-workspaces/:id/workspace-operations",
   "/execution-workspaces/:id/runtime-services/:action",
   "/heartbeat-runs/:id",
   "/heartbeat-runs/:id/events",
   "/heartbeat-runs/:id/log",
+  "/heartbeat-runs/:id/workspace-operations",
   "/heartbeat-runs/:runId/issues",
   "/workspace-operations/:id/log",
+  "/agents/:id/config-revisions",
+  "/agents/:id/config-revisions/:revisionId",
+  "/agents/:id/config-revisions/:revisionId/rollback",
   "/invites/:token/onboarding",
   "/join-requests/:id/claim-api-key",
   "/board-claim/:token",
@@ -88,14 +105,48 @@ function routeNeedles(routePath: string): string[] {
 function ownersForRoute(routePath: string): string[] {
   const needles = routeNeedles(routePath);
   return compatibilitySources
-    .filter(({ source }) =>
+    .filter(({ routes }) =>
       needles.some((needle) =>
-        source.includes(`"${needle}"`) || source.includes(`'${needle}'`),
+        routes.has(needle),
       ),
     )
     .map(({ file }) => file)
     .sort();
 }
+
+const canonicalOwners: Record<string, string> = {
+  "/board-claim/:token": "access.ts",
+  "/board-claim/:token/claim": "access.ts",
+  "/join-requests/:id/claim-api-key": "access.ts",
+  "/invites/:token/onboarding": "access.ts",
+  "/companies/:companyId/openclaw/invite-prompt": "access.ts",
+  "/cli-auth/challenges/:id": "access.ts",
+  "/cli-auth/challenges/:id/approve": "access.ts",
+  "/cli-auth/challenges/:id/cancel": "access.ts",
+  "/companies/:companyId/sidebar-badges": "inbox.ts",
+  "/agents/:id/instructions-bundle": "agents.ts",
+  "/agents/:id/instructions-bundle/file": "agents.ts",
+  "/agents/:id/heartbeat/invoke": "agents.ts",
+  "/agents/:id/wakeup": "agents.ts",
+  "/agents/:id/config-revisions": "agents.ts",
+  "/agents/:id/config-revisions/:revisionId": "agents.ts",
+  "/agents/:id/config-revisions/:revisionId/rollback": "agents.ts",
+  "/instance/scheduler-heartbeats": "settings.ts",
+  "/companies/:companyId/heartbeat-runs": "runs.ts",
+  "/companies/:companyId/live-runs": "runs.ts",
+  "/heartbeat-runs/:id": "runs.ts",
+  "/heartbeat-runs/:id/events": "runs.ts",
+  "/heartbeat-runs/:id/log": "runs.ts",
+  "/workspace-operations/:id/log": "runs.ts",
+  "/issues/:issueId/live-runs": "runs.ts",
+  "/issues/:issueId/active-run": "runs.ts",
+  "/companies/:companyId/execution-workspaces": "execution-workspaces.ts",
+  "/execution-workspaces/:id": "execution-workspaces.ts",
+  "/execution-workspaces/:id/close-readiness": "execution-workspaces.ts",
+  "/execution-workspaces/:id/workspace-operations": "execution-workspaces.ts",
+  "/execution-workspaces/:id/runtime-services/:action": "execution-workspaces.ts",
+  "/projects/:id/workspaces/:workspaceId/runtime-services/:action": "execution-workspaces.ts",
+};
 
 describe("api route inventory", () => {
   it("removes the broad ui-missing bundle from the route tree", () => {
@@ -118,18 +169,15 @@ describe("api route inventory", () => {
     expect(missing).toEqual([]);
   });
 
-  it("assigns single ownership for critical canonical routes", () => {
-    const criticalOwners: Record<string, string> = {
-      "/board-claim/:token": "access.ts",
-      "/board-claim/:token/claim": "access.ts",
-      "/workspace-operations/:id/log": "runs.ts",
-      "/instance/scheduler-heartbeats": "settings.ts",
-      "/agents/:id/config-revisions": "agents.ts",
-      "/agents/:id/config-revisions/:revisionId": "agents.ts",
-      "/agents/:id/config-revisions/:revisionId/rollback": "agents.ts",
-    };
+  it("assigns single ownership for canonical routes", () => {
+    const multiOwner = canonicalPaperclipRoutes
+      .map((routePath) => ({ routePath, owners: ownersForRoute(routePath) }))
+      .filter(({ owners }) => owners.length > 1);
+    expect(multiOwner).toEqual([]);
+  });
 
-    for (const [routePath, owner] of Object.entries(criticalOwners)) {
+  it("pins canonical ownership for migrated parity routes", () => {
+    for (const [routePath, owner] of Object.entries(canonicalOwners)) {
       expect(ownersForRoute(routePath)).toEqual([owner]);
     }
   });
@@ -162,8 +210,32 @@ describe("api route inventory", () => {
       "/adapters/:type/reinstall",
       "/board-claim/:token",
       "/board-claim/:token/claim",
+      "/join-requests/:id/claim-api-key",
+      "/invites/:token/onboarding",
+      "/companies/:companyId/openclaw/invite-prompt",
+      "/cli-auth/challenges/:id",
+      "/cli-auth/challenges/:id/approve",
+      "/cli-auth/challenges/:id/cancel",
+      "/companies/:companyId/sidebar-badges",
       "/workspace-operations/:id/log",
       "/instance/scheduler-heartbeats",
+      "/companies/:companyId/heartbeat-runs",
+      "/companies/:companyId/live-runs",
+      "/heartbeat-runs/:id",
+      "/heartbeat-runs/:id/events",
+      "/heartbeat-runs/:id/log",
+      "/issues/:issueId/live-runs",
+      "/issues/:issueId/active-run",
+      "/companies/:companyId/execution-workspaces",
+      "/execution-workspaces/:id",
+      "/execution-workspaces/:id/close-readiness",
+      "/execution-workspaces/:id/workspace-operations",
+      "/execution-workspaces/:id/runtime-services/:action",
+      "/projects/:id/workspaces/:workspaceId/runtime-services/:action",
+      "/agents/:id/instructions-bundle",
+      "/agents/:id/instructions-bundle/file",
+      "/agents/:id/heartbeat/invoke",
+      "/agents/:id/wakeup",
       "/agents/:id/config-revisions",
       "/agents/:id/config-revisions/:revisionId",
       "/agents/:id/config-revisions/:revisionId/rollback",

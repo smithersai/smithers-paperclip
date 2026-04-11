@@ -53,9 +53,11 @@ import { paperclipParityRoutes } from "./compatibility-routes/paperclip-parity.j
 import { metricsRoutes } from "./compatibility-routes/metrics.js";
 import { runtimeAdapterRoutes } from "./compatibility-routes/runtime-adapters.js";
 import { llmReflectionRoutes } from "./compatibility-routes/llms.js";
+import { createServerTelemetry } from "../telemetry.js";
 
 export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
+  const telemetry = createServerTelemetry(config);
 
   app.use("*", requestLogger());
   app.use("*", rateLimitSensitiveRoutes(config));
@@ -122,13 +124,13 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   // Company-scoped routes (use relative paths within their Hono instances)
   app.route("/companies/:companyId/agents", agentRoutes(config));
   app.route("/companies/:companyId/goals", goalRoutes());
-  app.route("/companies/:companyId/projects", projectRoutes());
+  app.route("/companies/:companyId/projects", projectRoutes(telemetry));
   app.route("/companies/:companyId/issues", issueRoutes());
   app.route("/companies/:companyId/issues/:issueId/comments", commentRoutes());
   app.route("/companies/:companyId/issues/:issueId/documents", documentRoutes());
   app.route("/companies/:companyId/issues/:issueId/attachments", attachmentRoutes(config));
   app.route("/companies/:companyId/approvals", approvalRoutes());
-  app.route("/companies/:companyId/routines", routineRoutes());
+  app.route("/companies/:companyId/routines", routineRoutes(telemetry));
   app.route("/companies/:companyId/costs", costRoutes());
   app.route("/companies/:companyId/budgets", budgetRoutes());
   app.route("/companies/:companyId/activity", activityRoutes());

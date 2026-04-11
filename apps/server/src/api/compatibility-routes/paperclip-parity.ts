@@ -6,7 +6,7 @@
  * modules.
  */
 
-import { Hono, type Context } from "hono";
+import { Hono } from "hono";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import {
@@ -174,50 +174,6 @@ export function paperclipParityRoutes() {
     return ok(c, buildOrgChart(agents));
   });
 
-  app.get("/companies/:companyId/sidebar-badges", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId") as string;
-    const db = getSqlite();
-    const actor = c.get("actor") as Actor | undefined;
-    const userId = actor?.id ?? "__local_board__";
-    const inbox = Number(
-      safeGet(
-        db,
-        `SELECT COUNT(*) AS cnt
-         FROM issues i
-         LEFT JOIN issue_read_states irs ON irs.issue_id = i.id AND irs.user_id = ?
-         LEFT JOIN inbox_archives ia ON ia.issue_id = i.id AND ia.user_id = ?
-         WHERE i.company_id = ?
-           AND i.status NOT IN ('done', 'cancelled')
-           AND ia.id IS NULL
-           AND (irs.read_at IS NULL OR irs.read_at < i.updated_at)`,
-        [userId, userId, companyId],
-      )?.cnt ?? 0,
-    );
-    return ok(c, {
-      inbox,
-      approvals: count(db, "approvals", "company_id = ? AND status = 'pending'", [companyId]),
-      failedRuns: count(db, "heartbeat_runs", "company_id = ? AND status = 'failed'", [companyId]),
-      joinRequests: count(
-        db,
-        "join_requests",
-        "company_id = ? AND status IN ('pending', 'pending_approval')",
-        [companyId],
-      ),
-      activeRuns: count(
-        db,
-        "heartbeat_runs",
-        "company_id = ? AND status IN ('queued', 'running')",
-        [companyId],
-      ),
-      openIssues: count(
-        db,
-        "issues",
-        "company_id = ? AND status NOT IN ('done', 'cancelled')",
-        [companyId],
-      ),
-    });
-  });
-
   app.get("/companies/:companyId/agent-configurations", companyScopeMiddleware(), (c) =>
     deferredNotImplemented(
       c,
@@ -354,39 +310,6 @@ export function paperclipParityRoutes() {
     return ok(c, agentDetail(row as Row));
   });
 
-  app.get("/agents/:id/instructions-bundle", (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    return ok(c, instructionsBundle(rowToJson(found.agent, "agent")));
-  });
-
-  app.patch("/agents/:id/instructions-bundle", async (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    const patch = await c.req.json().catch(() => ({}));
-    return ok(c, instructionsBundle(rowToJson(found.agent, "agent"), patch));
-  });
-
-  app.get("/agents/:id/instructions-bundle/file", (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    const path = c.req.query("path") ?? "AGENTS.md";
-    return ok(c, instructionFile(path, ""));
-  });
-
-  app.put("/agents/:id/instructions-bundle/file", async (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    const body = await c.req.json().catch(() => ({}));
-    return ok(c, instructionFile(body.path ?? "AGENTS.md", body.content ?? ""));
-  });
-
-  app.delete("/agents/:id/instructions-bundle/file", (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    return c.body(null, 204);
-  });
-
   app.get("/agents/:id/skills", (c) => {
     const found = findAgentForRequest(c);
     if ("response" in found) return found.response;
@@ -482,23 +405,6 @@ export function paperclipParityRoutes() {
     return c.body(null, 204);
   });
 
-  app.post("/agents/:id/heartbeat/invoke", (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    return ok(c, createHeartbeatRun(found.agent, "on_demand", "manual", "Manual invocation"), 201);
-  });
-
-  app.post("/agents/:id/wakeup", async (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    const body = await c.req.json().catch(() => ({}));
-    return ok(
-      c,
-      createWakeupRun(found.agent, body),
-      201,
-    );
-  });
-
   app.post("/agents/:id/claude-login", (c) => {
     const found = findAgentForRequest(c);
     if ("response" in found) return found.response;
@@ -509,95 +415,7 @@ export function paperclipParityRoutes() {
     );
   });
 
-  // Heartbeat run extras
-  app.get("/companies/:companyId/heartbeat-runs", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId") as string;
-    const clauses = ["company_id = ?"];
-    const params: any[] = [companyId];
-    const agentId = c.req.query("agentId");
-    const status = c.req.query("status");
-    const limit = Math.min(Number(c.req.query("limit") ?? 50) || 50, 200);
-    if (agentId) {
-      clauses.push("agent_id = ?");
-      params.push(agentId);
-    }
-    if (status) {
-      clauses.push("status = ?");
-      params.push(status);
-    }
-    params.push(limit);
-    const rows = safeAll(
-      getSqlite(),
-      `SELECT * FROM heartbeat_runs WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC LIMIT ?`,
-      params,
-    );
-    return ok(c, rows.map((row) => heartbeatRun(row)));
-  });
-
-  app.get("/heartbeat-runs/:id", (c) => {
-    const row = safeGet(getSqlite(), "SELECT * FROM heartbeat_runs WHERE id = ?", [c.req.param("id") as string]);
-    if (!row) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
-    if (!canAccess(c, row.company_id)) return forbidden(c);
-    return ok(c, heartbeatRun(row));
-  });
-
-  app.get("/heartbeat-runs/:id/events", (c) => {
-    const db = getSqlite();
-    const run = safeGet(db, "SELECT * FROM heartbeat_runs WHERE id = ?", [c.req.param("id") as string]);
-    if (!run) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
-    if (!canAccess(c, run.company_id)) return forbidden(c);
-    const afterSeq = Math.max(Number(c.req.query("afterSeq") ?? 0) || 0, 0);
-    const limit = Math.min(Number(c.req.query("limit") ?? 200) || 200, 500);
-    const rows = tableColumns(db, "heartbeat_run_events").size > 0
-      ? safeAll(
-          db,
-          "SELECT * FROM heartbeat_run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-          [run.id, afterSeq, limit],
-        )
-      : safeAll(
-          db,
-          "SELECT * FROM run_logs WHERE run_id = ? ORDER BY created_at ASC LIMIT ?",
-          [run.id, limit],
-        ).map((row, index) => ({
-          id: index + 1,
-          company_id: row.company_id,
-          run_id: row.run_id,
-          agent_id: run.agent_id,
-          seq: afterSeq + index + 1,
-          event_type: "log",
-          stream: "system",
-          level: row.level ?? "info",
-          color: null,
-          message: row.message,
-          payload: row.data,
-          created_at: row.created_at,
-        }));
-    return ok(c, rows.map((row) => heartbeatEvent(row)));
-  });
-
-  app.get("/heartbeat-runs/:id/log", (c) => {
-    const runId = c.req.param("id") as string;
-    const run = safeGet(getSqlite(), "SELECT * FROM heartbeat_runs WHERE id = ?", [runId]);
-    if (!run) return httpError(c, 404, "NOT_FOUND", "Heartbeat run not found");
-    if (!canAccess(c, run.company_id)) return forbidden(c);
-    const offset = Math.max(Number(c.req.query("offset") ?? 0) || 0, 0);
-    const limitBytes = Math.min(Number(c.req.query("limitBytes") ?? 256000) || 256000, 1_000_000);
-    const rows = safeAll(getSqlite(), "SELECT * FROM run_logs WHERE run_id = ? ORDER BY created_at ASC", [runId]);
-    const content = rows
-      .map((row) => JSON.stringify(runLogChunk(row)))
-      .join("\n")
-      .concat(rows.length > 0 ? "\n" : "");
-    const chunk = content.slice(offset, offset + limitBytes);
-    const nextOffset = offset + chunk.length < content.length ? offset + chunk.length : undefined;
-    return ok(c, {
-      runId,
-      store: run.log_store ?? "inline",
-      logRef: run.log_ref ?? runId,
-      content: chunk,
-      ...(nextOffset === undefined ? {} : { nextOffset }),
-    });
-  });
-
+  // Heartbeat run extras still owned by parity until runRoutes absorbs them.
   app.get("/heartbeat-runs/:id/workspace-operations", (c) => {
     const db = getSqlite();
     const runId = c.req.param("id") as string;
@@ -609,32 +427,6 @@ export function paperclipParityRoutes() {
       [runId],
     );
     return ok(c, rows.map((row) => workspaceOperation(row)));
-  });
-
-  app.get("/issues/:issueId/live-runs", (c) => {
-    const issue = issueForRunLookup(c, c.req.param("issueId") as string);
-    if ("response" in issue) return issue.response;
-    return ok(c, liveRunsForIssue(issue.issue.id));
-  });
-  app.get("/issues/:issueId/active-run", (c) => {
-    const issue = issueForRunLookup(c, c.req.param("issueId") as string);
-    if ("response" in issue) return issue.response;
-    const active = activeRunForIssue(issue.issue);
-    return ok(c, active);
-  });
-
-  app.get("/companies/:companyId/live-runs", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId") as string;
-    const rows = safeAll(
-      getSqlite(),
-      `SELECT hr.*, a.name AS agent_name, a.runtime_type AS adapter_type
-       FROM heartbeat_runs hr
-       LEFT JOIN agents a ON a.id = hr.agent_id
-       WHERE hr.company_id = ? AND hr.status IN ('queued', 'running')
-       ORDER BY hr.created_at DESC`,
-      [companyId],
-    );
-    return ok(c, rows.map((row) => liveRun(row)));
   });
 
   // Inbox dismissals
@@ -1228,13 +1020,6 @@ export function paperclipParityRoutes() {
     getSqlite().prepare("DELETE FROM project_workspaces WHERE id = ?").run(workspace.id);
     return c.body(null, 204);
   });
-  app.post("/projects/:id/workspaces/:workspaceId/runtime-services/:action", (c) => {
-    const workspace = safeGet(getSqlite(), "SELECT * FROM project_workspaces WHERE id = ?", [c.req.param("workspaceId") as string]);
-    if (!workspace) return httpError(c, 404, "NOT_FOUND", "Workspace not found");
-    if (!canAccess(c, workspace.company_id)) return forbidden(c);
-    return ok(c, { workspace: rowToJson(workspace), operation: ephemeralOperation(workspace.company_id, c.req.param("action") as string) });
-  });
-
   app.get("/routines/:id", (c) => routineResponse(c));
   app.patch("/routines/:id", async (c) => patchRoutine(c));
   app.get("/routines/:id/runs", (c) => listRoutineRuns(c));
@@ -1272,90 +1057,6 @@ export function paperclipParityRoutes() {
       );
     }
   });
-
-  // Execution workspaces
-  app.get("/companies/:companyId/execution-workspaces", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId") as string;
-    const filters = {
-      projectWorkspaceId: c.req.query("projectWorkspaceId"),
-      issueId: c.req.query("issueId"),
-      status: c.req.query("status"),
-    };
-    const clauses = ["company_id = ?"];
-    const params: any[] = [companyId];
-    if (filters.projectWorkspaceId) {
-      clauses.push("project_workspace_id = ?");
-      params.push(filters.projectWorkspaceId);
-    }
-    if (filters.issueId) {
-      clauses.push("issue_id = ?");
-      params.push(filters.issueId);
-    }
-    if (filters.status) {
-      clauses.push("status = ?");
-      params.push(filters.status);
-    }
-    const rows = safeAll(
-      getSqlite(),
-      `SELECT * FROM execution_workspaces WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC`,
-      params,
-    );
-    return ok(c, rows.map((row) => rowToJson(enrichRow(row, "record"))));
-  });
-  app.get("/execution-workspaces/:id/close-readiness", (c) => ok(c, closeReadiness(c.req.param("id") as string)));
-  app.get("/execution-workspaces/:id/workspace-operations", (c) => {
-    const id = c.req.param("id") as string;
-    const sql = hasColumn(getSqlite(), "workspace_operations", "execution_workspace_id")
-      ? "SELECT * FROM workspace_operations WHERE execution_workspace_id = ? ORDER BY created_at DESC"
-      : "SELECT * FROM workspace_operations WHERE workspace_id = ? ORDER BY created_at DESC";
-    const rows = safeAll(getSqlite(), sql, [id]);
-    return ok(c, rows.map((row) => workspaceOperation(row)));
-  });
-  app.post("/execution-workspaces/:id/runtime-services/:action", (c) => {
-    const workspace = safeGet(getSqlite(), "SELECT * FROM execution_workspaces WHERE id = ?", [c.req.param("id") as string]);
-    if (!workspace) return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
-    return ok(c, { workspace: rowToJson(enrichRow(workspace, "executionWorkspace")), operation: ephemeralOperation(workspace.company_id, c.req.param("action") as string) });
-  });
-  app.patch("/execution-workspaces/:id", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    updateByMap("execution_workspaces", c.req.param("id") as string, body, {
-      status: "status",
-      branch: "branch",
-      localPath: "local_path",
-      provider: "provider",
-    }, {
-      config: "config",
-    });
-    const row = safeGet(getSqlite(), "SELECT * FROM execution_workspaces WHERE id = ?", [c.req.param("id") as string]);
-    if (!row) return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
-    return ok(c, rowToJson(enrichRow(row, "record")));
-  });
-
-  // Access route gaps
-  app.post("/companies/:companyId/openclaw/invite-prompt", companyScopeMiddleware(), async (c) =>
-    createInviteResponse(c, await c.req.json().catch(() => ({}))),
-  );
-  app.get("/invites/:token/onboarding", (c) => ok(c, inviteOnboarding(c.req.param("token") as string)));
-  app.post("/join-requests/:id/claim-api-key", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const request = safeGet(getSqlite(), "SELECT * FROM join_requests WHERE id = ?", [c.req.param("id") as string]);
-    if (!request) return httpError(c, 404, "NOT_FOUND", "Join request not found");
-    const agent = request.agent_id
-      ? safeGet(getSqlite(), "SELECT * FROM agents WHERE id = ?", [request.agent_id])
-      : null;
-    if (!agent) return httpError(c, 409, "NOT_READY", "No agent key is available for this request");
-    const key = createAgentKey(agent, "claim");
-    return ok(c, {
-      keyId: key.id,
-      token: key.token,
-      agentId: agent.id,
-      createdAt: key.createdAt,
-      claimSecretAccepted: !!body.claimSecret,
-    });
-  });
-  app.get("/cli-auth/challenges/:id", (c) => cliAuthChallengeResponse(c));
-  app.post("/cli-auth/challenges/:id/approve", (c) => updateCliAuthChallenge(c, "approved"));
-  app.post("/cli-auth/challenges/:id/cancel", (c) => updateCliAuthChallenge(c, "cancelled"));
 
   return app;
 }
@@ -1686,39 +1387,6 @@ function normalizeConfigRevision(row: Row): Row {
   };
 }
 
-function instructionsBundle(agent: Row, patch: Row = {}): Row {
-  const entryFile = patch.entryFile ?? "AGENTS.md";
-  const rootPath = patch.rootPath ?? null;
-  return {
-    agentId: agent.id,
-    companyId: agent.companyId,
-    mode: patch.mode ?? "managed",
-    rootPath,
-    managedRootPath: `.paperclip/agents/${agent.urlKey}/instructions`,
-    entryFile,
-    resolvedEntryPath: rootPath ? `${rootPath}/${entryFile}` : entryFile,
-    editable: true,
-    warnings: [],
-    legacyPromptTemplateActive: false,
-    legacyBootstrapPromptTemplateActive: false,
-    files: [],
-  };
-}
-
-function instructionFile(path: string, content: string): Row {
-  return {
-    path,
-    size: content.length,
-    language: path.endsWith(".md") ? "markdown" : "text",
-    markdown: path.endsWith(".md"),
-    isEntryFile: path === "AGENTS.md",
-    editable: true,
-    deprecated: false,
-    virtual: true,
-    content,
-  };
-}
-
 function agentSkillSnapshot(agent: Row): Row {
   const metadata = parseJson(agent.metadata, {});
   const desiredSkills = Array.isArray(metadata.desiredSkills) ? metadata.desiredSkills : [];
@@ -1860,39 +1528,6 @@ function taskSession(row: Row, adapterType: string): Row {
   };
 }
 
-function createHeartbeatRun(agent: Row, source: string, triggerDetail: string | null, reason: string | null, wakeupRequestId: string | null = null): Row {
-  const db = getSqlite();
-  const id = randomUUID();
-  const now = nowEpoch();
-  db.prepare(
-    `INSERT INTO heartbeat_runs (id, company_id, agent_id, source, trigger_detail, reason, status, wakeup_request_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
-  ).run(id, agent.company_id, agent.id, source, triggerDetail, reason, wakeupRequestId, now, now);
-  return heartbeatRun(db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(id) as Row);
-}
-
-function createWakeupRun(agent: Row, body: Row): Row {
-  const db = getSqlite();
-  const wakeupId = randomUUID();
-  const now = nowEpoch();
-  db.prepare(
-    `INSERT INTO wakeup_requests (id, company_id, agent_id, source, trigger_detail, reason, payload, requested_by_type, requested_by_id, idempotency_key, status, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'board', '__local_board__', ?, 'pending', ?, ?)`,
-  ).run(
-    wakeupId,
-    agent.company_id,
-    agent.id,
-    body.source ?? "on_demand",
-    body.triggerDetail ?? "manual",
-    body.reason ?? null,
-    JSON.stringify(body.payload ?? {}),
-    body.idempotencyKey ?? null,
-    now,
-    now,
-  );
-  return createHeartbeatRun(agent, body.source ?? "on_demand", body.triggerDetail ?? "manual", body.reason ?? null, wakeupId);
-}
-
 function heartbeatRun(row: Row): Row {
   const json = rowToJson(row);
   return {
@@ -1923,40 +1558,6 @@ function heartbeatRun(row: Row): Row {
   };
 }
 
-function heartbeatEvent(row: Row): Row {
-  const json = rowToJson(row);
-  return {
-    id: Number(json.id ?? json.seq ?? 0),
-    companyId: json.companyId,
-    runId: json.runId,
-    agentId: json.agentId,
-    seq: Number(json.seq ?? json.id ?? 0),
-    eventType: json.eventType ?? "log",
-    stream: json.stream ?? "system",
-    level: json.level ?? "info",
-    color: json.color ?? null,
-    message: json.message ?? null,
-    payload: parseJson(json.payload, null),
-    createdAt: json.createdAt ?? new Date().toISOString(),
-  };
-}
-
-function runLogChunk(row: Row): { ts: string; stream: "stdout" | "stderr" | "system"; chunk: string } {
-  const json = rowToJson(row);
-  const payload = parseJson(json.data, {});
-  const stream =
-    payload && typeof payload.stream === "string" && (payload.stream === "stdout" || payload.stream === "stderr" || payload.stream === "system")
-      ? payload.stream
-      : json.level === "error"
-        ? "stderr"
-        : "stdout";
-  const chunk = payload && typeof payload.chunk === "string" ? payload.chunk : String(json.message ?? "");
-  const ts = payload && typeof payload.ts === "string"
-    ? payload.ts
-    : (json.createdAt ?? new Date().toISOString());
-  return { ts, stream, chunk };
-}
-
 function workspaceOperation(row: Row): Row {
   const json = rowToJson(row);
   return {
@@ -1981,58 +1582,6 @@ function workspaceOperation(row: Row): Row {
     finishedAt: json.finishedAt ?? null,
     createdAt: json.createdAt ?? new Date().toISOString(),
     updatedAt: json.updatedAt ?? json.createdAt ?? new Date().toISOString(),
-  };
-}
-
-function liveRunsForIssue(issueId: string): Row[] {
-  const rows = safeAll(
-    getSqlite(),
-    `SELECT hr.*, a.name AS agent_name, a.runtime_type AS adapter_type
-     FROM heartbeat_runs hr
-     LEFT JOIN agents a ON a.id = hr.agent_id
-     WHERE (hr.issue_id = ? OR hr.id IN (SELECT checkout_run_id FROM issues WHERE id = ?)
-            OR hr.id IN (SELECT execution_run_id FROM issues WHERE id = ?))
-       AND hr.status IN ('queued', 'running')
-     ORDER BY hr.created_at DESC`,
-    [issueId, issueId, issueId],
-  );
-  return rows.map((row) => liveRun(row));
-}
-
-function issueForRunLookup(
-  c: Context<AppEnv>,
-  issueId: string,
-): { issue: Row } | { response: Response } {
-  const issue = safeGet(
-    getSqlite(),
-    "SELECT id, company_id, checkout_run_id, execution_run_id FROM issues WHERE id = ?",
-    [issueId],
-  );
-  if (!issue) return { response: httpError(c, 404, "NOT_FOUND", "Issue not found") as unknown as Response };
-  if (!canAccess(c, issue.company_id)) return { response: forbidden(c) as unknown as Response };
-  return { issue };
-}
-
-function activeRunForIssue(issue: Row): Row | null {
-  const runId = issue.execution_run_id ?? issue.checkout_run_id ?? null;
-  if (!runId) return null;
-  const row = safeGet(
-    getSqlite(),
-    "SELECT hr.*, a.name AS agent_name, a.runtime_type AS adapter_type FROM heartbeat_runs hr LEFT JOIN agents a ON a.id = hr.agent_id WHERE hr.id = ? AND hr.status IN ('queued', 'running')",
-    [runId],
-  );
-  return row ? liveRun(row) : null;
-}
-
-function liveRun(row: Row): Row {
-  const run = heartbeatRun(row);
-  return {
-    ...run,
-    invocationSource: run.invocationSource,
-    agentId: row.agent_id,
-    agentName: row.agent_name ?? "Agent",
-    adapterType: row.adapter_type ?? "claude_local",
-    issueId: row.issue_id ?? null,
   };
 }
 
@@ -3589,126 +3138,4 @@ function normalizeRoutineTrigger(row: Row | null): Row | null {
     updatedByAgentId: null,
     updatedByUserId: null,
   };
-}
-
-function ephemeralOperation(companyId: string, action: string): Row {
-  const now = new Date().toISOString();
-  return {
-    id: randomUUID(),
-    companyId,
-    executionWorkspaceId: null,
-    heartbeatRunId: null,
-    phase: action === "stop" ? "workspace_teardown" : "workspace_provision",
-    command: null,
-    cwd: null,
-    status: "succeeded",
-    exitCode: 0,
-    logStore: "inline",
-    logRef: null,
-    logBytes: 0,
-    logSha256: null,
-    logCompressed: false,
-    stdoutExcerpt: null,
-    stderrExcerpt: null,
-    metadata: {},
-    startedAt: now,
-    finishedAt: now,
-    createdAt: now,
-    updatedAt: now,
-  };
-}
-
-function closeReadiness(id: string): Row {
-  return {
-    workspaceId: id,
-    ready: true,
-    blockers: [],
-    actions: [],
-    linkedIssues: [],
-    git: {
-      dirty: false,
-      branch: null,
-      ahead: 0,
-      behind: 0,
-      remoteUrl: null,
-      warnings: [],
-    },
-  };
-}
-
-function createInviteResponse(c: any, body: Row) {
-  const token = randomBytes(24).toString("hex");
-  return ok(c, {
-    id: randomUUID(),
-    token,
-    inviteUrl: `/invite/${token}`,
-    expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-    allowedJoinTypes: body.allowedJoinTypes ?? "agent",
-    companyName: null,
-    onboardingTextPath: null,
-    onboardingTextUrl: null,
-    inviteMessage: body.agentMessage ?? null,
-  }, 201);
-}
-
-function inviteOnboarding(token: string): Row {
-  return {
-    invite: {
-      id: token,
-      companyId: null,
-      companyName: null,
-      inviteType: "company_join",
-      allowedJoinTypes: "both",
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-    },
-    onboarding: {
-      inviteMessage: null,
-      connectivity: {
-        guidance: "",
-        connectionCandidates: [],
-      },
-      textInstructions: {},
-    },
-  };
-}
-
-function createAgentKey(agent: Row, name: string): Row {
-  const id = randomUUID();
-  const token = `pcp_${randomBytes(32).toString("hex")}`;
-  const now = nowEpoch();
-  getSqlite()
-    .prepare("INSERT INTO agent_api_keys (id, agent_id, company_id, name, key_hash, key_prefix, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .run(id, agent.id, agent.company_id, name, createHash("sha256").update(token).digest("hex"), token.slice(0, 12), now);
-  return { id, token, createdAt: iso(now) };
-}
-
-function cliAuthChallengeResponse(c: any) {
-  const id = c.req.param("id") as string;
-  const row = safeGet(getSqlite(), "SELECT * FROM cli_auth_challenges WHERE id = ?", [id]);
-  return ok(c, {
-    id,
-    status: row?.status ?? "expired",
-    command: "paperclip auth",
-    clientName: null,
-    requestedAccess: "board",
-    requestedCompanyId: null,
-    requestedCompanyName: null,
-    approvedAt: null,
-    cancelledAt: null,
-    expiresAt: row?.expires_at ? iso(row.expires_at) : new Date().toISOString(),
-    approvedByUser: null,
-    requiresSignIn: false,
-    canApprove: !!row && row.status === "pending",
-    currentUserId: "__local_board__",
-  });
-}
-
-function updateCliAuthChallenge(c: any, status: string) {
-  const id = c.req.param("id") as string;
-  if (safeGet(getSqlite(), "SELECT id FROM cli_auth_challenges WHERE id = ?", [id])) {
-    getSqlite().prepare("UPDATE cli_auth_challenges SET status = ? WHERE id = ?").run(status, id);
-  }
-  return ok(c, status === "approved"
-    ? { approved: true, status, userId: "__local_board__", keyId: null, expiresAt: new Date().toISOString() }
-    : { cancelled: true, status });
 }

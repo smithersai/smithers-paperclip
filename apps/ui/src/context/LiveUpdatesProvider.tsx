@@ -725,6 +725,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   const { pushToast } = useToast();
   const location = useLocation();
   const gateRef = useRef<ToastGate>({ cooldownHits: new Map(), suppressUntil: 0 });
+  const seenEventIdsRef = useRef<Map<string, number>>(new Map());
   const pathnameRef = useRef(location.pathname);
   const { data: session, status: sessionStatus } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -743,6 +744,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     pathnameRef.current = location.pathname;
   }, [location.pathname]);
+
+  useEffect(() => {
+    seenEventIdsRef.current.clear();
+  }, [liveCompanyId]);
 
   useEffect(() => {
     currentActorRef.current = {
@@ -800,6 +805,18 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
         try {
           const parsed = JSON.parse(raw) as LiveEvent;
+          if (typeof parsed.id === "number") {
+            const dedupeKey = `${liveCompanyId}:${parsed.id}`;
+            const now = Date.now();
+            if (seenEventIdsRef.current.has(dedupeKey)) return;
+            seenEventIdsRef.current.set(dedupeKey, now);
+            if (seenEventIdsRef.current.size > 4000) {
+              const minTs = now - 10 * 60 * 1000;
+              for (const [key, ts] of seenEventIdsRef.current.entries()) {
+                if (ts < minTs) seenEventIdsRef.current.delete(key);
+              }
+            }
+          }
           handleLiveEvent(queryClient, liveCompanyId, pathnameRef.current, parsed, pushToast, gateRef.current, {
             userId: currentActorRef.current.userId,
             agentId: currentActorRef.current.agentId,

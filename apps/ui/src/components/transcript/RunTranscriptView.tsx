@@ -477,7 +477,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
       const toolBlock: Extract<TranscriptBlock, { type: "tool" }> = {
         type: "tool",
         ts: entry.ts,
-        name: displayToolName(entry.name, entry.input),
+        name: displayToolName(entry.name ?? entry.toolName ?? "tool", entry.input),
         toolUseId: entry.toolUseId ?? extractToolUseId(entry.input),
         input: entry.input,
         status: "running",
@@ -1414,7 +1414,7 @@ function RawTranscriptView({
               : entry.kind === "tool_result"
                 ? formatToolPayload(entry.content)
                 : entry.kind === "result"
-                  ? `${entry.text}\n${formatTokens(entry.inputTokens)} / ${formatTokens(entry.outputTokens)} / $${entry.costUsd.toFixed(6)}`
+                  ? `${entry.text}\n${formatTokens(entry.inputTokens ?? 0)} / ${formatTokens(entry.outputTokens ?? 0)} / $${(entry.costUsd ?? 0).toFixed(6)}`
                   : entry.kind === "init"
                     ? `model=${entry.model}${entry.sessionId ? ` session=${entry.sessionId}` : ""}`
                     : entry.text}

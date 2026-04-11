@@ -8,6 +8,32 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const SERVER_BOOTSTRAP = "import { main } from './apps/server/src/index.ts'; await main({ registerSignalHandlers: true });";
+const MIGRATION_RECONCILIATION_SEED_SCRIPT = `
+import { Database } from "bun:sqlite";
+
+const dbPath = process.argv[1];
+if (!dbPath) throw new Error("Missing database path");
+
+const db = new Database(dbPath);
+db.exec("INSERT OR IGNORE INTO companies (id, name, issue_prefix) VALUES ('co_legacy', 'Legacy Co', 'LEG')");
+db.exec("INSERT OR IGNORE INTO projects (id, company_id, url_key, name) VALUES ('pr_legacy', 'co_legacy', 'legacy-project', 'Legacy Project')");
+db.exec("INSERT OR REPLACE INTO project_workspaces (id, project_id, company_id, local_cwd, shared_key, created_at, updated_at) VALUES ('pw_legacy', 'pr_legacy', 'co_legacy', '/tmp/legacy-workspace', 'legacy-shared-key', unixepoch(), unixepoch())");
+db.exec("UPDATE project_workspaces SET cwd = NULL, shared_workspace_key = NULL WHERE id = 'pw_legacy'");
+db.close();
+`;
+const MIGRATION_RECONCILIATION_READ_SCRIPT = `
+import { Database } from "bun:sqlite";
+
+const dbPath = process.argv[1];
+if (!dbPath) throw new Error("Missing database path");
+
+const db = new Database(dbPath, { readonly: true });
+const row = db
+  .prepare("SELECT local_cwd, cwd, shared_key, shared_workspace_key FROM project_workspaces WHERE id = 'pw_legacy'")
+  .get();
+console.log(JSON.stringify(row ?? null));
+db.close();
+`;
 
 const workspaces: string[] = [];
 const runningServers: StartedServer[] = [];
@@ -154,6 +180,48 @@ describe("Database operations", () => {
     expect(body.schema?.status).toBe("ok");
     expect(body.dependencies?.schema?.status).toBe("ok");
   });
+
+  it("Migration history reconciliation - startup reconciles legacy workspace rows", async () => {
+    const workspace = registerWorkspace("paperclip-db-migration-reconciliation-");
+    const instanceDir = join(workspace, "instance");
+    const productDbPath = join(instanceDir, "paperclip.db");
+
+    const bootstrapPorts = await reservePortPair();
+    const bootstrapServer = await startServer(
+      runtimeEnv(instanceDir, bootstrapPorts, { MIGRATIONS_AUTO_APPLY: "true" }),
+      bootstrapPorts.apiPort,
+    );
+    await bootstrapServer.stop();
+
+    const seedLegacyRow = runBun(
+      ["-e", MIGRATION_RECONCILIATION_SEED_SCRIPT, productDbPath],
+      runtimeEnv(instanceDir),
+    );
+    expect(seedLegacyRow.status).toBe(0);
+
+    const reconciliationPorts = await reservePortPair();
+    const reconciliationServer = await startServer(
+      runtimeEnv(instanceDir, reconciliationPorts, { MIGRATIONS_AUTO_APPLY: "true" }),
+      reconciliationPorts.apiPort,
+    );
+    await reconciliationServer.stop();
+
+    const readReconciledRow = runBun(
+      ["-e", MIGRATION_RECONCILIATION_READ_SCRIPT, productDbPath],
+      runtimeEnv(instanceDir),
+    );
+    expect(readReconciledRow.status).toBe(0);
+
+    const row = parseLastJsonLine<{
+      local_cwd: string;
+      cwd: string;
+      shared_key: string;
+      shared_workspace_key: string;
+    } | null>(readReconciledRow.output);
+    expect(row).not.toBeNull();
+    expect(row?.cwd).toBe(row?.local_cwd);
+    expect(row?.shared_workspace_key).toBe(row?.shared_key);
+  });
 });
 
 type StartedServer = {
@@ -224,6 +292,17 @@ function runBun(args: string[], env: NodeJS.ProcessEnv): BunRunResult {
     status: result.status,
     output: `${result.stdout ?? ""}${result.stderr ?? ""}`,
   };
+}
+
+function parseLastJsonLine<T>(output: string): T {
+  const lastLine = output
+    .trim()
+    .split(/\r?\n/)
+    .at(-1);
+  if (!lastLine) {
+    throw new Error("Expected JSON output from Bun subprocess");
+  }
+  return JSON.parse(lastLine) as T;
 }
 
 async function startServer(env: NodeJS.ProcessEnv, apiPort: number): Promise<StartedServer> {

@@ -4,8 +4,9 @@
 
 import { Hono } from "hono";
 import { getSqlite } from "../../domain/db/client.js";
-import { httpError, nowEpoch } from "../helpers.js";
+import { httpError, nowEpoch, slugify } from "../helpers.js";
 import { requireBoard, type Actor } from "../middleware/auth.js";
+import { isInstanceAdminUser } from "../access-control.js";
 import type { AppEnv } from "../types.js";
 
 const DEFAULT_FEEDBACK_SHARING_PREFERENCE = "prompt";
@@ -20,6 +21,76 @@ export function settingsRoutes() {
 
   // Instance settings were reachable without an actor; only board users may read or mutate them.
   app.use("*", requireBoard());
+
+  // GET /scheduler-heartbeats — scheduler policy/state for active agents
+  app.get("/scheduler-heartbeats", (c) => {
+    const accessError = requireInstanceAdminReadAccess(c);
+    if (accessError) return accessError;
+
+    const rows = getSqlite()
+      .prepare(
+        `SELECT a.id, a.company_id, a.name, a.url_key, a.role, a.title, a.status, a.runtime_type, a.runtime_config, a.last_heartbeat_at,
+                c.name AS company_name, c.issue_prefix AS company_issue_prefix
+         FROM agents a
+         INNER JOIN companies c ON c.id = a.company_id
+         ORDER BY c.name ASC, a.name ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const items = rows
+      .map((row) => {
+        const policy = parseSchedulerHeartbeatPolicy(row.runtime_config);
+        const status = typeof row.status === "string" ? row.status : "active";
+        const statusEligible =
+          status !== "paused"
+          && status !== "terminated"
+          && status !== "pending_approval";
+
+        const name = typeof row.name === "string" ? row.name : "agent";
+        const id = typeof row.id === "string" ? row.id : "";
+        const urlKey = typeof row.url_key === "string" && row.url_key.trim().length > 0
+          ? row.url_key
+          : `${slugify(name) || "agent"}-${id.slice(0, 6)}`;
+        const lastHeartbeatAt = Number(row.last_heartbeat_at);
+
+        return {
+          id,
+          companyId: typeof row.company_id === "string" ? row.company_id : "",
+          companyName: typeof row.company_name === "string" ? row.company_name : "",
+          companyIssuePrefix:
+            typeof row.company_issue_prefix === "string" ? row.company_issue_prefix : null,
+          agentName: name,
+          agentUrlKey: urlKey,
+          role: typeof row.role === "string" ? row.role : "general",
+          title: typeof row.title === "string" ? row.title : null,
+          status,
+          adapterType:
+            typeof row.runtime_type === "string" ? row.runtime_type : "claude_local",
+          intervalSec: policy.intervalSec,
+          heartbeatEnabled: policy.enabled,
+          schedulerActive: statusEligible && policy.enabled && policy.intervalSec > 0,
+          lastHeartbeatAt:
+            Number.isFinite(lastHeartbeatAt) && lastHeartbeatAt > 0
+              ? new Date(lastHeartbeatAt * 1000).toISOString()
+              : null,
+        };
+      })
+      .filter((item) =>
+        item.status !== "paused"
+        && item.status !== "terminated"
+        && item.status !== "pending_approval"
+      )
+      .sort((left, right) => {
+        if (left.schedulerActive !== right.schedulerActive) {
+          return left.schedulerActive ? -1 : 1;
+        }
+        const companyOrder = left.companyName.localeCompare(right.companyName);
+        if (companyOrder !== 0) return companyOrder;
+        return left.agentName.localeCompare(right.agentName);
+      });
+
+    return c.json(items);
+  });
 
   // GET /settings — get all instance settings
   app.get("/settings", (c) => {
@@ -352,6 +423,71 @@ function requireInstanceAdminWriteAccess(c: any) {
     .get(actor.id) as { is_instance_admin: number } | undefined;
   if (!user?.is_instance_admin) {
     return httpError(c, 403, "FORBIDDEN", "Instance admin access required for settings updates");
+  }
+  return null;
+}
+
+function parseBooleanLike(value: unknown): boolean | null {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") {
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return null;
+  }
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on") {
+    return true;
+  }
+  if (normalized === "false" || normalized === "0" || normalized === "no" || normalized === "off") {
+    return false;
+  }
+  return null;
+}
+
+function parseNumberLike(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string") return null;
+  const parsed = Number(value.trim());
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
+}
+
+function parseSchedulerHeartbeatPolicy(runtimeConfig: unknown): { enabled: boolean; intervalSec: number } {
+  const config = parseRecord(runtimeConfig) ?? {};
+  const heartbeat = parseRecord(config.heartbeat) ?? {};
+  return {
+    enabled: parseBooleanLike(heartbeat.enabled) ?? false,
+    intervalSec: Math.max(0, parseNumberLike(heartbeat.intervalSec) ?? 0),
+  };
+}
+
+function requireInstanceAdminReadAccess(c: any) {
+  const actor = c.get("actor") as Actor | undefined;
+  if (!actor || actor.type !== "board") {
+    return httpError(c, 401, "UNAUTHORIZED", "Board access required");
+  }
+  if (actor.id === "__local_board__" || actor.id === "__api_key__") {
+    return null;
+  }
+  if (!actor.id || !isInstanceAdminUser(actor.id)) {
+    return httpError(c, 403, "FORBIDDEN", "Instance admin access required");
   }
   return null;
 }

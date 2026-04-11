@@ -69,6 +69,7 @@ Product behavior is defined by `prd.md`. Architecture is defined by `design.md`.
 The April 11 diff review found that the current implementation is a compatibility clone rather than a faithful Paperclip reimplementation. Tickets 031 through 044 supersede any older ticket language that favored smaller Smithers replacements over Paperclip parity.
 Controlling rule: when Paperclip and Smithers-native simplifications diverge, release behavior must match Paperclip unless an explicit approved divergence is documented and tested.
 Compile gate rule: ticket 032 must stay green before and during implementation of every remediation implementation ticket (033 through 043).
+Precedence rule: this fidelity control rule remains authoritative even when later correction-batch tickets introduce Smithers-native implementation guidance.
 
 31. `031-paperclip-fidelity-remediation-program.md`
 32. `032-typecheck-build-gate.md`
@@ -102,6 +103,7 @@ The Smithers usage review found that the server currently mixes Smithers workflo
 71. `071-smithers-native-plugin-runtime.md`
 
 Correction batch principle: if behavior can be represented as a Smithers workflow, task, approval, signal, timer, cron row, event stream, memory operation, tool, sandbox, or MCP surface, that is the default implementation. Non-Smithers backend code is a transport adapter or compatibility projection until it can be removed.
+This principle does not permit externally visible behavior changes that would break Paperclip parity rules from tickets 031 through 044.
 
 ## E2E Playwright Coverage Wave
 

@@ -29,3 +29,4 @@ export { assetRoutes } from "./assets.js";
 export { secretRoutes } from "./secrets.js";
 export { workProductRoutes } from "./work-products.js";
 export { webhookRoutes } from "./webhooks.js";
+export { runtimeAdapterRoutes } from "./runtime-adapters.js";

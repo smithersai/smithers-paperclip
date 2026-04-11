@@ -174,7 +174,7 @@ export function attachmentRoutes(config: Pick<ServerConfig, "instanceDir">) {
         const asset = db
           .prepare("SELECT content_path FROM assets WHERE id = ? AND company_id = ?")
           .get(existing.asset_id, companyId) as { content_path?: string | null } | undefined;
-        assetService.delete(existing.asset_id);
+        assetService.delete(companyId, existing.asset_id);
         const path = asset?.content_path ?? null;
         if (path && existsSync(path)) {
           try {

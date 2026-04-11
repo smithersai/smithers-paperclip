@@ -10,10 +10,50 @@ import type { SmithersWorkflow } from "smithers-orchestrator";
 import { resolveConfig } from "../../config.js";
 import { getSqlite } from "../db/client.js";
 import { toCamel, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
+import { assertCompanyOwnership } from "./invariants.js";
 import { stripSensitiveFields } from "./redaction.js";
 
 function db() {
   return getSqlite();
+}
+
+function ensureEntityCompany(
+  companyId: string,
+  table: "routines" | "projects" | "goals" | "issues" | "company_secrets",
+  id: string | null | undefined,
+  entityLabel: string,
+) {
+  if (!id) return;
+  const row = db()
+    .prepare(`SELECT company_id FROM ${table} WHERE id = ?`)
+    .get(id) as { company_id: string } | undefined;
+  assertCompanyOwnership(companyId, row?.company_id, entityLabel);
+}
+
+function ensureRoutineAssignee(companyId: string, assigneeId: string | null | undefined) {
+  if (!assigneeId) return;
+  const row = db()
+    .prepare("SELECT company_id, status FROM agents WHERE id = ?")
+    .get(assigneeId) as { company_id: string; status: string | null } | undefined;
+  assertCompanyOwnership(companyId, row?.company_id, "Routine assignee");
+  if (row?.status === "terminated" || row?.status === "pending_approval") {
+    throw new Error("Pending approval and terminated agents cannot be assigned to routines");
+  }
+}
+
+function validateRoutineReferences(
+  companyId: string,
+  refs: {
+    projectId?: string | null;
+    goalId?: string | null;
+    parentIssueId?: string | null;
+    assigneeId?: string | null;
+  },
+) {
+  ensureEntityCompany(companyId, "projects", refs.projectId ?? null, "Project");
+  ensureEntityCompany(companyId, "goals", refs.goalId ?? null, "Goal");
+  ensureEntityCompany(companyId, "issues", refs.parentIssueId ?? null, "Parent issue");
+  ensureRoutineAssignee(companyId, refs.assigneeId ?? null);
 }
 
 const ROUTINE_CATCH_UP_CAP = Number.parseInt(process.env.ROUTINE_CATCH_UP_CAP ?? "5", 10) || 5;
@@ -522,6 +562,12 @@ export const routineService = {
     ensureRoutineSchedulingSchema();
     const id = randomUUID();
     const now = nowEpoch();
+    validateRoutineReferences(companyId, {
+      projectId: data.projectId ?? null,
+      goalId: data.goalId ?? null,
+      parentIssueId: data.parentIssueId ?? null,
+      assigneeId: data.assigneeId ?? null,
+    });
 
     db()
       .prepare(
@@ -555,6 +601,25 @@ export const routineService = {
   /** Update a routine for a company. */
   update(companyId: string, id: string, data: Record<string, any>) {
     ensureRoutineSchedulingSchema();
+    const current = db()
+      .prepare("SELECT project_id, goal_id, parent_issue_id, assignee_id FROM routines WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as
+      | {
+          project_id: string | null;
+          goal_id: string | null;
+          parent_issue_id: string | null;
+          assignee_id: string | null;
+        }
+      | undefined;
+    if (!current) return null;
+
+    validateRoutineReferences(companyId, {
+      projectId: "projectId" in data ? data.projectId ?? null : current.project_id,
+      goalId: "goalId" in data ? data.goalId ?? null : current.goal_id,
+      parentIssueId: "parentIssueId" in data ? data.parentIssueId ?? null : current.parent_issue_id,
+      assigneeId: "assigneeId" in data ? data.assigneeId ?? null : current.assignee_id,
+    });
+
     if ("variables" in data && Array.isArray(data.variables)) {
       data.variables = JSON.stringify(data.variables);
     }
@@ -612,6 +677,8 @@ export const routineService = {
     },
   ) {
     ensureRoutineSchedulingSchema();
+    ensureEntityCompany(companyId, "routines", routineId, "Routine");
+    ensureEntityCompany(companyId, "company_secrets", data.secretId ?? null, "Secret");
     const type = data.type ?? data.kind;
     if (!type) {
       throw new Error("Trigger type is required");
@@ -666,6 +733,10 @@ export const routineService = {
   /** Update a routine trigger. */
   updateTrigger(companyId: string, routineId: string, triggerId: string, data: Record<string, any>) {
     ensureRoutineSchedulingSchema();
+    ensureEntityCompany(companyId, "routines", routineId, "Routine");
+    if ("secretId" in data) {
+      ensureEntityCompany(companyId, "company_secrets", data.secretId ?? null, "Secret");
+    }
     if ("type" in data && !("kind" in data)) data.kind = data.type;
     if ("kind" in data && !("type" in data)) data.type = data.kind;
     if ("publicTriggerId" in data && !("publicId" in data)) data.publicId = data.publicTriggerId;
@@ -837,6 +908,12 @@ export const routineService = {
     if (!routine || routine.status !== "active") {
       throw new Error("Routine not found or inactive");
     }
+    validateRoutineReferences(request.companyId, {
+      projectId: routine.project_id ?? null,
+      goalId: routine.goal_id ?? null,
+      parentIssueId: routine.parent_issue_id ?? null,
+      assigneeId: routine.assignee_id ?? null,
+    });
 
     if (request.idempotencyKey) {
       const existingRun = db()
@@ -1241,6 +1318,12 @@ async removeGatewayCronForRoutine(companyId: string, routineId: string) {
   manualRun(companyId: string, routineId: string) {
     const routine = this.getById(companyId, routineId);
     if (!routine) throw new Error("Routine not found");
+    validateRoutineReferences(companyId, {
+      projectId: routine.projectId ?? null,
+      goalId: routine.goalId ?? null,
+      parentIssueId: routine.parentIssueId ?? null,
+      assigneeId: routine.assigneeId ?? null,
+    });
 
     const now = nowEpoch();
     const runId = randomUUID();

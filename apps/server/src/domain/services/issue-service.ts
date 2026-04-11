@@ -11,6 +11,7 @@ import { getSqlite } from "../db/client.js";
 import { toCamel, toCamelArray, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
 import { redactSensitiveFields } from "./redaction.js";
 import {
+  assertCompanyOwnership,
   assertInProgressHasAssignee,
   assertSingleAssignee,
   detectBlockingCycle,
@@ -121,8 +122,14 @@ function validateIssueCompanyBoundary(
   if (data.parentId && !companyEntityExists("issues", data.parentId, companyId)) {
     throw new Error("Parent issue not found in this company");
   }
-  if (data.agentAssigneeId && !companyEntityExists("agents", data.agentAssigneeId, companyId)) {
-    throw new Error("Assignee agent not found in this company");
+  if (data.agentAssigneeId) {
+    const agent = db()
+      .prepare("SELECT company_id, status FROM agents WHERE id = ?")
+      .get(data.agentAssigneeId) as { company_id: string; status: string | null } | undefined;
+    assertCompanyOwnership(companyId, agent?.company_id, "Assignee agent");
+    if (agent?.status === "terminated" || agent?.status === "pending_approval") {
+      throw new Error("Pending approval and terminated agents cannot be assigned to issues");
+    }
   }
   if (data.humanAssigneeId && !userIsCompanyMember(data.humanAssigneeId, companyId)) {
     throw new Error("Assignee user must be a member of this company");

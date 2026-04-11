@@ -7,6 +7,7 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, nowEpoch } from "./helpers.js";
+import { assertCompanyOwnership } from "./invariants.js";
 
 function db() {
   return getSqlite();
@@ -52,23 +53,29 @@ export const assetService = {
         now,
       );
 
-    return this.getById(id);
+    return this.getById(companyId, id);
   },
 
   /** Fetch an asset by id. */
-  getById(id: string, companyId?: string) {
-    const row = companyId
-      ? (db()
-          .prepare("SELECT * FROM assets WHERE id = ? AND company_id = ?")
-          .get(id, companyId) as Record<string, any> | undefined)
-      : (db()
-          .prepare("SELECT * FROM assets WHERE id = ?")
-          .get(id) as Record<string, any> | undefined);
+  getById(companyId: string, id: string) {
+    const row = db()
+      .prepare("SELECT * FROM assets WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as Record<string, any> | undefined;
     return row ? toCamel(row) : null;
   },
 
   /** Delete an asset. */
-  delete(id: string) {
-    db().prepare("DELETE FROM assets WHERE id = ?").run(id);
+  delete(companyId: string, id: string) {
+    const result = db().prepare("DELETE FROM assets WHERE id = ? AND company_id = ?").run(id, companyId);
+    if (Number(result.changes ?? 0) > 0) {
+      return;
+    }
+
+    const existing = db()
+      .prepare("SELECT company_id FROM assets WHERE id = ?")
+      .get(id) as { company_id: string } | undefined;
+    if (existing) {
+      assertCompanyOwnership(companyId, existing.company_id, "Asset");
+    }
   },
 };

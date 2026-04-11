@@ -10,6 +10,7 @@ const compatibilitySources = compatibilityFiles.map((file) => ({
   file,
   source: readFileSync(join(compatibilityDir, file), "utf8"),
 }));
+const paritySource = readFileSync(join(compatibilityDir, "paperclip-parity.ts"), "utf8");
 
 const appSource = readFileSync(join(apiDir, "app.ts"), "utf8");
 
@@ -76,6 +77,26 @@ const canonicalPaperclipRoutes = [
   "/cli-auth/challenges/:id/cancel",
 ];
 
+function routeNeedles(routePath: string): string[] {
+  const needles = [routePath];
+  if (routePath.startsWith("/instance/")) {
+    needles.push(routePath.slice("/instance".length));
+  }
+  return needles;
+}
+
+function ownersForRoute(routePath: string): string[] {
+  const needles = routeNeedles(routePath);
+  return compatibilitySources
+    .filter(({ source }) =>
+      needles.some((needle) =>
+        source.includes(`"${needle}"`) || source.includes(`'${needle}'`),
+      ),
+    )
+    .map(({ file }) => file)
+    .sort();
+}
+
 describe("api route inventory", () => {
   it("removes the broad ui-missing bundle from the route tree", () => {
     expect(compatibilityFiles).not.toContain("ui-missing.ts");
@@ -83,13 +104,34 @@ describe("api route inventory", () => {
     expect(appSource).not.toContain("compatibility-routes/ui-missing.js");
     expect(appSource).toContain("paperclipParityRoutes");
     expect(appSource).toContain("compatibility-routes/paperclip-parity.js");
+    expect(appSource).toContain("runtimeAdapterRoutes");
+    expect(appSource).toContain("compatibility-routes/runtime-adapters.js");
+    expect(appSource.indexOf("runtimeAdapterRoutes()")).toBeLessThan(
+      appSource.indexOf("paperclipParityRoutes()"),
+    );
   });
 
   it("keeps canonical Paperclip paths explicitly registered", () => {
     const missing = canonicalPaperclipRoutes.filter((routePath) =>
-      !compatibilitySources.some(({ source }) => source.includes(`"${routePath}"`)),
+      ownersForRoute(routePath).length === 0,
     );
     expect(missing).toEqual([]);
+  });
+
+  it("assigns single ownership for critical canonical routes", () => {
+    const criticalOwners: Record<string, string> = {
+      "/board-claim/:token": "access.ts",
+      "/board-claim/:token/claim": "access.ts",
+      "/workspace-operations/:id/log": "runs.ts",
+      "/instance/scheduler-heartbeats": "settings.ts",
+      "/agents/:id/config-revisions": "agents.ts",
+      "/agents/:id/config-revisions/:revisionId": "agents.ts",
+      "/agents/:id/config-revisions/:revisionId/rollback": "agents.ts",
+    };
+
+    for (const [routePath, owner] of Object.entries(criticalOwners)) {
+      expect(ownersForRoute(routePath)).toEqual([owner]);
+    }
   });
 
   it("prevents wildcard compatibility handlers from owning canonical paths", () => {
@@ -103,5 +145,31 @@ describe("api route inventory", () => {
         .map((pattern) => ({ file, pattern: pattern.source })),
     );
     expect(offenders).toEqual([]);
+  });
+
+  it("moves adapter discovery and lifecycle routes out of the parity catch-all module", () => {
+    const movedFromParity = [
+      "/skills/available",
+      "/companies/:companyId/adapters/:type/models",
+      "/companies/:companyId/adapters/:type/detect-model",
+      "/companies/:companyId/adapters/:type/test-environment",
+      "/adapters",
+      "/adapters/:type/config-schema",
+      "/adapters/install",
+      "/adapters/:type",
+      "/adapters/:type/override",
+      "/adapters/:type/reload",
+      "/adapters/:type/reinstall",
+      "/board-claim/:token",
+      "/board-claim/:token/claim",
+      "/workspace-operations/:id/log",
+      "/instance/scheduler-heartbeats",
+      "/agents/:id/config-revisions",
+      "/agents/:id/config-revisions/:revisionId",
+      "/agents/:id/config-revisions/:revisionId/rollback",
+    ];
+    for (const routePath of movedFromParity) {
+      expect(paritySource).not.toContain(`"${routePath}"`);
+    }
   });
 });

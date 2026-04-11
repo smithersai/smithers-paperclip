@@ -4,6 +4,7 @@ import {
   attachFailureDiagnostics,
   createAgent,
   createCompany,
+  createDocument,
   createIssue,
   type Issue,
   resetCompanies,
@@ -54,6 +55,14 @@ async function dragIssueCardToIssueCard(page: Page, sourceTitle: string, targetT
   await page.mouse.move(targetBox.x + targetBox.width / 2, targetBox.y + targetBox.height / 2, { steps: 20 });
   await page.mouse.up();
 }
+
+type IssueDocumentRecord = {
+  id: string;
+  key: string;
+  title: string | null;
+  body: string;
+  latestRevisionId: string | null;
+};
 
 test.beforeEach(async () => { await resetCompanies(); });
 test.afterEach(async ({ page }, testInfo) => { await attachFailureDiagnostics(page, testInfo); });
@@ -187,6 +196,139 @@ test("issues list supports multi-facet filtering", async ({ page }) => {
   await expect(page.locator('[data-inbox-issue-link]').filter({ hasText: `Wrong Priority ${stamp}` })).toHaveCount(0);
 });
 
+test("issue title supports inline editing and persists changes", async ({ page }) => {
+  const stamp = Date.now();
+  const company = await createCompany(`E2E Inline Co ${stamp}`);
+  const agent = await createAgent(company.id, `E2E Inline Agent ${stamp}`);
+  const issue = await createIssue(company.id, agent.id, `Inline Original ${stamp}`);
+  const nextTitle = `Inline Updated ${stamp}`;
+
+  await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
+
+  const title = page.getByRole("heading", { name: issue.title, level: 2 });
+  await expect(title).toBeVisible();
+  await title.click();
+
+  const titleEditor = page.locator("textarea").first();
+  await expect(titleEditor).toBeVisible();
+  await titleEditor.fill(nextTitle);
+  await titleEditor.press("Enter");
+
+  await expect(page.getByRole("heading", { name: nextTitle, level: 2 })).toBeVisible();
+  await expect
+    .poll(async () => {
+      const latest = await api<Issue>(`/companies/${company.id}/issues/${issue.id}`);
+      return latest.title;
+    })
+    .toBe(nextTitle);
+});
+
+test("issue documents autosave draft edits to the latest revision", async ({ page }) => {
+  const stamp = Date.now();
+  const company = await createCompany(`E2E Autosave Co ${stamp}`);
+  const agent = await createAgent(company.id, `E2E Autosave Agent ${stamp}`);
+  const issue = await createIssue(company.id, agent.id, `Autosave Issue ${stamp}`);
+  const documentKey = `autosave-${stamp}`;
+  await createDocument(
+    company.id,
+    issue.id,
+    documentKey,
+    `Autosave Doc ${stamp}`,
+    `# Autosave ${stamp}\n\nInitial body.`,
+  );
+
+  await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
+
+  const documentCard = page.locator(`#document-${documentKey}`);
+  await expect(documentCard).toBeVisible();
+
+  await documentCard.getByTitle("Document actions").click();
+  await page.getByRole("menuitem", { name: "Edit document" }).click();
+
+  const autosaveLine = `Autosave line ${stamp}`;
+  const editor = documentCard.locator('[contenteditable="true"]').first();
+  await expect(editor).toBeVisible();
+  await editor.click();
+  await editor.press("End");
+  await editor.type(`\n${autosaveLine}`);
+
+  await expect(documentCard.getByText("Saved", { exact: true })).toBeVisible();
+  await expect
+    .poll(async () => {
+      const latest = await api<IssueDocumentRecord>(
+        `/issues/${issue.id}/documents/${encodeURIComponent(documentKey)}`,
+      );
+      return latest.body.includes(autosaveLine);
+    })
+    .toBe(true);
+});
+
+test("document conflict UI appears when remote revision changes during local edit", async ({ page }) => {
+  const stamp = Date.now();
+  const company = await createCompany(`E2E Conflict Co ${stamp}`);
+  const agent = await createAgent(company.id, `E2E Conflict Agent ${stamp}`);
+  const issue = await createIssue(company.id, agent.id, `Conflict Issue ${stamp}`);
+  const documentKey = `conflict-${stamp}`;
+  await createDocument(
+    company.id,
+    issue.id,
+    documentKey,
+    `Conflict Doc ${stamp}`,
+    `# Conflict ${stamp}\n\nInitial body.`,
+  );
+
+  await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
+
+  const documentCard = page.locator(`#document-${documentKey}`);
+  await expect(documentCard).toBeVisible();
+
+  await documentCard.getByTitle("Document actions").click();
+  await page.getByRole("menuitem", { name: "Edit document" }).click();
+
+  let conflictInjected = false;
+  await page.route(`**/api/issues/${issue.id}/documents/${encodeURIComponent(documentKey)}`, async (route) => {
+    if (!conflictInjected && route.request().method() === "PUT") {
+      conflictInjected = true;
+      await route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({
+          code: "DOCUMENT_CONFLICT",
+          message: "Document changed remotely",
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await api<IssueDocumentRecord>(`/issues/${issue.id}/documents/${encodeURIComponent(documentKey)}`, {
+    method: "PUT",
+    body: {
+      title: `Conflict Doc ${stamp}`,
+      format: "markdown",
+      body: `# Remote revision ${stamp}\n\nServer update.`,
+    },
+  });
+
+  const editor = documentCard.locator('[contenteditable="true"]').first();
+  await expect(editor).toBeVisible();
+  await editor.click();
+  await editor.press("End");
+  await editor.type(`\nLocal draft ${stamp}`);
+
+  const conflictHeading = documentCard.locator("p").filter({ hasText: /^Out of date$/ });
+  await expect(conflictHeading).toBeVisible();
+  expect(conflictInjected).toBe(true);
+  await expect(documentCard.getByRole("button", { name: "Keep my draft" })).toBeVisible();
+  await expect(documentCard.getByRole("button", { name: "Reload remote" })).toBeVisible();
+  await expect(documentCard.getByRole("button", { name: "Overwrite remote" })).toBeVisible();
+
+  await documentCard.getByRole("button", { name: "Reload remote" }).click();
+  await expect(conflictHeading).toHaveCount(0);
+  await expect(documentCard.getByText(`Remote revision ${stamp}`)).toBeVisible();
+});
+
 test("deep pages render breadcrumb links with expected targets", async ({ page }) => {
   const stamp = Date.now();
   const company = await createCompany(`E2E Breadcrumb Co ${stamp}`);
@@ -250,6 +392,26 @@ test("mine inbox tab shows my touched issues", async ({ page }) => {
   await expect(page).toHaveURL(new RegExp(`/${escapeRegExp(company.issuePrefix)}/inbox/mine$`));
   await expect(page.getByRole("tab", { name: "Mine" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByText(mineTitle).first()).toBeVisible();
+});
+
+test("unprefixed board routes redirect to company-prefixed navigation", async ({ page }) => {
+  const stamp = Date.now();
+  const company = await createCompany(`E2E Prefix Co ${stamp}`);
+  const agent = await createAgent(company.id, `E2E Prefix Agent ${stamp}`);
+  const issue = await createIssue(company.id, agent.id, `Prefix Issue ${stamp}`);
+
+  await page.goto("/issues");
+  await expect(page).toHaveURL(new RegExp(`/${escapeRegExp(company.issuePrefix)}/issues$`));
+  await expect(page.locator('[data-inbox-issue-link]').filter({ hasText: issue.title })).toHaveCount(1);
+
+  await page.locator('[data-inbox-issue-link]').filter({ hasText: issue.title }).first().click();
+  await expect(page).toHaveURL(
+    new RegExp(`/${escapeRegExp(company.issuePrefix)}/issues/${escapeRegExp(issue.identifier)}$`),
+  );
+  await expect(page.getByLabel("breadcrumb").getByRole("link", { name: "Issues" })).toHaveAttribute(
+    "href",
+    new RegExp(`/${escapeRegExp(company.issuePrefix)}/issues$`),
+  );
 });
 
 test("design guide page renders key reference components", async ({ page }) => {

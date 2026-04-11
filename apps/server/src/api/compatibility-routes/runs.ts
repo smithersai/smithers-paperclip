@@ -143,6 +143,35 @@ export function runRoutes() {
     });
   });
 
+  // GET /workspace-operations/:id/log — read workspace operation log content
+  app.get("/workspace-operations/:id/log", (c) => {
+    const id = c.req.param("id") as string;
+    const db = getSqlite();
+    const operation = db
+      .prepare("SELECT * FROM workspace_operations WHERE id = ?")
+      .get(id) as Record<string, any> | undefined;
+    if (!operation) {
+      return httpError(c, 404, "NOT_FOUND", "Workspace operation not found");
+    }
+
+    const accessError = requireCompanyAccess(c, operation.company_id);
+    if (accessError) return accessError;
+
+    const offset = Math.max(Number(c.req.query("offset") ?? 0) || 0, 0);
+    const limitBytes = Math.min(Number(c.req.query("limitBytes") ?? 256000) || 256000, 1_000_000);
+    const content = workspaceOperationLogContent(operation);
+    const chunk = content.slice(offset, offset + limitBytes);
+    const nextOffset = offset + chunk.length < content.length ? offset + chunk.length : undefined;
+
+    return c.json({
+      operationId: id,
+      store: operation.log_store ?? "inline",
+      logRef: operation.log_ref ?? id,
+      content: chunk,
+      ...(nextOffset === undefined ? {} : { nextOffset }),
+    });
+  });
+
   // POST /heartbeat-runs/:id/cancel — cancel run
   app.post("/heartbeat-runs/:id/cancel", async (c) => {
     const id = c.req.param("id") as string;
@@ -316,4 +345,75 @@ export function runRoutes() {
   });
 
   return app;
+}
+
+function workspaceOperationLogContent(operation: Record<string, any>): string {
+  const entries = operationLogEntries(operation.logs);
+  if (entries.length > 0) {
+    return entries.join("\n").concat("\n");
+  }
+
+  const fallback: string[] = [];
+  const ts = Number(operation.updated_at ?? operation.created_at ?? nowEpoch());
+  const timestamp = Number.isFinite(ts) && ts > 0
+    ? new Date(ts * 1000).toISOString()
+    : new Date().toISOString();
+  if (typeof operation.stdout_excerpt === "string" && operation.stdout_excerpt.length > 0) {
+    fallback.push(JSON.stringify({ ts: timestamp, stream: "stdout", chunk: operation.stdout_excerpt }));
+  }
+  if (typeof operation.stderr_excerpt === "string" && operation.stderr_excerpt.length > 0) {
+    fallback.push(JSON.stringify({ ts: timestamp, stream: "stderr", chunk: operation.stderr_excerpt }));
+  }
+
+  return fallback.join("\n").concat(fallback.length > 0 ? "\n" : "");
+}
+
+function operationLogEntries(raw: unknown): string[] {
+  const parsed = typeof raw === "string"
+    ? (() => {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return [];
+      }
+    })()
+    : raw;
+
+  if (!Array.isArray(parsed)) return [];
+
+  const entries: string[] = [];
+  for (const entry of parsed) {
+    if (typeof entry === "string") {
+      entries.push(entry);
+      continue;
+    }
+    if (!entry || typeof entry !== "object") continue;
+
+    const asRecord = entry as Record<string, unknown>;
+    const ts = typeof asRecord.ts === "string"
+      ? asRecord.ts
+      : new Date().toISOString();
+
+    const streamValue = asRecord.stream;
+    const stream =
+      streamValue === "stdout" || streamValue === "stderr" || streamValue === "system"
+        ? streamValue
+        : "stdout";
+
+    if (typeof asRecord.chunk === "string") {
+      entries.push(JSON.stringify({ ts, stream, chunk: asRecord.chunk }));
+      continue;
+    }
+    if (typeof asRecord.message === "string") {
+      entries.push(JSON.stringify({ ts, stream, chunk: asRecord.message }));
+    }
+    if (typeof asRecord.stdout === "string") {
+      entries.push(JSON.stringify({ ts, stream: "stdout", chunk: asRecord.stdout }));
+    }
+    if (typeof asRecord.stderr === "string") {
+      entries.push(JSON.stringify({ ts, stream: "stderr", chunk: asRecord.stderr }));
+    }
+  }
+
+  return entries;
 }

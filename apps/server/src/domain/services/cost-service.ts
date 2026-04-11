@@ -8,6 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, toCamelArray, nowEpoch } from "./helpers.js";
+import { assertCompanyOwnership } from "./invariants.js";
 import { budgetService } from "./budget-service.js";
 
 function db() {
@@ -48,6 +49,19 @@ function reconcileCurrentMonthSpend(companyId: string, now: number) {
     .run(start, now, companyId);
 }
 
+function ensureEntityCompany(
+  companyId: string,
+  table: "agents" | "issues" | "projects" | "goals" | "heartbeat_runs",
+  id: string | null | undefined,
+  entityLabel: string,
+) {
+  if (!id) return;
+  const row = db()
+    .prepare(`SELECT company_id FROM ${table} WHERE id = ?`)
+    .get(id) as { company_id: string } | undefined;
+  assertCompanyOwnership(companyId, row?.company_id, entityLabel);
+}
+
 export const costService = {
   /** Record a cost event. */
   recordCost(
@@ -71,6 +85,11 @@ export const costService = {
   ) {
     const id = randomUUID();
     const now = nowEpoch();
+    ensureEntityCompany(companyId, "agents", data.agentId, "Agent");
+    ensureEntityCompany(companyId, "issues", data.issueId ?? null, "Issue");
+    ensureEntityCompany(companyId, "projects", data.projectId ?? null, "Project");
+    ensureEntityCompany(companyId, "goals", data.goalId ?? null, "Goal");
+    ensureEntityCompany(companyId, "heartbeat_runs", data.heartbeatRunId ?? null, "Heartbeat run");
 
     const writeCost = db().transaction(() => {
       // Cost insert and spend counters used to commit separately, leaving totals inconsistent on failure.

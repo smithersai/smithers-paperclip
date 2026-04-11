@@ -22,7 +22,8 @@ process.env.PAPERCLIP_E2E_API_BASE = `${apiBaseUrl}/api`;
 process.env.PAPERCLIP_E2E_UI_BASE = uiBaseUrl;
 
 export default defineConfig({
-  testDir: ".",
+  // Keep discovery scoped to the primary browser-e2e suite in this repository.
+  testDir: resolve(repoRoot, "tests/e2e-browser"),
   testMatch: "**/*.spec.ts",
   timeout: 60_000,
   expect: { timeout: 10_000 },

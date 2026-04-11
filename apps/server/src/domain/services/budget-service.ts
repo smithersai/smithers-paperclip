@@ -8,8 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, toCamelArray, nowEpoch, buildSetClause } from "./helpers.js";
-import { runIdempotent } from "./idempotency.js";
-import { budgetIncidentDedupeKey } from "./invariants.js";
+import { assertCompanyOwnership } from "./invariants.js";
 import { redactSensitiveFields } from "./redaction.js";
 
 type PolicyRow = Record<string, any> & {
@@ -63,6 +62,32 @@ type ResolveAction = "keep_paused" | "raise_and_resume" | "raise_budget_and_resu
 
 function db() {
   return getSqlite();
+}
+
+function validatePolicyScope(companyId: string, scope: string, scopeId: string | null | undefined) {
+  if (scope === "company") return;
+
+  if (scope === "agent") {
+    if (!scopeId) throw new Error("agent budget policies require scopeId");
+    const normalizedScopeId = scopeId;
+    const row = db()
+      .prepare("SELECT company_id FROM agents WHERE id = ?")
+      .get(normalizedScopeId) as { company_id: string } | undefined;
+    assertCompanyOwnership(companyId, row?.company_id, "Agent");
+    return;
+  }
+
+  if (scope === "project") {
+    if (!scopeId) throw new Error("project budget policies require scopeId");
+    const normalizedScopeId = scopeId;
+    const row = db()
+      .prepare("SELECT company_id FROM projects WHERE id = ?")
+      .get(normalizedScopeId) as { company_id: string } | undefined;
+    assertCompanyOwnership(companyId, row?.company_id, "Project");
+    return;
+  }
+
+  throw new Error(`Unsupported budget policy scope "${scope}"`);
 }
 
 /** Get start of current UTC month as epoch seconds */
@@ -171,6 +196,13 @@ function activeIncidentForPolicy(
     .get(policyId, companyId) as { id: string; linked_approval_id: string | null } | undefined;
 }
 
+function isActiveIncidentUniquenessError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /UNIQUE constraint failed:\s*budget_incidents\.company_id,\s*budget_incidents\.budget_policy_id/i.test(
+    message,
+  );
+}
+
 function createBudgetOverrideApproval(params: {
   companyId: string;
   policy: PolicyRow;
@@ -259,6 +291,38 @@ function updateObservedAmount(incidentId: string, observed: number, now: number)
       "UPDATE budget_incidents SET observed_amount = MAX(observed_amount, ?), updated_at = ? WHERE id = ?",
     )
     .run(observed, now, incidentId);
+}
+
+function getOrCreateActiveIncident(params: {
+  companyId: string;
+  policy: PolicyRow;
+  observed: number;
+  now: number;
+}): { id: string; linked_approval_id: string | null; created: boolean } {
+  const upsertIncident = db().transaction(() => {
+    const existing = activeIncidentForPolicy(params.companyId, params.policy.id);
+    if (existing) {
+      updateObservedAmount(existing.id, params.observed, params.now);
+      return { ...existing, created: false };
+    }
+
+    try {
+      const id = createIncident(params.companyId, params.policy, params.observed, params.now);
+      return { id, linked_approval_id: null, created: true };
+    } catch (error) {
+      if (!isActiveIncidentUniquenessError(error)) {
+        throw error;
+      }
+      const concurrent = activeIncidentForPolicy(params.companyId, params.policy.id);
+      if (!concurrent) {
+        throw error;
+      }
+      updateObservedAmount(concurrent.id, params.observed, params.now);
+      return { ...concurrent, created: false };
+    }
+  });
+
+  return upsertIncident();
 }
 
 function cancelActiveRuns(companyId: string, scope: string, scopeId: string, now: number): number {
@@ -434,6 +498,7 @@ export const budgetService = {
   ) {
     const id = randomUUID();
     const now = nowEpoch();
+    validatePolicyScope(companyId, data.scope, data.scopeId ?? null);
 
     db()
       .prepare(
@@ -462,6 +527,15 @@ export const budgetService = {
 
   /** Update a budget policy for a company. */
   update(companyId: string, id: string, data: Record<string, any>) {
+    const current = db()
+      .prepare("SELECT scope, scope_id FROM budget_policies WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as { scope: string; scope_id: string | null } | undefined;
+    if (!current) return null;
+
+    const nextScope = "scope" in data ? data.scope : current.scope;
+    const nextScopeId = "scopeId" in data ? data.scopeId ?? null : current.scope_id;
+    validatePolicyScope(companyId, nextScope, nextScopeId);
+
     if ("hardStop" in data) {
       data.hardStop = data.hardStop ? 1 : 0;
     }
@@ -548,15 +622,13 @@ export const budgetService = {
 
       if (!isHardStop(policy) || currentSpend < amount) continue;
 
-      const incidentResult = runIdempotent({
-        key: budgetIncidentDedupeKey(companyId, policy.id, start),
-        findExisting: () => activeIncidentForPolicy(companyId, policy.id) ?? null,
-        create: () => ({ id: createIncident(companyId, policy, currentSpend, now), linked_approval_id: null }),
+      const incidentResult = getOrCreateActiveIncident({
+        companyId,
+        policy,
+        observed: currentSpend,
+        now,
       });
-      const incidentId = incidentResult.value.id;
-      if (!incidentResult.created) {
-        updateObservedAmount(incidentId, currentSpend, now);
-      }
+      const incidentId = incidentResult.id;
       ensureIncidentApproval({
         companyId,
         policy,

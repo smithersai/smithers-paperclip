@@ -1,6 +1,6 @@
 # 031 - Paperclip Fidelity Remediation Program
 
-Status: todo
+Status: done
 Owner: remediation-program
 Type: remediation
 Phase: review-remediation
@@ -84,3 +84,19 @@ The April 11 review found that the current build copies the UI and shared DTOs b
 - Check that every item in the review report maps to at least one ticket.
 - Check that `.smithers/tickets/000-index.md` includes the remediation wave.
 - Check that follow-on implementation work can be sequenced without relying on unstated decisions.
+
+## Implementation Notes (2026-04-11)
+
+- Added the missing review artifact at `.smithers/reports/2026-04-11-paperclip-smithers-diff-report.md` and aligned its divergence inventory with this ticket's coverage map.
+- Added `.smithers/reports/2026-04-11-package-test-ownership.md` to back the ownership note referenced by ticket 033.
+- Confirmed remediation tickets 032 through 044 each contain:
+  - explicit owner,
+  - concrete "Original Paperclip Source Areas",
+  - concrete "Parity Test Sources",
+  - acceptance language that treats compatibility stubs as temporary only.
+- Updated `.smithers/tickets/000-index.md` to make precedence explicit: Paperclip fidelity controls when remediation wave tickets and Smithers-native correction tickets overlap.
+
+### Verification Run
+
+- `rg -n "^# 0(3[2-9]|4[0-4]) -|^Owner: |^## Original Paperclip Source Areas|^## Parity Test Sources" .smithers/tickets/0{3,4}*.md`
+- `rg -n "\.smithers/reports/2026-04-11-paperclip-smithers-diff-report.md|\.smithers/reports/2026-04-11-package-test-ownership.md" .smithers/tickets/0{3,4}*.md`

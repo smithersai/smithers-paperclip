@@ -101,7 +101,7 @@ describe("Middleware & infrastructure e2e", () => {
     expect(body.error.remediation.allowlist).toContain("localhost");
   });
 
-  it("board mutation guard blocks session-cookie mutations without trusted origin", async () => {
+  it("board mutation guard blocks session-cookie mutations when trusted-origin checks fail", async () => {
     ctx = await setupTestApp({
       deploymentMode: "authenticated",
       exposure: "private",
@@ -136,6 +136,7 @@ describe("Middleware & infrastructure e2e", () => {
     ctx = await setupTestApp();
 
     const authToken = randomBytes(16).toString("hex");
+    const apiKeySecret = randomBytes(8).toString("hex");
     const querySecret = randomBytes(10).toString("hex");
     const bodySecret = randomBytes(10).toString("hex");
 
@@ -147,7 +148,7 @@ describe("Middleware & infrastructure e2e", () => {
       },
       headers: {
         Authorization: `Bearer ${authToken}`,
-        "X-Api-Key": randomBytes(8).toString("hex"),
+        "X-Api-Key": apiKeySecret,
       },
     });
     expect(response.status).toBe(201);
@@ -166,6 +167,8 @@ describe("Middleware & infrastructure e2e", () => {
     const body = (requestLog?.body ?? {}) as JsonRecord;
     expect(body.password).toBe("[REDACTED]");
     expect(((body.nested as JsonRecord | undefined)?.secretKey)).toBe("[REDACTED]");
+    expect(requestLog?.authorization).toBeUndefined();
+    expect(requestLog?.headers).toBeUndefined();
 
     const output = [
       ...infoSpy.mock.calls,
@@ -176,6 +179,7 @@ describe("Middleware & infrastructure e2e", () => {
       .join("\n");
 
     expect(output).not.toContain(authToken);
+    expect(output).not.toContain(apiKeySecret);
     expect(output).not.toContain(querySecret);
     expect(output).not.toContain(bodySecret);
   });

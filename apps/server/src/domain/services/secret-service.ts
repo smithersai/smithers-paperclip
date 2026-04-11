@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, toCamelArray, nowEpoch } from "./helpers.js";
+import { assertCompanyOwnership } from "./invariants.js";
 import { decrypt, encrypt, secretFingerprint } from "../../secrets/index.js";
 
 function db() {
@@ -149,10 +150,15 @@ export const secretService = {
     let newVersion = 0;
 
     const rotate = db().transaction(() => {
+      const secret = db()
+        .prepare("SELECT company_id FROM company_secrets WHERE id = ?")
+        .get(id) as { company_id: string } | undefined;
+      assertCompanyOwnership(companyId, secret?.company_id, "Secret");
+
       // Version allocation used to happen outside the transaction and could race.
       const maxRow = db()
-        .prepare("SELECT COALESCE(MAX(version), 0) as max_version FROM secret_versions WHERE secret_id = ? AND company_id = ?")
-        .get(id, companyId) as { max_version: number };
+        .prepare("SELECT COALESCE(MAX(version), 0) as max_version FROM secret_versions WHERE secret_id = ?")
+        .get(id) as { max_version: number };
 
       newVersion = Number(maxRow.max_version ?? 0) + 1;
       const versionId = randomUUID();

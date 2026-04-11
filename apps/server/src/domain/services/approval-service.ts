@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, parseJson, nowEpoch } from "./helpers.js";
+import { assertCompanyOwnership } from "./invariants.js";
 import { redactSensitiveFields } from "./redaction.js";
 
 function db() {
@@ -19,6 +20,22 @@ function hydrateApproval(row: Record<string, any>): Record<string, any> {
   const approval = toCamel(row);
   approval.payload = parseJson(row.payload);
   return approval;
+}
+
+function ensureIssueCompany(companyId: string, issueId: string | null | undefined) {
+  if (!issueId) return;
+  const row = db()
+    .prepare("SELECT company_id FROM issues WHERE id = ?")
+    .get(issueId) as { company_id: string } | undefined;
+  assertCompanyOwnership(companyId, row?.company_id, "Issue");
+}
+
+function ensureAgentCompany(companyId: string, agentId: string | null | undefined) {
+  if (!agentId) return;
+  const row = db()
+    .prepare("SELECT company_id FROM agents WHERE id = ?")
+    .get(agentId) as { company_id: string } | undefined;
+  assertCompanyOwnership(companyId, row?.company_id, "Agent");
 }
 
 export const approvalService = {
@@ -68,6 +85,10 @@ export const approvalService = {
   ) {
     const id = randomUUID();
     const now = nowEpoch();
+    ensureIssueCompany(companyId, data.linkedIssueId ?? null);
+    if (data.requesterType === "agent") {
+      ensureAgentCompany(companyId, data.requesterId);
+    }
 
     db()
       .prepare(

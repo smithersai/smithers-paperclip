@@ -7,11 +7,17 @@ import {
   type BrowserContext,
   type Page,
 } from "@playwright/test";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { attachFailureDiagnostics } from "./helpers";
 
 const API_BASE = process.env.PAPERCLIP_E2E_API_BASE ?? "http://localhost:3100/api";
 const UI_BASE = process.env.PAPERCLIP_E2E_UI_BASE ?? "http://localhost:5173";
 const DEFAULT_PASSWORD = "AuthPassw0rd!";
+const TEMP_SERVER_START_TIMEOUT_MS = 20_000;
 
 type Credentials = {
   name: string;
@@ -43,6 +49,8 @@ type SessionPayload = {
 type HealthPayload = {
   deploymentMode?: "local_trusted" | "authenticated";
 };
+
+type DeploymentMode = NonNullable<HealthPayload["deploymentMode"]>;
 
 type Company = {
   id: string;
@@ -80,7 +88,6 @@ type ApiResult<T> = {
 
 let bootstrapAdmin: {
   credentials: Credentials;
-  signUp: AuthPayload;
 } | null = null;
 
 function uniqueSuffix() {
@@ -107,6 +114,7 @@ async function requestJson<T>(
   requestContext: APIRequestContext,
   path: string,
   options: { method?: string; body?: unknown } = {},
+  apiBase = API_BASE,
 ): Promise<ApiResult<T>> {
   const method = options.method ?? "GET";
   const headers: Record<string, string> = {
@@ -116,7 +124,7 @@ async function requestJson<T>(
   if (options.body !== undefined) {
     headers["content-type"] = "application/json";
   }
-  const response = await requestContext.fetch(`${API_BASE}${path}`, {
+  const response = await requestContext.fetch(`${apiBase}${path}`, {
     method,
     headers,
     data: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -143,15 +151,20 @@ async function api<T>(
   requestContext: APIRequestContext,
   path: string,
   options: { method?: string; body?: unknown } = {},
+  apiBase = API_BASE,
 ): Promise<T> {
-  const result = await requestJson<T>(requestContext, path, options);
+  const result = await requestJson<T>(requestContext, path, options, apiBase);
   if (result.status < 200 || result.status >= 300) {
     throw new Error(`${options.method ?? "GET"} ${path} failed (${result.status}): ${result.text}`);
   }
   return result.json as T;
 }
 
-async function signUpByApi(requestContext: APIRequestContext, credentials: Credentials) {
+async function signUpByApi(
+  requestContext: APIRequestContext,
+  credentials: Credentials,
+  apiBase = API_BASE,
+) {
   return api<AuthPayload>(requestContext, "/auth/sign-up/email", {
     method: "POST",
     body: {
@@ -159,48 +172,58 @@ async function signUpByApi(requestContext: APIRequestContext, credentials: Crede
       email: credentials.email,
       password: credentials.password,
     },
-  });
+  }, apiBase);
 }
 
-async function signInByApi(requestContext: APIRequestContext, credentials: Credentials) {
+async function signInByApi(
+  requestContext: APIRequestContext,
+  credentials: Credentials,
+  apiBase = API_BASE,
+) {
   return api<AuthPayload>(requestContext, "/auth/sign-in/email", {
     method: "POST",
     body: {
       email: credentials.email,
       password: credentials.password,
     },
-  });
+  }, apiBase);
 }
 
-async function signOutByApi(requestContext: APIRequestContext) {
+async function signOutByApi(requestContext: APIRequestContext, apiBase = API_BASE) {
   await api<{ signedOut: boolean }>(requestContext, "/auth/sign-out", {
     method: "POST",
     body: {},
-  });
+  }, apiBase);
 }
 
-async function createCompany(requestContext: APIRequestContext, name: string) {
+async function createCompany(requestContext: APIRequestContext, name: string, apiBase = API_BASE) {
   return api<Company>(requestContext, "/companies", {
     method: "POST",
     body: { name },
-  });
+  }, apiBase);
 }
 
-async function deleteAllCompanies(requestContext: APIRequestContext) {
-  const companies = await api<Company[]>(requestContext, "/companies");
+async function deleteAllCompanies(requestContext: APIRequestContext, apiBase = API_BASE) {
+  const companies = await api<Company[]>(requestContext, "/companies", {}, apiBase);
   for (const company of companies) {
-    await api<void>(requestContext, `/companies/${company.id}`, { method: "DELETE" });
+    await api<void>(requestContext, `/companies/${company.id}`, { method: "DELETE" }, apiBase);
   }
 }
 
-async function createInvite(requestContext: APIRequestContext, companyId: string) {
+async function createInvite(
+  requestContext: APIRequestContext,
+  companyId: string,
+  options: { expiresAt?: number } = {},
+  apiBase = API_BASE,
+) {
   return api<Invite>(requestContext, `/companies/${companyId}/invites`, {
     method: "POST",
     body: {
       allowedJoinTypes: "human",
       message: "Join this company from the invite onboarding flow",
+      ...(options.expiresAt === undefined ? {} : { expiresAt: options.expiresAt }),
     },
-  });
+  }, apiBase);
 }
 
 async function signInThroughUi(page: Page, credentials: Credentials, nextPath = "/") {
@@ -258,15 +281,126 @@ async function submitHumanJoinRequestViaInvite(
   };
 }
 
+function delay(ms: number) {
+  return new Promise<void>((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+function waitForExit(child: ChildProcessWithoutNullStreams) {
+  return new Promise<void>((resolvePromise) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolvePromise();
+      return;
+    }
+    child.once("exit", () => resolvePromise());
+  });
+}
+
+async function stopChild(child: ChildProcessWithoutNullStreams) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  child.kill("SIGTERM");
+  await Promise.race([waitForExit(child), delay(3_000)]);
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill("SIGKILL");
+    await waitForExit(child);
+  }
+}
+
+async function findFreePort() {
+  return new Promise<number>((resolvePromise, rejectPromise) => {
+    const server = createServer();
+    server.once("error", rejectPromise);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      server.close((error) => {
+        if (error) {
+          rejectPromise(error);
+          return;
+        }
+        resolvePromise(port);
+      });
+    });
+  });
+}
+
+async function waitForApiHealth(apiBase: string, timeoutMs = TEMP_SERVER_START_TIMEOUT_MS) {
+  const healthContext = await playwrightRequest.newContext();
+  const deadline = Date.now() + timeoutMs;
+  try {
+    while (Date.now() < deadline) {
+      try {
+        const response = await requestJson<HealthPayload>(healthContext, "/health", {}, apiBase);
+        if (response.status === 200) {
+          return;
+        }
+      } catch {
+        // Server still booting.
+      }
+      await delay(150);
+    }
+  } finally {
+    await healthContext.dispose();
+  }
+  throw new Error(`Timed out waiting for temporary server health: ${apiBase}/health`);
+}
+
+async function withTemporaryServer<T>(deploymentMode: DeploymentMode, run: (apiBase: string) => Promise<T>) {
+  const port = await findFreePort();
+  const instanceDir = await mkdtemp(join(tmpdir(), `paperclip-e2e-${deploymentMode}-`));
+  const apiBase = `http://localhost:${port}/api`;
+  const serverDir = resolve(process.cwd(), "apps/server");
+  const child = spawn("bun", ["src/index.ts"], {
+    cwd: serverDir,
+    env: {
+      ...process.env,
+      INSTANCE_DIR: instanceDir,
+      DEPLOYMENT_MODE: deploymentMode,
+      AUTH_RATE_LIMIT_MAX: "200",
+      PORT: String(port),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let outputBuffer = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    outputBuffer = `${outputBuffer}${chunk}`.slice(-4_000);
+  });
+  child.stderr.on("data", (chunk: string) => {
+    outputBuffer = `${outputBuffer}${chunk}`.slice(-4_000);
+  });
+
+  const exitedEarly = new Promise<never>((_resolvePromise, rejectPromise) => {
+    child.once("exit", (code, signal) => {
+      rejectPromise(
+        new Error(
+          `Temporary ${deploymentMode} server exited before readiness (code=${String(code)}, signal=${String(signal)}).\n${outputBuffer}`,
+        ),
+      );
+    });
+  });
+
+  try {
+    await Promise.race([waitForApiHealth(apiBase), exitedEarly]);
+    return await run(apiBase);
+  } finally {
+    await stopChild(child);
+    await rm(instanceDir, { recursive: true, force: true });
+  }
+}
+
 test.describe.configure({ mode: "serial" });
 
 test.beforeAll(async ({ request }) => {
   const credentials = makeCredentials("bootstrap-admin");
-  const signUp = await signUpByApi(request, credentials);
-  bootstrapAdmin = { credentials, signUp };
+  await signUpByApi(request, credentials);
+  bootstrapAdmin = { credentials };
 });
 
-test.beforeEach(async ({ request }) => {
+test.beforeEach(async () => {
   const bootstrap = requireBootstrapAdmin();
   const adminApi = await playwrightRequest.newContext();
 
@@ -293,6 +427,38 @@ test("1. sign-in flow authenticates and lands on dashboard", async ({ page }) =>
 
     const health = await api<HealthPayload>(adminApi, "/health");
     expect(health.deploymentMode).toBe("authenticated");
+    const anonymousSession = await requestJson<SessionPayload>(adminApi, "/auth/get-session");
+    expect(anonymousSession.status).toBe(401);
+
+    await withTemporaryServer("local_trusted", async (localTrustedApiBase) => {
+      const localTrustedApi = await playwrightRequest.newContext();
+      try {
+        const localHealth = await api<HealthPayload>(localTrustedApi, "/health", {}, localTrustedApiBase);
+        expect(localHealth.deploymentMode).toBe("local_trusted");
+
+        const localSession = await requestJson<SessionPayload>(
+          localTrustedApi,
+          "/auth/get-session",
+          {},
+          localTrustedApiBase,
+        );
+        expect(localSession.status).toBe(200);
+        expect(localSession.json?.user.email).toBe("local@localhost");
+
+        const localCompany = await requestJson<Company>(
+          localTrustedApi,
+          "/companies",
+          {
+            method: "POST",
+            body: { name: `E2E Local Trusted ${uniqueSuffix()}` },
+          },
+          localTrustedApiBase,
+        );
+        expect(localCompany.status).toBe(201);
+      } finally {
+        await localTrustedApi.dispose();
+      }
+    });
 
     await signInThroughUi(page, bootstrap.credentials, `/${company.issuePrefix}/dashboard`);
 
@@ -329,10 +495,17 @@ test("3. invite-based onboarding creates a pending join request with a valid TTL
   try {
     await signInByApi(adminApi, bootstrap.credentials);
     const company = await createCompany(adminApi, `E2E Invite Onboarding ${uniqueSuffix()}`);
-    const invite = await createInvite(adminApi, company.id);
+    const expectedTtlSeconds = 15 * 60;
+    const requestedExpiresAt = Math.floor(Date.now() / 1000) + expectedTtlSeconds;
+    const invite = await createInvite(adminApi, company.id, { expiresAt: requestedExpiresAt });
 
     expect(invite.inviteUrl).toBe(`/invite/${invite.token}`);
-    expect(invite.expiresAt).toBeGreaterThan(Math.floor(Date.now() / 1000));
+    expect(invite.expiresAt).toBeGreaterThanOrEqual(requestedExpiresAt - 2);
+    expect(invite.expiresAt).toBeLessThanOrEqual(requestedExpiresAt + 2);
+
+    const remainingTtlSeconds = invite.expiresAt - Math.floor(Date.now() / 1000);
+    expect(remainingTtlSeconds).toBeGreaterThanOrEqual(expectedTtlSeconds - 5);
+    expect(remainingTtlSeconds).toBeLessThanOrEqual(expectedTtlSeconds + 5);
 
     requester = await submitHumanJoinRequestViaInvite(browser, invite.token, "invite-onboarding-user");
 
@@ -519,39 +692,50 @@ test("7. session logout blocks protected pages", async ({ page }) => {
 });
 
 test("8. first user is promoted to instance admin and can write instance settings", async () => {
-  const bootstrap = requireBootstrapAdmin();
-  expect(bootstrap.signUp.user.isInstanceAdmin).toBe(true);
+  await withTemporaryServer("authenticated", async (isolatedApiBase) => {
+    const firstUserApi = await playwrightRequest.newContext();
+    const secondUserApi = await playwrightRequest.newContext();
 
-  const adminApi = await playwrightRequest.newContext();
-  const secondUserApi = await playwrightRequest.newContext();
+    try {
+      const firstUser = makeCredentials("first-instance-user");
+      const firstSignUp = await signUpByApi(firstUserApi, firstUser, isolatedApiBase);
+      expect(firstSignUp.user.isInstanceAdmin).toBe(true);
 
-  try {
-    await signInByApi(adminApi, bootstrap.credentials);
+      const before = await api<Record<string, unknown>>(firstUserApi, "/instance/settings/general", {}, isolatedApiBase);
+      const beforeKeyboardShortcuts = before.keyboardShortcuts === true || before.keyboard_shortcuts === true;
+      const nextKeyboardShortcuts = !beforeKeyboardShortcuts;
 
-    const before = await api<Record<string, unknown>>(adminApi, "/instance/settings/general");
-    const beforeKeyboardShortcuts = before.keyboardShortcuts === true || before.keyboard_shortcuts === true;
-    const nextKeyboardShortcuts = !beforeKeyboardShortcuts;
+      await api<Record<string, unknown>>(
+        firstUserApi,
+        "/instance/settings/general",
+        {
+          method: "PATCH",
+          body: { keyboard_shortcuts: nextKeyboardShortcuts },
+        },
+        isolatedApiBase,
+      );
 
-    await api<Record<string, unknown>>(adminApi, "/instance/settings/general", {
-      method: "PATCH",
-      body: { keyboard_shortcuts: nextKeyboardShortcuts },
-    });
+      const after = await api<Record<string, unknown>>(firstUserApi, "/instance/settings/general", {}, isolatedApiBase);
+      const afterKeyboardShortcuts = after.keyboardShortcuts === true || after.keyboard_shortcuts === true;
+      expect(afterKeyboardShortcuts).toBe(nextKeyboardShortcuts);
 
-    const after = await api<Record<string, unknown>>(adminApi, "/instance/settings/general");
-    const afterKeyboardShortcuts = after.keyboardShortcuts === true || after.keyboard_shortcuts === true;
-    expect(afterKeyboardShortcuts).toBe(nextKeyboardShortcuts);
+      const secondUser = makeCredentials("second-instance-user");
+      const secondSignUp = await signUpByApi(secondUserApi, secondUser, isolatedApiBase);
+      expect(secondSignUp.user.isInstanceAdmin).toBe(false);
 
-    const secondUser = makeCredentials("non-admin-user");
-    const secondSignUp = await signUpByApi(secondUserApi, secondUser);
-    expect(secondSignUp.user.isInstanceAdmin).toBe(false);
-
-    const forbidden = await requestJson<Record<string, unknown>>(secondUserApi, "/instance/settings/general", {
-      method: "PATCH",
-      body: { keyboard_shortcuts: !nextKeyboardShortcuts },
-    });
-    expect(forbidden.status).toBe(403);
-  } finally {
-    await adminApi.dispose();
-    await secondUserApi.dispose();
-  }
+      const forbidden = await requestJson<Record<string, unknown>>(
+        secondUserApi,
+        "/instance/settings/general",
+        {
+          method: "PATCH",
+          body: { keyboard_shortcuts: !nextKeyboardShortcuts },
+        },
+        isolatedApiBase,
+      );
+      expect(forbidden.status).toBe(403);
+    } finally {
+      await firstUserApi.dispose();
+      await secondUserApi.dispose();
+    }
+  });
 });

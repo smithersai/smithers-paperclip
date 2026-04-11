@@ -27,15 +27,9 @@ import { routineService } from "../../domain/services/routine-service.js";
 import { budgetService } from "../../domain/services/budget-service.js";
 import { applyApprovalDecision, redactApprovalPayload } from "../approval-actions.js";
 import {
-  detectRuntimeModel,
-  listRuntimeModels,
-  normalizeRuntimeType,
-  runtimeCatalog,
-  runtimeConfigSchema,
   runtimeDiagnostics,
   runtimeProviderForType,
   runtimeSkillSupport,
-  testRuntimeEnvironment,
 } from "../../agents/factory.js";
 
 type Db = ReturnType<typeof getSqlite>;
@@ -225,7 +219,11 @@ export function paperclipParityRoutes() {
   });
 
   app.get("/companies/:companyId/agent-configurations", companyScopeMiddleware(), (c) =>
-    ok(c, []),
+    deferredNotImplemented(
+      c,
+      "Agent configuration snapshots are not implemented yet.",
+      "036-runtime-adapter-parity",
+    ),
   );
 
   app.post("/companies/:companyId/agent-hires", companyScopeMiddleware(), async (c) => {
@@ -354,36 +352,6 @@ export function paperclipParityRoutes() {
       .run(JSON.stringify({ ...current, ...body }), nowEpoch(), found.agent.id);
     const row = getSqlite().prepare("SELECT * FROM agents WHERE id = ?").get(found.agent.id);
     return ok(c, agentDetail(row as Row));
-  });
-
-  app.get("/agents/:id/config-revisions", (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    const { limit, offset } = paginate(c);
-    const rows = safeAll(
-      getSqlite(),
-      "SELECT * FROM agent_config_revisions WHERE agent_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
-      [found.agent.id, limit, offset],
-    );
-    return ok(c, rows.map((row) => normalizeConfigRevision(row)));
-  });
-
-  app.get("/agents/:id/config-revisions/:revisionId", (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    const row = safeGet(
-      getSqlite(),
-      "SELECT * FROM agent_config_revisions WHERE agent_id = ? AND id = ?",
-      [found.agent.id, c.req.param("revisionId") as string],
-    );
-    if (!row) return httpError(c, 404, "NOT_FOUND", "Config revision not found");
-    return ok(c, normalizeConfigRevision(row));
-  });
-
-  app.post("/agents/:id/config-revisions/:revisionId/rollback", (c) => {
-    const found = findAgentForRequest(c);
-    if ("response" in found) return found.response;
-    return ok(c, rowToJson(found.agent, "agent"));
   });
 
   app.get("/agents/:id/instructions-bundle", (c) => {
@@ -534,104 +502,11 @@ export function paperclipParityRoutes() {
   app.post("/agents/:id/claude-login", (c) => {
     const found = findAgentForRequest(c);
     if ("response" in found) return found.response;
-    return ok(c, {
-      exitCode: 0,
-      signal: null,
-      timedOut: false,
-      loginUrl: null,
-      stdout: "",
-      stderr: "",
-    });
-  });
-
-  // Adapter and available skill discovery
-  app.get("/skills/available", (c) => {
-    const db = getSqlite();
-    const columns = tableColumns(db, "company_skills");
-    const sourceType = columns.has("source_type") ? "source_type" : "'manual' AS source_type";
-    const trustLevel = columns.has("trust_level") ? "trust_level" : "'markdown_only' AS trust_level";
-    const compatibility = columns.has("compatibility") ? "compatibility" : "'unknown' AS compatibility";
-    const rows = safeAll(
-      db,
-      `SELECT DISTINCT key, name, description, ${sourceType}, ${trustLevel}, ${compatibility}
-       FROM company_skills
-       ORDER BY name ASC`,
+    return deferredNotImplemented(
+      c,
+      "Claude login runtime bridge is not implemented yet.",
+      "036-runtime-adapter-parity",
     );
-    return ok(c, { skills: rows });
-  });
-
-  app.get("/companies/:companyId/adapters/:type/models", companyScopeMiddleware(), (c) =>
-    ok(c, listRuntimeModels(c.req.param("type") as string)),
-  );
-
-  app.get("/companies/:companyId/adapters/:type/detect-model", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId") as string;
-    const type = c.req.param("type") as string;
-    const normalizedType = normalizeRuntimeType(type);
-    const rows = safeAll(
-      getSqlite(),
-      "SELECT runtime_type, runtime_config FROM agents WHERE company_id = ? AND status != 'terminated' ORDER BY updated_at DESC",
-      [companyId],
-    );
-    const runtimeConfigs = rows
-      .filter((row) => normalizeRuntimeType(String(row.runtime_type ?? "")) === normalizedType)
-      .map((row) => parseJson(row.runtime_config, {}))
-      .filter(isPlainRecord);
-    return ok(c, detectRuntimeModel(type, runtimeConfigs));
-  });
-
-  app.post("/companies/:companyId/adapters/:type/test-environment", companyScopeMiddleware(), async (c) => {
-    const type = c.req.param("type") as string;
-    const body = await c.req.json().catch(() => ({} as Row));
-    const adapterConfig = isPlainRecord(body.adapterConfig)
-      ? body.adapterConfig
-      : isPlainRecord(body.runtimeConfig)
-        ? body.runtimeConfig
-        : {};
-    return ok(c, await testRuntimeEnvironment(type, adapterConfig, {
-      workingDirectory: typeof body.cwd === "string" ? body.cwd : undefined,
-      env: stringRecord(body.env),
-    }));
-  });
-
-  app.get("/adapters", (c) => ok(c, runtimeCatalog()));
-  app.get("/adapters/:type/config-schema", (c) =>
-    ok(c, runtimeConfigSchema(c.req.param("type") as string)),
-  );
-
-  app.post("/adapters/install", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const type = String(body.type ?? body.packageName ?? "external").replace(/^@/, "").replace(/[^a-z0-9_/-]+/gi, "_");
-    return ok(c, {
-      type,
-      packageName: body.packageName ?? type,
-      version: body.version ?? "local",
-      installedAt: new Date().toISOString(),
-    }, 201);
-  });
-
-  app.delete("/adapters/:type", (c) => c.body(null, 204));
-  app.patch("/adapters/:type", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    return ok(c, { type: c.req.param("type") as string, disabled: !!body.disabled, changed: false });
-  });
-  app.patch("/adapters/:type/override", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    return ok(c, { type: c.req.param("type") as string, paused: !!body.paused, changed: false });
-  });
-  app.post("/adapters/:type/reload", (c) => {
-    const type = c.req.param("type") as string;
-    if (!isKnownAdapterType(type)) {
-      return httpError(c, 404, "NOT_FOUND", "Adapter type not found");
-    }
-    return ok(c, { type, reloaded: true });
-  });
-  app.post("/adapters/:type/reinstall", (c) => {
-    const type = c.req.param("type") as string;
-    if (!isKnownAdapterType(type)) {
-      return httpError(c, 404, "NOT_FOUND", "Adapter type not found");
-    }
-    return ok(c, { type, reinstalled: true });
   });
 
   // Heartbeat run extras
@@ -734,44 +609,6 @@ export function paperclipParityRoutes() {
       [runId],
     );
     return ok(c, rows.map((row) => workspaceOperation(row)));
-  });
-
-  app.get("/workspace-operations/:id/log", (c) => {
-    const id = c.req.param("id") as string;
-    return ok(c, {
-      operationId: id,
-      store: "inline",
-      logRef: id,
-      content: "",
-      nextOffset: 0,
-    });
-  });
-
-  app.get("/instance/scheduler-heartbeats", (c) => {
-    const rows = safeAll(
-      getSqlite(),
-      `SELECT a.*, c.name AS company_name, c.issue_prefix AS company_issue_prefix
-       FROM agents a JOIN companies c ON c.id = a.company_id
-       WHERE a.status != 'terminated'
-       ORDER BY a.created_at DESC`,
-      [],
-    );
-    return ok(c, rows.map((row) => ({
-      id: row.id,
-      companyId: row.company_id,
-      companyName: row.company_name,
-      companyIssuePrefix: row.company_issue_prefix,
-      agentName: row.name,
-      agentUrlKey: row.url_key,
-      role: row.role,
-      title: row.title,
-      status: row.status,
-      adapterType: row.runtime_type,
-      intervalSec: 300,
-      heartbeatEnabled: false,
-      schedulerActive: false,
-      lastHeartbeatAt: row.last_heartbeat_at ? iso(row.last_heartbeat_at) : null,
-    })));
   });
 
   app.get("/issues/:issueId/live-runs", (c) => {
@@ -1516,13 +1353,6 @@ export function paperclipParityRoutes() {
       claimSecretAccepted: !!body.claimSecret,
     });
   });
-  app.get("/board-claim/:token", (c) => ok(c, {
-    status: "expired",
-    requiresSignIn: false,
-    expiresAt: null,
-    claimedByUserId: null,
-  }));
-  app.post("/board-claim/:token/claim", (c) => ok(c, { claimed: true, userId: "__local_board__" }));
   app.get("/cli-auth/challenges/:id", (c) => cliAuthChallengeResponse(c));
   app.post("/cli-auth/challenges/:id/approve", (c) => updateCliAuthChallenge(c, "approved"));
   app.post("/cli-auth/challenges/:id/cancel", (c) => updateCliAuthChallenge(c, "cancelled"));
@@ -1532,6 +1362,22 @@ export function paperclipParityRoutes() {
 
 function ok(c: any, value: any, status = 200) {
   return c.json(value, status as any);
+}
+
+function deferredNotImplemented(c: any, message: string, ticket: string) {
+  return c.json(
+    {
+      error: {
+        code: "NOT_IMPLEMENTED",
+        message,
+      },
+      details: {
+        ticket,
+        blockedFromRelease: true,
+      },
+    },
+    501,
+  );
 }
 
 function forbidden(c: any) {
@@ -1682,20 +1528,6 @@ function firstString(...values: unknown[]): string | null {
     if (typeof value === "string" && value.trim()) return value.trim();
   }
   return null;
-}
-
-function isKnownAdapterType(type: string): boolean {
-  const normalized = normalizeRuntimeType(type);
-  return runtimeCatalog().some((entry) => normalizeRuntimeType(entry.type) === normalized);
-}
-
-function stringRecord(value: unknown): Record<string, string> | undefined {
-  if (!isPlainRecord(value)) return undefined;
-  const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (typeof item === "string") out[key] = item;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function dedupeQuotaWindows(windows: Row[]): Row[] {
@@ -2123,10 +1955,6 @@ function runLogChunk(row: Row): { ts: string; stream: "stdout" | "stderr" | "sys
     ? payload.ts
     : (json.createdAt ?? new Date().toISOString());
   return { ts, stream, chunk };
-}
-
-function adapterModels(type: string): Row[] {
-  return listRuntimeModels(type);
 }
 
 function workspaceOperation(row: Row): Row {

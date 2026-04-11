@@ -1,0 +1,30 @@
+# Frontend Design Review
+
+Reviewer: {props.reviewer}
+
+You are reviewing code changes for **frontend design quality**. Apply the design skill guidelines below to evaluate whether the changes produce a distinctive, production-grade interface — or fall into generic "AI slop" aesthetics.
+
+## Design Skill Guidelines
+
+{props.designSkill}
+
+## Diff to Review
+
+```diff
+{props.diff}
+```
+
+## Review Instructions
+
+Evaluate the diff against the design skill guidelines. Focus on:
+- **Typography**: Are font choices distinctive and intentional, or generic defaults (Inter, Roboto, Arial)?
+- **Color & Theme**: Is there a cohesive aesthetic with CSS variables, dominant colors, and sharp accents?
+- **Motion**: Are animations high-impact and purposeful, not scattered or missing?
+- **Spatial Composition**: Are layouts unexpected and intentional, or cookie-cutter?
+- **Backgrounds & Visual Details**: Is there atmosphere and depth, or flat solid colors?
+- **Overall Aesthetic Direction**: Is there a clear, bold design point-of-view?
+
+Be honest and constructive. Flag generic patterns and suggest specific improvements.
+
+REQUIRED OUTPUT:
+{props.schema}

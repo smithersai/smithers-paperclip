@@ -243,7 +243,8 @@
       "name": "MIDDLEWARE_AND_INFRASTRUCTURE",
       "owner": "platform-core",
       "verificationPaths": [
-        { "layer": "integration", "path": "apps/server/e2e/auth-access-policy.test.ts" }
+        { "layer": "integration", "path": "apps/server/e2e/auth-access-policy.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/middleware-infrastructure.test.ts" }
       ]
     },
     {

@@ -71,6 +71,37 @@ function deriveAgentScopes(agentPermissions: unknown): string[] {
   }
 }
 
+function parseMaybeJson(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function snapshotField(snapshot: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(snapshot, key)) return snapshot[key];
+  }
+  return undefined;
+}
+
+function insertAvailable(table: string, values: Record<string, unknown>) {
+  const columns = tableColumns(table);
+  const keys = Object.keys(values).filter((key) => columns.has(key));
+  if (keys.length === 0) return;
+  const placeholders = keys.map(() => "?").join(", ");
+  const runValues = keys.map((key) => values[key] as any);
+  getSqlite()
+    .prepare(`INSERT INTO ${table} (${keys.join(", ")}) VALUES (${placeholders})`)
+    .run(...runValues);
+}
+
 export function agentRoutes(config: ServerConfig) {
   const app = new Hono<AppEnv>();
 
@@ -722,6 +753,21 @@ export function agentTopLevelRoutes(config: ServerConfig) {
     return requestWakeup(c, config);
   });
 
+  // GET /agents/:id/config-revisions — top-level UI compatibility alias
+  app.get("/agents/:id/config-revisions", (c) => {
+    return listTopLevelConfigRevisions(c);
+  });
+
+  // GET /agents/:id/config-revisions/:revisionId — top-level UI compatibility alias
+  app.get("/agents/:id/config-revisions/:revisionId", (c) => {
+    return getTopLevelConfigRevision(c);
+  });
+
+  // POST /agents/:id/config-revisions/:revisionId/rollback — apply revision snapshot
+  app.post("/agents/:id/config-revisions/:revisionId/rollback", (c) => {
+    return rollbackTopLevelConfigRevision(c);
+  });
+
   return app;
 }
 
@@ -1250,6 +1296,298 @@ async function requestWakeup(
     reason,
   });
   return c.json(toJson(enrichRow(runRow, "heartbeatRun")), 201);
+}
+
+function resolveTopLevelConfigAgent(
+  c: Context<AppEnv>,
+): { agent: any } | { response: Response } {
+  const id = c.req.param("id") as string;
+  const companyId = c.req.query("companyId") ?? null;
+  const db = getSqlite();
+  const agent = resolveAgent(db, id, companyId);
+  if (!agent) {
+    return { response: httpError(c, 404, "NOT_FOUND", "Agent not found") as unknown as Response };
+  }
+
+  const actor = c.get("actor") as Actor | undefined;
+  if (!canActorAccessCompany(actor, agent.company_id)) {
+    return {
+      response: httpError(c, 403, "FORBIDDEN", "Access to this company is denied") as unknown as Response,
+    };
+  }
+
+  return { agent };
+}
+
+function normalizeConfigRevisionRow(row: any) {
+  const json = toJson(enrichRow(row));
+  const legacyConfig = isRecord(json.config) ? json.config : {};
+  const beforeConfig = isRecord(json.beforeConfig) ? json.beforeConfig : legacyConfig;
+  const afterConfig = isRecord(json.afterConfig) ? json.afterConfig : legacyConfig;
+  const changedKeys = Array.isArray(json.changedKeys)
+    ? json.changedKeys.filter((value): value is string => typeof value === "string")
+    : [...new Set([...Object.keys(beforeConfig), ...Object.keys(afterConfig)])];
+
+  return {
+    id: json.id,
+    companyId: json.companyId,
+    agentId: json.agentId,
+    createdByAgentId: json.createdByAgentId ?? null,
+    createdByUserId: json.createdByUserId ?? json.changedBy ?? null,
+    source: typeof json.source === "string" ? json.source : "manual",
+    rolledBackFromRevisionId: json.rolledBackFromRevisionId ?? null,
+    changedKeys,
+    beforeConfig,
+    afterConfig,
+    createdAt:
+      typeof json.createdAt === "string"
+        ? json.createdAt
+        : epochToIso(Number(row.created_at ?? nowEpoch())),
+  };
+}
+
+function findConfigRevisionRow(agentId: string, revisionId: string, companyId: string) {
+  const db = getSqlite();
+  const hasCompany = tableColumns("agent_config_revisions").has("company_id");
+  if (hasCompany) {
+    return db
+      .prepare("SELECT * FROM agent_config_revisions WHERE agent_id = ? AND id = ? AND company_id = ?")
+      .get(agentId, revisionId, companyId) as any;
+  }
+  return db
+    .prepare("SELECT * FROM agent_config_revisions WHERE agent_id = ? AND id = ?")
+    .get(agentId, revisionId) as any;
+}
+
+function listTopLevelConfigRevisions(c: Context<AppEnv>) {
+  const resolved = resolveTopLevelConfigAgent(c);
+  if ("response" in resolved) return resolved.response;
+
+  const db = getSqlite();
+  const { limit, offset } = paginate(c);
+  const hasCompany = tableColumns("agent_config_revisions").has("company_id");
+  const rows = hasCompany
+    ? db
+      .prepare(
+        "SELECT * FROM agent_config_revisions WHERE agent_id = ? AND company_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+      )
+      .all(resolved.agent.id, resolved.agent.company_id, limit, offset)
+    : db
+      .prepare(
+        "SELECT * FROM agent_config_revisions WHERE agent_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+      )
+      .all(resolved.agent.id, limit, offset);
+  return c.json(rows.map((row) => normalizeConfigRevisionRow(row)));
+}
+
+function getTopLevelConfigRevision(c: Context<AppEnv>) {
+  const resolved = resolveTopLevelConfigAgent(c);
+  if ("response" in resolved) return resolved.response;
+
+  const revision = findConfigRevisionRow(
+    resolved.agent.id,
+    c.req.param("revisionId") as string,
+    resolved.agent.company_id,
+  );
+  if (!revision) {
+    return httpError(c, 404, "NOT_FOUND", "Config revision not found");
+  }
+  return c.json(normalizeConfigRevisionRow(revision));
+}
+
+function buildAgentConfigSnapshot(agentRow: any): Record<string, unknown> {
+  const runtimeConfig = parseMaybeJson(agentRow.runtime_config);
+  const capabilities = parseMaybeJson(agentRow.capabilities);
+  const permissions = parseMaybeJson(agentRow.permissions);
+  const metadata = parseMaybeJson(agentRow.metadata);
+  return {
+    name: typeof agentRow.name === "string" ? agentRow.name : "",
+    role: typeof agentRow.role === "string" ? agentRow.role : "general",
+    title: typeof agentRow.title === "string" ? agentRow.title : null,
+    reportsTo: typeof agentRow.reports_to === "string" ? agentRow.reports_to : null,
+    capabilities: capabilities ?? null,
+    adapterType: typeof agentRow.runtime_type === "string" ? agentRow.runtime_type : "claude_local",
+    runtimeConfig: isRecord(runtimeConfig) ? runtimeConfig : {},
+    budgetMonthlyCents:
+      typeof agentRow.monthly_budget === "number" && Number.isFinite(agentRow.monthly_budget)
+        ? agentRow.monthly_budget
+        : 0,
+    permissions: permissions ?? {},
+    metadata: metadata ?? {},
+  };
+}
+
+function extractRollbackSnapshot(revisionRow: any): Record<string, unknown> | null {
+  const normalized = normalizeConfigRevisionRow(revisionRow);
+  if (isRecord(normalized.afterConfig)) return normalized.afterConfig;
+  if (isRecord(normalized.beforeConfig)) return normalized.beforeConfig;
+  return null;
+}
+
+function serializeMaybeJson(value: unknown): string {
+  return typeof value === "string" ? value : JSON.stringify(value ?? null);
+}
+
+function applyRollbackSnapshot(agentRow: any, snapshot: Record<string, unknown>) {
+  const db = getSqlite();
+  const columns = tableColumns("agents");
+  const sets: string[] = [];
+  const values: any[] = [];
+  const changedKeys = new Set<string>();
+
+  const setField = (column: string, value: unknown, changedKey: string) => {
+    if (!columns.has(column)) return;
+    sets.push(`${column} = ?`);
+    values.push(value);
+    changedKeys.add(changedKey);
+  };
+
+  const name = snapshotField(snapshot, "name");
+  if (typeof name === "string" && name.trim().length > 0) {
+    setField("name", name.trim(), "name");
+  }
+
+  const role = snapshotField(snapshot, "role");
+  if (typeof role === "string" && role.trim().length > 0) {
+    setField("role", role.trim(), "role");
+  }
+
+  const title = snapshotField(snapshot, "title");
+  if (title === null || typeof title === "string") {
+    setField("title", title, "title");
+  }
+
+  const reportsTo = snapshotField(snapshot, "reportsTo", "reports_to");
+  if (reportsTo === null || typeof reportsTo === "string") {
+    setField("reports_to", reportsTo, "reportsTo");
+  }
+
+  const capabilities = snapshotField(snapshot, "capabilities");
+  if (capabilities !== undefined) {
+    setField("capabilities", serializeMaybeJson(capabilities), "capabilities");
+  }
+
+  const runtimeType = snapshotField(snapshot, "adapterType", "runtimeType", "runtime_type");
+  if (typeof runtimeType === "string" && runtimeType.trim().length > 0) {
+    setField("runtime_type", runtimeType.trim(), "adapterType");
+  }
+
+  const runtimeConfig = snapshotField(snapshot, "runtimeConfig", "runtime_config", "adapterConfig");
+  if (runtimeConfig !== undefined) {
+    setField("runtime_config", serializeMaybeJson(runtimeConfig), "runtimeConfig");
+  }
+
+  const budget = snapshotField(snapshot, "budgetMonthlyCents", "monthlyBudget", "monthly_budget");
+  if (budget !== undefined && budget !== null && Number.isFinite(Number(budget))) {
+    setField("monthly_budget", Number(budget), "budgetMonthlyCents");
+  }
+
+  const permissions = snapshotField(snapshot, "permissions");
+  if (permissions !== undefined) {
+    setField("permissions", serializeMaybeJson(permissions), "permissions");
+  }
+
+  const metadata = snapshotField(snapshot, "metadata");
+  if (metadata !== undefined) {
+    setField("metadata", serializeMaybeJson(metadata), "metadata");
+  }
+
+  if (columns.has("updated_at")) {
+    sets.push("updated_at = ?");
+    values.push(nowEpoch());
+  }
+  if (sets.length === 0) return null;
+
+  values.push(agentRow.id, agentRow.company_id);
+  db.prepare(`UPDATE agents SET ${sets.join(", ")} WHERE id = ? AND company_id = ?`).run(...values);
+
+  return [...changedKeys];
+}
+
+function recordRollbackRevision(
+  agentRow: any,
+  beforeSnapshot: Record<string, unknown>,
+  afterSnapshot: Record<string, unknown>,
+  rolledBackFromRevisionId: string,
+  changedKeys: string[],
+  actor: Actor | undefined,
+) {
+  const columns = tableColumns("agent_config_revisions");
+  const now = nowEpoch();
+  const values: Record<string, unknown> = {
+    id: randomUUID(),
+    agent_id: agentRow.id,
+    company_id: agentRow.company_id,
+    created_at: now,
+  };
+
+  if (columns.has("config")) {
+    values.config = JSON.stringify(beforeSnapshot);
+    if (columns.has("changed_by")) {
+      values.changed_by = actor?.id ?? null;
+    }
+    insertAvailable("agent_config_revisions", values);
+    return;
+  }
+
+  values.created_by_agent_id = actor?.type === "agent" ? actor.id : null;
+  values.created_by_user_id =
+    actor?.type === "board" && actor.id && !actor.id.startsWith("__")
+      ? actor.id
+      : null;
+  values.source = "rollback";
+  values.rolled_back_from_revision_id = rolledBackFromRevisionId;
+  values.changed_keys = JSON.stringify(changedKeys);
+  values.before_config = JSON.stringify(beforeSnapshot);
+  values.after_config = JSON.stringify(afterSnapshot);
+  insertAvailable("agent_config_revisions", values);
+}
+
+function rollbackTopLevelConfigRevision(c: Context<AppEnv>) {
+  const resolved = resolveTopLevelConfigAgent(c);
+  if ("response" in resolved) return resolved.response;
+
+  const revisionId = c.req.param("revisionId") as string;
+  const revision = findConfigRevisionRow(resolved.agent.id, revisionId, resolved.agent.company_id);
+  if (!revision) {
+    return httpError(c, 404, "NOT_FOUND", "Config revision not found");
+  }
+
+  const snapshot = extractRollbackSnapshot(revision);
+  if (!snapshot) {
+    return httpError(c, 422, "UNPROCESSABLE", "Config revision snapshot is invalid");
+  }
+
+  const beforeSnapshot = buildAgentConfigSnapshot(resolved.agent);
+  const changedKeys = applyRollbackSnapshot(resolved.agent, snapshot);
+  if (!changedKeys) {
+    return httpError(c, 422, "UNPROCESSABLE", "Config revision cannot be applied");
+  }
+
+  const updated = getSqlite()
+    .prepare("SELECT * FROM agents WHERE id = ? AND company_id = ?")
+    .get(resolved.agent.id, resolved.agent.company_id) as any;
+  if (!updated) {
+    return httpError(c, 404, "NOT_FOUND", "Agent not found");
+  }
+
+  recordRollbackRevision(
+    updated,
+    beforeSnapshot,
+    buildAgentConfigSnapshot(updated),
+    revisionId,
+    changedKeys,
+    c.get("actor") as Actor | undefined,
+  );
+
+  publishAgentActivity(
+    updated.company_id,
+    c.get("actor") as Actor | undefined,
+    "agent.config_rolled_back",
+    updated,
+    { revisionId },
+  );
+  return c.json(toJson(enrichRow(updated, "agent")));
 }
 
 function resolveAgent(db: any, id: string, companyId?: string | null) {

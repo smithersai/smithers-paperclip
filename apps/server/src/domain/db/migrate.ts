@@ -1789,6 +1789,7 @@ function getCreateTableStatements(): string[] {
     `CREATE INDEX IF NOT EXISTS idx_assets_company ON assets(company_id)`,
     `CREATE INDEX IF NOT EXISTS idx_company_skills_company ON company_skills(company_id)`,
     `CREATE INDEX IF NOT EXISTS idx_budget_incidents_company_status ON budget_incidents(company_id, status)`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_incidents_active_policy ON budget_incidents(company_id, budget_policy_id) WHERE status = 'active'`,
     `CREATE INDEX IF NOT EXISTS idx_budget_policies_scope ON budget_policies(company_id, scope, scope_id)`,
   ];
 }

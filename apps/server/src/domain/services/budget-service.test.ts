@@ -89,6 +89,40 @@ describe("budgetService", () => {
     expect(Number(agent?.current_month_spend ?? -1)).toBe(0);
   });
 
+  it("reuses and updates an existing active incident idempotently", () => {
+    const { companyId, agentId } = seedCompanyAndAgent();
+    const policy = budgetService.create(companyId, {
+      scope: "agent",
+      scopeId: agentId,
+      amount: 100,
+      hardStop: true,
+      notifications: true,
+    });
+
+    const db = getSqlite();
+    const now = Math.floor(Date.now() / 1000);
+    db.prepare(
+      `INSERT INTO budget_incidents (
+         id, company_id, budget_policy_id, observed_amount, threshold, status, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
+    ).run("budget-incident-existing", companyId, policy.id, 105, 100, now, now);
+
+    const costEventId = insertCostEvent({ companyId, agentId, costCents: 125 });
+    const result = budgetService.evaluate(companyId, { costEventId });
+
+    expect(result.incidents).toHaveLength(1);
+    expect(result.incidents[0]?.id).toBe("budget-incident-existing");
+    expect(result.incidents[0]?.created).toBe(false);
+
+    const incidents = db
+      .prepare("SELECT id, status, observed_amount FROM budget_incidents WHERE company_id = ? AND budget_policy_id = ?")
+      .all(companyId, policy.id) as Array<{ id: string; status: string; observed_amount: number }>;
+    expect(incidents).toHaveLength(1);
+    expect(incidents[0]?.id).toBe("budget-incident-existing");
+    expect(incidents[0]?.status).toBe("active");
+    expect(Number(incidents[0]?.observed_amount ?? 0)).toBeGreaterThanOrEqual(125);
+  });
+
   it("raise_budget_and_resume resolves incident, updates policy, and resumes scope", () => {
     const { companyId, agentId } = seedCompanyAndAgent();
     const policy = budgetService.create(companyId, {

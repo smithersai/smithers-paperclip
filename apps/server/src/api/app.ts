@@ -51,6 +51,8 @@ import { executionWorkspaceRoutes } from "./compatibility-routes/execution-works
 import { wsEventsRoutes } from "./compatibility-routes/ws-events.js";
 import { paperclipParityRoutes } from "./compatibility-routes/paperclip-parity.js";
 import { metricsRoutes } from "./compatibility-routes/metrics.js";
+import { runtimeAdapterRoutes } from "./compatibility-routes/runtime-adapters.js";
+import { llmReflectionRoutes } from "./compatibility-routes/llms.js";
 
 export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
@@ -105,6 +107,11 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   // Workspace routes are mounted before parity aliases so concrete runtime
   // lifecycle and close-readiness handlers are always selected.
   app.route("/", executionWorkspaceRoutes());
+
+  // Runtime adapter routes are mounted before parity aliases so explicit
+  // handlers own adapter and skill discovery contracts.
+  app.route("/", runtimeAdapterRoutes());
+  app.route("/", llmReflectionRoutes());
 
   // Paperclip parity aliases that are still top-level.
   app.route("/", paperclipParityRoutes());

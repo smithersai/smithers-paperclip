@@ -101,6 +101,7 @@ describe("database constraints and indexes", () => {
       "idx_issues_status",
       "idx_heartbeat_runs_company",
       "idx_cost_events_occurred",
+      "idx_budget_incidents_active_policy",
       "idx_budget_policies_scope",
       "idx_activity_events_created",
     ];
@@ -108,5 +109,42 @@ describe("database constraints and indexes", () => {
     for (const indexName of requiredIndexes) {
       expect(indexNames.has(indexName), `Missing required index: ${indexName}`).toBe(true);
     }
+  });
+
+  it("enforces one active budget incident per company and policy", async () => {
+    const db = initDatabase({ path: ":memory:" });
+    await migrateDatabase(db);
+    const now = nowEpoch();
+
+    db.prepare(
+      "INSERT INTO companies (id, name, issue_prefix, issue_counter, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run("co-1", "Acme", "ACM", 0, now, now);
+    db.prepare(
+      `INSERT INTO budget_policies (
+         id, company_id, scope, scope_id, metric, window, amount, warning_pct, hard_stop, notifications, active, created_at, updated_at
+       ) VALUES (?, ?, 'company', NULL, 'billed_cents', 'calendar_month_utc', ?, 80, 1, 1, 1, ?, ?)`,
+    ).run("policy-1", "co-1", 100, now, now);
+
+    db.prepare(
+      `INSERT INTO budget_incidents (
+         id, company_id, budget_policy_id, observed_amount, threshold, status, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
+    ).run("incident-active-1", "co-1", "policy-1", 150, 100, now, now);
+
+    expect(() => {
+      db.prepare(
+        `INSERT INTO budget_incidents (
+           id, company_id, budget_policy_id, observed_amount, threshold, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
+      ).run("incident-active-2", "co-1", "policy-1", 160, 100, now, now);
+    }).toThrow(/UNIQUE/i);
+
+    expect(() => {
+      db.prepare(
+        `INSERT INTO budget_incidents (
+           id, company_id, budget_policy_id, observed_amount, threshold, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'resolved_resumed', ?, ?)`,
+      ).run("incident-resolved-1", "co-1", "policy-1", 160, 100, now, now);
+    }).not.toThrow();
   });
 });

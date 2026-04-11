@@ -1,7 +1,20 @@
 /** @jsxImportSource smithers-orchestrator */
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { Approval, Kanban, Poller, Saga, Signal, TryCatchFinally, Worktree, type AgentLike } from "smithers-orchestrator";
+import {
+  Approval,
+  ContinueAsNew,
+  Kanban,
+  MergeQueue,
+  Parallel,
+  Poller,
+  Saga,
+  Signal,
+  Timer,
+  TryCatchFinally,
+  Worktree,
+  type AgentLike,
+} from "smithers-orchestrator";
 import { resolveConfig } from "../config.js";
 import { fromAgentRecord } from "../agents/factory.js";
 import { getSqlite } from "../domain/db/client.js";
@@ -17,9 +30,9 @@ import {
   recallHeartbeatMemoryForPrompt,
   rememberHeartbeatExecution,
 } from "../agents/memory.js";
-import { Workflow, Task, Sequence, Parallel, Branch, smithers, outputs } from "./schemas.js";
+import { Workflow, Task, Sequence, Branch, smithers, outputs } from "./schemas.js";
 
-type PaperclipTriggerKind =
+export type PaperclipTriggerKind =
   | "timer"
   | "assignment"
   | "webhook"
@@ -31,7 +44,7 @@ type PaperclipTriggerKind =
   | "signal"
   | "system";
 
-type PaperclipRouteName =
+export type PaperclipRouteName =
   | "agent.heartbeat"
   | "issue.create"
   | "issue.update"
@@ -48,7 +61,7 @@ type PaperclipRouteName =
   | "company.importPreview"
   | "company.importApply";
 
-type PaperclipUnifiedInput = {
+export type PaperclipUnifiedInput = {
   route?: PaperclipRouteName | string;
   trigger?: {
     kind?: PaperclipTriggerKind | string;
@@ -60,7 +73,7 @@ type PaperclipUnifiedInput = {
   payload?: Record<string, unknown>;
 };
 
-type RouteOutput = {
+export type RouteOutput = {
   name: PaperclipRouteName;
   triggerKind: PaperclipTriggerKind;
   source: string | null;
@@ -369,7 +382,7 @@ function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
     <TryCatchFinally
       try={
         <Sequence>
-          <Parallel id="hb.preflight.checks">
+          <Parallel id="hb.preflight.checks" maxConcurrency={3}>
             <Task key="hb.preflight.agent-status" id="hb.preflight.agent-status" output={outputs.heartbeatPreflightCheck}>
               {() => checkHeartbeatAgentStatusInline(input)}
             </Task>
@@ -429,20 +442,29 @@ function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
 }
 
 function RoutineDispatchBranch({ input }: { input: RoutineDispatchInput }) {
+  const dispatchTask = (
+    <Task id="routine.dispatch" output={outputs.routineDispatch}>
+      {() => {
+        const result = dispatchRoutineInline(input);
+        return {
+          issueId: result.issueId,
+          issueIdentifier: result.issueIdentifier,
+          coalesced: result.coalesced,
+          wakeupQueued: result.wakeupQueued,
+        };
+      }}
+    </Task>
+  );
+  const coalesceIfActive = routineDispatchConcurrencyPolicy(input) === "coalesce_if_active";
+
   return (
     <TryCatchFinally
       try={
-        <Task id="routine.dispatch" output={outputs.routineDispatch}>
-          {() => {
-            const result = dispatchRoutineInline(input);
-            return {
-              issueId: result.issueId,
-              issueIdentifier: result.issueIdentifier,
-              coalesced: result.coalesced,
-              wakeupQueued: result.wakeupQueued,
-            };
-          }}
-        </Task>
+        coalesceIfActive ? (
+          <MergeQueue id="routine.dispatch.coalesce" maxConcurrency={1}>
+            {dispatchTask}
+          </MergeQueue>
+        ) : dispatchTask
       }
       catch={() => (
         <Task id="routine.dispatch-error" output={outputs.routineDispatch}>
@@ -479,6 +501,8 @@ function RoutineSchedulerTickBranch({ ctx }: { ctx: any }) {
           })}
         </Task>
       ) : null}
+
+      <Timer id="routine.cooldown" duration="30s" />
     </Sequence>
   );
 }
@@ -566,6 +590,12 @@ function IssueExecutionPolicyBranch({ ctx, input }: { ctx: any; input: IssueExec
   const approvalDecision = stagePrepared && approvalNodeId
     ? ctx.outputMaybe(outputs.approvalDecision, { nodeId: approvalNodeId })
     : undefined;
+  const policyProgress = executionPolicyProgress(input.companyId, input.issueId);
+  const shouldContinueLongPolicy = Boolean(
+    policyProgress.stageCount > 10 &&
+      policyProgress.remainingStageCount > 1 &&
+      (reviewDecision?.outcome === "approved" || approvalDecision?.approved === true),
+  );
 
   return (
     <Sequence>
@@ -682,6 +712,19 @@ function IssueExecutionPolicyBranch({ ctx, input }: { ctx: any; input: IssueExec
             };
           }}
         </Task>
+      ) : null}
+
+      {shouldContinueLongPolicy ? (
+        <ContinueAsNew
+          state={{
+            route: "issue.executionPolicy",
+            companyId: input.companyId,
+            issueId: input.issueId,
+            stageCount: policyProgress.stageCount,
+            completedStageCount: policyProgress.completedStageCount + 1,
+            lastStageId: stage?.stageId ?? null,
+          }}
+        />
       ) : null}
     </Sequence>
   );
@@ -946,6 +989,10 @@ function deleteRowsCreatedAfterBaseline(table: string, companyId: string, keepId
   getSqlite()
     .prepare(`DELETE FROM ${table} WHERE company_id = ? AND id NOT IN (${placeholders})`)
     .run(companyId, ...keepIds);
+}
+
+export function normalizePaperclipWorkflowRoute(input: unknown, auth?: { triggeredBy?: string } | null): RouteOutput {
+  return classifyTrigger(input, auth);
 }
 
 function classifyTrigger(input: unknown, auth?: { triggeredBy?: string } | null): RouteOutput {
@@ -2422,6 +2469,21 @@ function currentExecutionPolicyStageSnapshot(companyId: string, id: string): Sta
   const current = getExecutionPolicyInline(companyId, id);
   if (!current) return null;
   return snapshotFromState(current.executionPolicy, current.executionState);
+}
+
+function executionPolicyProgress(companyId: string, id: string) {
+  const current = getExecutionPolicyInline(companyId, id);
+  const stages = current?.executionPolicy?.stages ?? [];
+  const completed = new Set(
+    current?.executionState?.completedStageIds ??
+      current?.executionState?.completedStages ??
+      [],
+  );
+  return {
+    stageCount: stages.length,
+    completedStageCount: completed.size,
+    remainingStageCount: stages.filter((stage) => !completed.has(stage.id)).length,
+  };
 }
 
 function executionPolicyStageAgent(

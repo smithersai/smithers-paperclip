@@ -1,0 +1,12 @@
+services:
+  paperclip-smithers:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - ./data:/data
+    ports:
+      - "3100:3100"
+      - "3101:3101"
+    environment:
+      DEPLOYMENT_MODE: local_trusted

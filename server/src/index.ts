@@ -32,7 +32,17 @@ import {
 import { attachGatewayLiveEventBridge } from "./events/compatibility-translator.js";
 import { serveProductMcpServer } from "./mcp/server.js";
 
-async function main() {
+export type RunningServer = {
+  config: ReturnType<typeof resolveConfig>;
+  instancePath: string;
+  dbPath: string;
+  gateway: ReturnType<typeof createWorkflowGateway>;
+  server: ReturnType<typeof Bun.serve>;
+  url: string;
+  close: () => Promise<void>;
+};
+
+export async function main(options: { registerSignalHandlers?: boolean } = {}): Promise<RunningServer | void> {
   if (process.argv.includes("--mcp")) {
     await startMcpMode();
     return;
@@ -101,17 +111,33 @@ async function main() {
 
   console.log(`[paperclip-smithers] listening on http://localhost:${server.port}`);
 
-  // Graceful shutdown
-  const shutdown = () => {
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
     console.log(`[paperclip-smithers] shutting down...`);
-    void gateway.close().finally(() => {
-      closeDatabase();
-      server.stop();
-      process.exit(0);
-    });
+    await gateway.close();
+    closeDatabase();
+    server.stop(true);
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+
+  if (options.registerSignalHandlers) {
+    const shutdown = () => {
+      void close().finally(() => process.exit(0));
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  }
+
+  return {
+    config,
+    instancePath,
+    dbPath,
+    gateway,
+    server,
+    url: `http://${config.host === "0.0.0.0" ? "127.0.0.1" : config.host}:${server.port}`,
+    close,
+  };
 }
 
 async function startMcpMode() {
@@ -171,7 +197,9 @@ function createMcpWorkflowGateway(): Gateway {
   return gateway;
 }
 
-main().catch((err) => {
-  console.error("[paperclip-smithers] fatal:", err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main({ registerSignalHandlers: true }).catch((err) => {
+    console.error("[paperclip-smithers] fatal:", err);
+    process.exit(1);
+  });
+}

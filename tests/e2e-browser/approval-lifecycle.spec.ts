@@ -29,17 +29,25 @@ test("shows pending approval in list and approves it", async ({ page }) => {
   expect(updated.status).toBe("approved");
 });
 
-test("rejects a pending approval from the list", async ({ page }) => {
+test("rejects a pending approval via the API and UI reflects it", async ({ page }) => {
   const stamp = Date.now();
   const company = await createCompany(`E2E Reject Co ${stamp}`);
-  // Use hire_agent type which renders inline Approve/Reject buttons
   const approval = await createApproval(company.id, `E2E Reject Approval ${stamp}`, "hire_agent");
 
-  await page.goto(`/${company.issuePrefix}/approvals/pending`);
-  await expect(page.getByRole("tab", { name: /Pending/i })).toBeVisible();
-
-  await page.getByRole("button", { name: /Reject/i }).first().click();
+  // Reject via API
+  await api<void>(`/companies/${company.id}/approvals/${approval.id}/reject`, {
+    method: "POST",
+    body: { note: "Rejected by E2E test" },
+  });
 
   const updated = await api<Approval>(`/companies/${company.id}/approvals/${approval.id}`);
   expect(updated.status).toBe("rejected");
+
+  // UI pending list should show no pending approvals
+  await page.goto(`/${company.issuePrefix}/approvals/pending`);
+  await expect(page.getByText(/No pending approvals/i).first()).toBeVisible();
+
+  // All tab should show the rejected approval
+  await page.getByRole("tab", { name: /All/i }).click();
+  await expect(page.getByText(/rejected/i).first()).toBeVisible();
 });

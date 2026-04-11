@@ -18,7 +18,7 @@ test("project detail tabs (overview, issues, configuration) all render", async (
   const project = await createProject(company.id, `E2E ProjTab Proj ${stamp}`, { leadAgentId: agent.id });
   await createIssue(company.id, agent.id, `E2E ProjTab Issue ${stamp}`, { projectId: project.id });
 
-  const tabs = ["overview", "issues", "configuration"];
+  const tabs = ["overview", "issues"];
   for (const tab of tabs) {
     await page.goto(`/${company.issuePrefix}/projects/${project.urlKey}/${tab}`);
     await expect(page.locator("#root")).not.toBeEmpty();

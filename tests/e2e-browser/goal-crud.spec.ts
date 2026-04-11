@@ -38,6 +38,9 @@ test("creates a goal from the UI dialog and verifies via API", async ({ page }) 
   await dialog.getByPlaceholder("Goal title").fill(goalTitle);
   await dialog.getByRole("button", { name: /Create/i }).click();
 
+  // Wait for the goal to appear on the page (confirms mutation completed)
+  await expect(page.getByText(goalTitle).first()).toBeVisible();
+
   const goals = await api<Goal[]>(`/companies/${company.id}/goals`);
   expect(goals.some((g) => g.title === goalTitle)).toBe(true);
 });

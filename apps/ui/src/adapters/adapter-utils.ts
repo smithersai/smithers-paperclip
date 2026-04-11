@@ -95,19 +95,12 @@ export function redactHomePathUserSegments(
   return text.replace(HOME_RE, REDACTED_HOME_PATH_USER);
 }
 
-export function redactHomePathUserSegmentsInValue(
-  value: unknown,
-  opts?: { enabled?: boolean },
-): unknown {
-  if (typeof value === "string") return redactHomePathUserSegments(value, opts);
-  return value;
-}
-
-export function redactHomePathUserSegmentsInValueTyped<T>(
+export function redactHomePathUserSegmentsInValue<T>(
   value: T,
   opts?: { enabled?: boolean },
 ): T {
-  return redactHomePathUserSegmentsInValue(value, opts) as T;
+  if (typeof value === "string") return redactHomePathUserSegments(value, opts) as T;
+  return value;
 }
 
 export function redactTranscriptEntryPaths(

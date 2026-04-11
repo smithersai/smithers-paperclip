@@ -123,6 +123,30 @@ type TranscriptBlock =
       }>;
     };
 
+type DiffChangeType = Extract<TranscriptBlock, { type: "diff_group" }>["hunks"][number]["changeType"];
+
+function getEntryText(entry: TranscriptEntry): string {
+  return typeof entry.text === "string" ? entry.text : "";
+}
+
+function getFiniteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function toDiffChangeType(value: unknown): DiffChangeType {
+  switch (value) {
+    case "add":
+    case "remove":
+    case "context":
+    case "hunk":
+    case "file_header":
+    case "truncation":
+      return value;
+    default:
+      return "context";
+  }
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   return value as Record<string, unknown>;
@@ -413,9 +437,10 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     const previous = blocks[blocks.length - 1];
 
     if (entry.kind === "assistant" || entry.kind === "user") {
+      const messageText = getEntryText(entry);
       const isStreaming = streaming && entry.kind === "assistant" && entry.delta === true;
       if (previous?.type === "message" && previous.role === entry.kind) {
-        previous.text += previous.text.endsWith("\n") || entry.text.startsWith("\n") ? entry.text : `\n${entry.text}`;
+        previous.text += previous.text.endsWith("\n") || messageText.startsWith("\n") ? messageText : `\n${messageText}`;
         previous.ts = entry.ts;
         previous.streaming = previous.streaming || isStreaming;
       } else {
@@ -423,7 +448,7 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
           type: "message",
           role: entry.kind,
           ts: entry.ts,
-          text: entry.text,
+          text: messageText,
           streaming: isStreaming,
         });
       }
@@ -431,16 +456,17 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
 
     if (entry.kind === "thinking") {
+      const thinkingText = getEntryText(entry);
       const isStreaming = streaming && entry.delta === true;
       if (previous?.type === "thinking") {
-        previous.text += previous.text.endsWith("\n") || entry.text.startsWith("\n") ? entry.text : `\n${entry.text}`;
+        previous.text += previous.text.endsWith("\n") || thinkingText.startsWith("\n") ? thinkingText : `\n${thinkingText}`;
         previous.ts = entry.ts;
         previous.streaming = previous.streaming || isStreaming;
       } else {
         blocks.push({
           type: "thinking",
           ts: entry.ts,
-          text: entry.text,
+          text: thinkingText,
           streaming: isStreaming,
         });
       }
@@ -464,8 +490,9 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
 
     if (entry.kind === "tool_result") {
+      const toolUseId = typeof entry.toolUseId === "string" ? entry.toolUseId : undefined;
       const matched =
-        pendingToolBlocks.get(entry.toolUseId)
+        (toolUseId ? pendingToolBlocks.get(toolUseId) : undefined)
         ?? [...blocks].reverse().find((block): block is Extract<TranscriptBlock, { type: "tool" }> => block.type === "tool" && block.status === "running");
 
       if (matched) {
@@ -473,7 +500,9 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
         matched.isError = entry.isError;
         matched.status = entry.isError ? "error" : "completed";
         matched.endTs = entry.ts;
-        pendingToolBlocks.delete(entry.toolUseId);
+        if (toolUseId) {
+          pendingToolBlocks.delete(toolUseId);
+        }
       } else {
         blocks.push({
           type: "tool",
@@ -502,45 +531,52 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
     }
 
     if (entry.kind === "result") {
+      const resultText = getEntryText(entry);
+      const resultErrors = Array.isArray(entry.errors) ? entry.errors : [];
+      const inputTokens = getFiniteNumber(entry.inputTokens);
+      const outputTokens = getFiniteNumber(entry.outputTokens);
+      const costUsd = getFiniteNumber(entry.costUsd);
       blocks.push({
         type: "event",
         ts: entry.ts,
         label: "result",
         tone: entry.isError ? "error" : "info",
-        text: entry.text.trim() || entry.errors[0] || (entry.isError ? "Run failed" : "Completed"),
+        text: resultText.trim() || resultErrors[0] || (entry.isError ? "Run failed" : "Completed"),
         detail:
-          !entry.isError && entry.text.trim().length > 0
-            ? `${formatTokens(entry.inputTokens)} / ${formatTokens(entry.outputTokens)} / $${entry.costUsd.toFixed(6)}`
+          !entry.isError && resultText.trim().length > 0
+            ? `${formatTokens(inputTokens)} / ${formatTokens(outputTokens)} / $${costUsd.toFixed(6)}`
             : undefined,
       });
       continue;
     }
 
     if (entry.kind === "stderr") {
-      if (shouldHideNiceModeStderr(entry.text)) {
+      const stderrText = getEntryText(entry);
+      if (shouldHideNiceModeStderr(stderrText)) {
         continue;
       }
       // Batch consecutive stderr entries into a single group
       const prev = blocks[blocks.length - 1];
       if (prev && prev.type === "stderr_group") {
-        prev.lines.push({ ts: entry.ts, text: entry.text });
+        prev.lines.push({ ts: entry.ts, text: stderrText });
         prev.endTs = entry.ts;
       } else {
         blocks.push({
           type: "stderr_group",
           ts: entry.ts,
           endTs: entry.ts,
-          lines: [{ ts: entry.ts, text: entry.text }],
+          lines: [{ ts: entry.ts, text: stderrText }],
         });
       }
       continue;
     }
 
     if (entry.kind === "system") {
-      if (compactWhitespace(entry.text).toLowerCase() === "turn started") {
+      const systemText = getEntryText(entry);
+      if (compactWhitespace(systemText).toLowerCase() === "turn started") {
         continue;
       }
-      const activity = parseSystemActivity(entry.text);
+      const activity = parseSystemActivity(systemText);
       if (activity) {
         const existing = activity.activityId ? pendingActivityBlocks.get(activity.activityId) : undefined;
         if (existing) {
@@ -567,14 +603,14 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
       // Batch consecutive system events into a single collapsible group
       const prev = blocks[blocks.length - 1];
       if (prev && prev.type === "system_group") {
-        prev.lines.push({ ts: entry.ts, text: entry.text });
+        prev.lines.push({ ts: entry.ts, text: systemText });
         prev.endTs = entry.ts;
       } else {
         blocks.push({
           type: "system_group",
           ts: entry.ts,
           endTs: entry.ts,
-          lines: [{ ts: entry.ts, text: entry.text }],
+          lines: [{ ts: entry.ts, text: systemText }],
         });
       }
       continue;
@@ -585,42 +621,46 @@ export function normalizeTranscript(entries: TranscriptEntry[], streaming: boole
         block.type === "tool" && block.status === "running" && isCommandTool(block.name, block.input),
     );
     if (activeCommandBlock) {
+      const stdoutText = getEntryText(entry);
       activeCommandBlock.result = activeCommandBlock.result
-        ? `${activeCommandBlock.result}${activeCommandBlock.result.endsWith("\n") || entry.text.startsWith("\n") ? entry.text : `\n${entry.text}`}`
-        : entry.text;
+        ? `${activeCommandBlock.result}${activeCommandBlock.result.endsWith("\n") || stdoutText.startsWith("\n") ? stdoutText : `\n${stdoutText}`}`
+        : stdoutText;
       continue;
     }
 
     // ── Diff entries — accumulate into diff_group blocks ──────────
     if (entry.kind === "diff") {
+      const changeType = toDiffChangeType(entry.changeType);
+      const diffText = getEntryText(entry);
       const prev = blocks[blocks.length - 1];
       if (prev && prev.type === "diff_group") {
-        if (entry.changeType === "file_header") {
+        if (changeType === "file_header") {
           // New file in the same diff block — update filePath
-          prev.filePath = entry.text;
+          prev.filePath = diffText;
         }
-        prev.hunks.push({ changeType: entry.changeType, text: entry.text });
+        prev.hunks.push({ changeType, text: diffText });
         prev.endTs = entry.ts;
       } else {
         blocks.push({
           type: "diff_group",
           ts: entry.ts,
           endTs: entry.ts,
-          filePath: entry.changeType === "file_header" ? entry.text : undefined,
-          hunks: [{ changeType: entry.changeType, text: entry.text }],
+          filePath: changeType === "file_header" ? diffText : undefined,
+          hunks: [{ changeType, text: diffText }],
         });
       }
       continue;
     }
 
+    const stdoutText = getEntryText(entry);
     if (previous?.type === "stdout") {
-      previous.text += previous.text.endsWith("\n") || entry.text.startsWith("\n") ? entry.text : `\n${entry.text}`;
+      previous.text += previous.text.endsWith("\n") || stdoutText.startsWith("\n") ? stdoutText : `\n${stdoutText}`;
       previous.ts = entry.ts;
     } else {
       blocks.push({
         type: "stdout",
         ts: entry.ts,
-        text: entry.text,
+        text: stdoutText,
       });
     }
   }

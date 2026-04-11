@@ -4,6 +4,7 @@ export const companySkillSourceTypeSchema = z.enum(["local_path", "github", "url
 export const companySkillTrustLevelSchema = z.enum(["markdown_only", "assets", "scripts_executables"]);
 export const companySkillCompatibilitySchema = z.enum(["compatible", "unknown", "invalid"]);
 export const companySkillSourceBadgeSchema = z.enum(["paperclip", "github", "local", "url", "catalog", "skills_sh"]);
+export const companySkillEndpointMethodSchema = z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
 export const companySkillFileInventoryEntrySchema = z.object({
   path: z.string().min(1),
@@ -25,6 +26,13 @@ export const companySkillSchema = z.object({
   compatibility: companySkillCompatibilitySchema,
   fileInventory: z.array(companySkillFileInventoryEntrySchema).default([]),
   metadata: z.record(z.unknown()).nullable(),
+  schema: z.record(z.unknown()).default({}),
+  endpointUrl: z.string().url().nullable().optional(),
+  endpointMethod: companySkillEndpointMethodSchema.default("POST"),
+  version: z.string().nullable().optional(),
+  active: z.boolean().default(true),
+  invocationCount: z.number().int().nonnegative().default(0),
+  lastInvokedAt: z.coerce.date().nullable().optional(),
   createdAt: z.coerce.date(),
   updatedAt: z.coerce.date(),
 });
@@ -112,6 +120,11 @@ export const companySkillCreateSchema = z.object({
   slug: z.string().min(1).nullable().optional(),
   description: z.string().nullable().optional(),
   markdown: z.string().nullable().optional(),
+  schema: z.record(z.unknown()).nullable().optional(),
+  endpointUrl: z.string().url().nullable().optional(),
+  endpointMethod: companySkillEndpointMethodSchema.optional(),
+  version: z.string().nullable().optional(),
+  active: z.boolean().optional(),
 });
 
 export const companySkillFileDetailSchema = z.object({

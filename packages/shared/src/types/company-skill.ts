@@ -26,6 +26,13 @@ export interface CompanySkill {
   compatibility: CompanySkillCompatibility;
   fileInventory: CompanySkillFileInventoryEntry[];
   metadata: Record<string, unknown> | null;
+  schema?: Record<string, unknown>;
+  endpointUrl?: string | null;
+  endpointMethod?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  version?: string | null;
+  active?: boolean;
+  invocationCount?: number;
+  lastInvokedAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -134,6 +141,11 @@ export interface CompanySkillCreateRequest {
   slug?: string | null;
   description?: string | null;
   markdown?: string | null;
+  schema?: Record<string, unknown> | null;
+  endpointUrl?: string | null;
+  endpointMethod?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  version?: string | null;
+  active?: boolean;
 }
 
 export interface CompanySkillFileDetail {

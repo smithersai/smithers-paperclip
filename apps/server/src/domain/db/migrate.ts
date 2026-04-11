@@ -401,6 +401,17 @@ function getCreateTableStatements(): string[] {
       UNIQUE(issue_id, user_id)
     )`,
 
+    `CREATE TABLE IF NOT EXISTS inbox_dismissals (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL,
+      item_key TEXT NOT NULL,
+      dismissed_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      created_at INTEGER DEFAULT (unixepoch()),
+      updated_at INTEGER DEFAULT (unixepoch()),
+      UNIQUE(user_id, item_key)
+    )`,
+
     `CREATE TABLE IF NOT EXISTS documents (
       id TEXT PRIMARY KEY,
       company_id TEXT NOT NULL,

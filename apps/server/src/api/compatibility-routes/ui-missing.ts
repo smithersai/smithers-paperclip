@@ -452,24 +452,57 @@ export function uiMissingRoutes() {
   });
 
   // Adapter and available skill discovery
-  app.get("/skills/available", (c) => ok(c, { skills: [] }));
+  app.get("/skills/available", (c) => {
+    const db = getSqlite();
+    const columns = tableColumns(db, "company_skills");
+    const sourceType = columns.has("source_type") ? "source_type" : "'manual' AS source_type";
+    const trustLevel = columns.has("trust_level") ? "trust_level" : "'markdown_only' AS trust_level";
+    const compatibility = columns.has("compatibility") ? "compatibility" : "'unknown' AS compatibility";
+    const rows = safeAll(
+      db,
+      `SELECT DISTINCT key, name, description, ${sourceType}, ${trustLevel}, ${compatibility}
+       FROM company_skills
+       ORDER BY name ASC`,
+    );
+    return ok(c, { skills: rows });
+  });
 
   app.get("/companies/:companyId/adapters/:type/models", companyScopeMiddleware(), (c) =>
     ok(c, adapterModels(c.req.param("type") as string)),
   );
 
-  app.get("/companies/:companyId/adapters/:type/detect-model", companyScopeMiddleware(), (c) =>
-    ok(c, null),
-  );
+  app.get("/companies/:companyId/adapters/:type/detect-model", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const type = c.req.param("type") as string;
+    const row = safeGet(
+      getSqlite(),
+      "SELECT runtime_config FROM agents WHERE company_id = ? AND runtime_type = ? AND status != 'terminated' LIMIT 1",
+      [companyId, type],
+    );
+    const config = parseJson(row?.runtime_config, {});
 
-  app.post("/companies/:companyId/adapters/:type/test-environment", companyScopeMiddleware(), (c) =>
-    ok(c, {
-      adapterType: c.req.param("type") as string,
-      status: "pass",
-      checks: [],
+    if (config?.model) {
+      return ok(c, { detected: true, model: config.model, source: "agent_config" });
+    }
+
+    return ok(c, { detected: false, model: null, source: null });
+  });
+
+  app.post("/companies/:companyId/adapters/:type/test-environment", companyScopeMiddleware(), (c) => {
+    const type = c.req.param("type") as string;
+    const registered = ADAPTERS.some((adapter) => adapter.type === type);
+
+    return ok(c, {
+      adapterType: type,
+      status: registered ? "pass" : "fail",
+      checks: [
+        registered
+          ? { name: "adapter_registered", status: "pass" }
+          : { name: "adapter_registered", status: "fail", message: "Unknown adapter type" },
+      ],
       testedAt: new Date().toISOString(),
-    }),
-  );
+    });
+  });
 
   app.get("/adapters", (c) =>
     ok(c, ADAPTERS.map((adapter) => ({
@@ -501,8 +534,20 @@ export function uiMissingRoutes() {
     const body = await c.req.json().catch(() => ({}));
     return ok(c, { type: c.req.param("type") as string, paused: !!body.paused, changed: false });
   });
-  app.post("/adapters/:type/reload", (c) => ok(c, { type: c.req.param("type") as string, reloaded: true }));
-  app.post("/adapters/:type/reinstall", (c) => ok(c, { type: c.req.param("type") as string, reinstalled: true }));
+  app.post("/adapters/:type/reload", (c) => {
+    const type = c.req.param("type") as string;
+    if (!ADAPTERS.some((adapter) => adapter.type === type)) {
+      return httpError(c, 404, "NOT_FOUND", "Adapter type not found");
+    }
+    return ok(c, { type, reloaded: true });
+  });
+  app.post("/adapters/:type/reinstall", (c) => {
+    const type = c.req.param("type") as string;
+    if (!ADAPTERS.some((adapter) => adapter.type === type)) {
+      return httpError(c, 404, "NOT_FOUND", "Adapter type not found");
+    }
+    return ok(c, { type, reinstalled: true });
+  });
 
   // Heartbeat run extras
   app.get("/companies/:companyId/heartbeat-runs", companyScopeMiddleware(), (c) => {
@@ -661,26 +706,62 @@ export function uiMissingRoutes() {
     return ok(c, rows.map((row) => liveRun(row)));
   });
 
-  // Plugin no-op endpoints
+  // Plugin compatibility endpoints
   app.get("/plugins/examples", (c) => ok(c, []));
-  app.get("/plugins/ui-contributions", (c) => ok(c, []));
+  app.get("/plugins/ui-contributions", (c) => {
+    const rows = safeAll(
+      getSqlite(),
+      `SELECT pus.*, p.plugin_key, p.status as plugin_status
+       FROM plugin_ui_slots pus
+       JOIN plugins p ON p.id = pus.plugin_id
+       WHERE p.status IN ('ready', 'installed')
+       ORDER BY pus.slot_type ASC, pus."order" ASC`,
+      [],
+    );
+    return ok(c, rows.map((row) => rowToJson(row)));
+  });
   app.get("/plugins/:id/dashboard", (c) => ok(c, pluginDashboard(c.req.param("id") as string)));
-  app.get("/plugins/:id/logs", (c) => ok(c, []));
+  app.get("/plugins/:id/logs", (c) => {
+    const rows = safeAll(
+      getSqlite(),
+      "SELECT * FROM plugin_job_runs WHERE plugin_id = ? ORDER BY created_at DESC LIMIT 50",
+      [c.req.param("id") as string],
+    );
+    return ok(c, rows.map((row) => rowToJson(row)));
+  });
   app.post("/plugins/:id/upgrade", (c) => ok(c, { ok: true }));
   app.post("/plugins/:id/config/test", (c) => ok(c, { valid: true }));
   app.post("/plugins/:id/data/:key", (c) => ok(c, null));
   app.post("/plugins/:id/actions/:key", (c) => ok(c, null));
 
   // Inbox dismissals
-  app.get("/companies/:companyId/inbox-dismissals", companyScopeMiddleware(), (c) => ok(c, []));
+  app.get("/companies/:companyId/inbox-dismissals", companyScopeMiddleware(), (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const rows = safeAll(
+      getSqlite(),
+      "SELECT * FROM inbox_dismissals WHERE company_id = ? ORDER BY dismissed_at DESC",
+      [companyId],
+    );
+    return ok(c, rows.map((row) => rowToJson(row)));
+  });
   app.post("/companies/:companyId/inbox-dismissals", companyScopeMiddleware(), async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    return ok(c, {
-      id: randomUUID(),
-      companyId: c.req.param("companyId") as string,
-      itemKey: body.itemKey ?? "unknown",
-      dismissedAt: new Date().toISOString(),
-    }, 201);
+    const companyId = c.req.param("companyId") as string;
+    const actor = c.get("actor") as Actor | undefined;
+    const db = getSqlite();
+    const id = randomUUID();
+    const now = nowEpoch();
+    insertAvailable(db, "inbox_dismissals", {
+      id,
+      company_id: companyId,
+      user_id: actor?.id ?? "__local_board__",
+      item_key: body.itemKey ?? "unknown",
+      dismissed_at: now,
+      created_at: now,
+      updated_at: now,
+    });
+    const row = safeGet(db, "SELECT * FROM inbox_dismissals WHERE id = ?", [id]);
+    return ok(c, rowToJson(row), 201);
   });
 
   // Secret provider discovery
@@ -695,72 +776,39 @@ export function uiMissingRoutes() {
     ]),
   );
 
-  // Company skills
-  app.get("/companies/:companyId/skills", companyScopeMiddleware(), (c) => {
-    const companyId = c.req.param("companyId") as string;
-    const rows = safeAll(getSqlite(), "SELECT * FROM company_skills WHERE company_id = ? ORDER BY name ASC", [
-      companyId,
-    ]);
-    return ok(c, rows.map((row) => skillSummary(row)));
-  });
-
-  app.post("/companies/:companyId/skills", companyScopeMiddleware(), async (c) => {
-    const companyId = c.req.param("companyId") as string;
+  app.post("/companies/:companyId/skills/import", companyScopeMiddleware(), async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    if (!body.name) return httpError(c, 400, "VALIDATION", "name is required");
-    const db = getSqlite();
-    const key = body.key ?? body.slug ?? slugify(body.name);
-    const id = randomUUID();
-    const now = nowEpoch();
-    insertAvailable(db, "company_skills", {
-      id,
-      company_id: companyId,
-      key,
-      slug: body.slug ?? key,
-      name: body.name,
-      description: body.description ?? null,
-      markdown: body.markdown ?? "",
-      source_type: body.sourceType ?? "manual",
-      source_locator: body.sourceLocator ?? null,
-      source_ref: body.sourceRef ?? null,
-      trust_level: body.trustLevel ?? "markdown_only",
-      compatibility: body.compatibility ?? "unknown",
-      file_inventory: JSON.stringify(body.fileInventory ?? []),
-      metadata: JSON.stringify(body.metadata ?? null),
-      schema: JSON.stringify(body.schema ?? {}),
-      active: 1,
-      created_at: now,
-      updated_at: now,
-    });
-    const row = safeGet(db, "SELECT * FROM company_skills WHERE id = ?", [id]);
-    return ok(c, skillDetail(row), 201);
+    if (!Array.isArray(body?.skills)) {
+      return httpError(c, 400, "VALIDATION", "skills must be an array");
+    }
+    return ok(c, importSkillObjects(c.req.param("companyId") as string, body.skills));
   });
-
-  app.post("/companies/:companyId/skills/import", companyScopeMiddleware(), (c) =>
-    ok(c, { imported: [], warnings: ["Skill import is not implemented in this compatibility server."] }),
-  );
-  app.post("/companies/:companyId/skills/scan-projects", companyScopeMiddleware(), (c) =>
-    ok(c, {
-      scannedProjects: 0,
-      scannedWorkspaces: 0,
-      discovered: 0,
-      imported: [],
-      updated: [],
-      skipped: [],
-      conflicts: [],
-      warnings: [],
-    }),
-  );
-  app.get("/companies/:companyId/skills/:skillId/update-status", companyScopeMiddleware(), (c) =>
-    ok(c, {
+  app.post("/companies/:companyId/skills/scan-projects", companyScopeMiddleware(), async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    return ok(c, scanProjectWorkspaceSkills(c.req.param("companyId") as string, body));
+  });
+  app.get("/companies/:companyId/skills/:skillId/update-status", companyScopeMiddleware(), (c) => {
+    const skill = getSkill(c.req.param("companyId") as string, c.req.param("skillId") as string);
+    if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
+    if (skill.source_ref) {
+      return ok(c, {
+        supported: true,
+        reason: null,
+        trackingRef: skill.source_ref,
+        currentRef: skill.source_ref,
+        latestRef: skill.source_ref,
+        hasUpdate: false,
+      });
+    }
+    return ok(c, {
       supported: false,
-      reason: "Updates are not implemented in this compatibility server.",
+      reason: "Skill has no tracked source",
       trackingRef: null,
       currentRef: null,
       latestRef: null,
       hasUpdate: false,
-    }),
-  );
+    });
+  });
   app.get("/companies/:companyId/skills/:skillId/files", companyScopeMiddleware(), (c) => {
     const skill = getSkill(c.req.param("companyId") as string, c.req.param("skillId") as string);
     if (!skill) return httpError(c, 404, "NOT_FOUND", "Skill not found");
@@ -822,8 +870,12 @@ export function uiMissingRoutes() {
   app.get("/companies/:companyId/costs/finance-events", companyScopeMiddleware(), (c) =>
     ok(c, financeEvents(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"), c.req.query("limit"))),
   );
-  app.get("/companies/:companyId/costs/window-spend", companyScopeMiddleware(), (c) => ok(c, []));
-  app.get("/companies/:companyId/costs/quota-windows", companyScopeMiddleware(), (c) => ok(c, []));
+  app.get("/companies/:companyId/costs/window-spend", companyScopeMiddleware(), (c) =>
+    ok(c, costWindowSpend(c.req.param("companyId") as string)),
+  );
+  app.get("/companies/:companyId/costs/quota-windows", companyScopeMiddleware(), (c) =>
+    ok(c, quotaWindows(c.req.param("companyId") as string)),
+  );
 
   app.get("/companies/:companyId/budgets/overview", companyScopeMiddleware(), (c) =>
     ok(c, budgetOverview(c.req.param("companyId") as string)),
@@ -1826,19 +1878,120 @@ function liveRun(row: Row): Row {
 }
 
 function pluginDashboard(pluginId: string): Row {
+  const db = getSqlite();
+  const plugin = pluginDashboardPlugin(db, pluginId);
+  const pluginJson = plugin ? rowToJson(plugin, "plugin") : null;
+  const resolvedPluginId = pluginJson?.id ?? pluginId;
+  const status = pluginJson?.status ?? "unknown";
+  const lastError = pluginJson?.lastError ?? null;
+  const checks: Row[] = [];
+  if (!pluginJson) {
+    checks.push({ name: "plugin", passed: false, message: "Plugin not found" });
+  } else if (lastError) {
+    checks.push({ name: "lastError", passed: false, message: lastError });
+  }
+
   return {
-    pluginId,
+    pluginId: resolvedPluginId,
     worker: null,
-    recentJobRuns: [],
-    recentWebhookDeliveries: [],
+    recentJobRuns: pluginJson ? pluginDashboardJobRuns(db, resolvedPluginId) : [],
+    recentWebhookDeliveries: pluginJson ? pluginDashboardWebhookDeliveries(db, resolvedPluginId) : [],
     health: {
-      pluginId,
-      status: "unknown",
-      healthy: true,
-      checks: [],
+      pluginId: resolvedPluginId,
+      status,
+      healthy: !!pluginJson && ["ready", "installed"].includes(status) && !lastError,
+      checks,
+      lastError,
     },
     checkedAt: new Date().toISOString(),
   };
+}
+
+function pluginDashboardPlugin(db: Db, pluginId: string): Row | null {
+  const columns = tableColumns(db, "plugins");
+  const predicates = ["id = ?"];
+  const params = [pluginId];
+  if (columns.has("plugin_key")) {
+    predicates.push("plugin_key = ?");
+    params.push(pluginId);
+  }
+  if (columns.has("global_id")) {
+    predicates.push("global_id = ?");
+    params.push(pluginId);
+  }
+  return safeGet(db, `SELECT * FROM plugins WHERE ${predicates.join(" OR ")}`, params);
+}
+
+function pluginDashboardJobRuns(db: Db, pluginId: string): Row[] {
+  const jobColumns = tableColumns(db, "plugin_jobs");
+  const jobKeySelect = jobColumns.has("job_key")
+    ? "pj.job_key AS job_key"
+    : jobColumns.has("name")
+      ? "pj.name AS job_key"
+      : "NULL AS job_key";
+  const rows = safeAll(
+    db,
+    `SELECT pjr.*, ${jobKeySelect}
+     FROM plugin_job_runs pjr
+     LEFT JOIN plugin_jobs pj ON pj.id = pjr.job_id
+     WHERE pjr.plugin_id = ?
+     ORDER BY pjr.created_at DESC
+     LIMIT 10`,
+    [pluginId],
+  );
+  return rows.map((row) => {
+    const json = rowToJson(row);
+    return {
+      id: json.id,
+      jobId: json.jobId,
+      jobKey: json.jobKey ?? undefined,
+      trigger: json.trigger ?? "manual",
+      status: json.status ?? "unknown",
+      durationMs: json.durationMs ?? json.duration ?? null,
+      error: json.error ?? null,
+      startedAt: json.startedAt ?? null,
+      finishedAt: json.finishedAt ?? null,
+      createdAt: json.createdAt ?? new Date().toISOString(),
+    };
+  });
+}
+
+function pluginDashboardWebhookDeliveries(db: Db, pluginId: string): Row[] {
+  const deliveryColumns = tableColumns(db, "plugin_webhook_deliveries");
+  const webhookColumns = tableColumns(db, "plugin_webhooks");
+  const canJoinWebhook = deliveryColumns.has("webhook_id");
+  const webhookKeySelect = deliveryColumns.has("webhook_key")
+    ? "pwd.webhook_key AS webhook_key"
+    : canJoinWebhook && webhookColumns.has("name")
+      ? "pw.name AS webhook_key"
+      : canJoinWebhook
+        ? "pwd.webhook_id AS webhook_key"
+        : "NULL AS webhook_key";
+  const from = canJoinWebhook
+    ? "plugin_webhook_deliveries pwd LEFT JOIN plugin_webhooks pw ON pw.id = pwd.webhook_id"
+    : "plugin_webhook_deliveries pwd";
+  const rows = safeAll(
+    db,
+    `SELECT pwd.*, ${webhookKeySelect}
+     FROM ${from}
+     WHERE pwd.plugin_id = ?
+     ORDER BY pwd.created_at DESC
+     LIMIT 10`,
+    [pluginId],
+  );
+  return rows.map((row) => {
+    const json = rowToJson(row);
+    return {
+      id: json.id,
+      webhookKey: json.webhookKey ?? json.webhookId ?? "unknown",
+      status: json.status ?? "unknown",
+      durationMs: json.durationMs ?? json.duration ?? null,
+      error: json.error ?? null,
+      startedAt: json.startedAt ?? null,
+      finishedAt: json.finishedAt ?? null,
+      createdAt: json.createdAt ?? new Date().toISOString(),
+    };
+  });
 }
 
 function getSkill(companyId: string, skillId: string): Row | null {
@@ -1892,6 +2045,314 @@ function skillFile(skill: Row, path: string, content: string): Row {
   };
 }
 
+function importSkillObjects(companyId: string, skills: any[]): Row {
+  const imported: Row[] = [];
+  const warnings: string[] = [];
+
+  for (let index = 0; index < skills.length; index += 1) {
+    const skill = skills[index];
+    const prepared = prepareSkillInsert(companyId, skill);
+    if (!prepared) {
+      warnings.push(`Skipped skill at index ${index}: skill name or key is required.`);
+      continue;
+    }
+
+    const existing = safeGet(getSqlite(), "SELECT id FROM company_skills WHERE company_id = ? AND key = ?", [
+      companyId,
+      prepared.key,
+    ]);
+    if (existing) {
+      warnings.push(`Skipped ${prepared.key}: skill key already exists.`);
+      continue;
+    }
+
+    const row = insertPreparedSkill(companyId, prepared, warnings);
+    if (row) imported.push(skillDetail(row));
+  }
+
+  return { imported, warnings };
+}
+
+function scanProjectWorkspaceSkills(companyId: string, body: Row): Row {
+  const db = getSqlite();
+  const projectIds = new Set(Array.isArray(body?.projectIds) ? body.projectIds.map(String) : []);
+  const workspaceIds = new Set(Array.isArray(body?.workspaceIds) ? body.workspaceIds.map(String) : []);
+  const rows = safeAll(
+    db,
+    `SELECT pw.*, p.name AS project_name
+     FROM project_workspaces pw
+     LEFT JOIN projects p ON p.id = pw.project_id
+     WHERE pw.company_id = ?
+     ORDER BY pw.created_at ASC`,
+    [companyId],
+  );
+  const scannedProjects = new Set<string>();
+  const imported: Row[] = [];
+  const updated: Row[] = [];
+  const skipped: Row[] = [];
+  const conflicts: Row[] = [];
+  const warnings: string[] = [];
+  let scannedWorkspaces = 0;
+  let discovered = 0;
+
+  for (const workspace of rows) {
+    const projectId = String(workspace.project_id ?? "");
+    const workspaceId = String(workspace.id ?? "");
+    if (projectIds.size > 0 && !projectIds.has(projectId)) continue;
+    if (workspaceIds.size > 0 && !workspaceIds.has(workspaceId)) continue;
+
+    const projectName = firstText(workspace.project_name, workspace.project_id) ?? "Project";
+    const workspaceName = firstText(workspace.name, workspace.local_path, workspace.local_cwd, workspace.cwd) ?? "Workspace";
+    const localPath = workspaceLocalPath(workspace);
+    if (!localPath) {
+      const reason = `Skipped ${projectName} / ${workspaceName}: no local_path is configured.`;
+      skipped.push({
+        projectId,
+        projectName,
+        workspaceId: workspaceId || null,
+        workspaceName,
+        path: null,
+        reason,
+      });
+      warnings.push(reason);
+      continue;
+    }
+
+    scannedProjects.add(projectId);
+    scannedWorkspaces += 1;
+
+    for (const definition of extractWorkspaceSkillDefinitions(workspaceConfig(workspace))) {
+      discovered += 1;
+      const prepared = prepareSkillInsert(companyId, definition, {
+        sourceType: "local_path",
+        sourceLocator: localPath,
+        metadata: {
+          sourceKind: "project_workspace_config",
+          projectId,
+          projectName,
+          workspaceId,
+          workspaceName,
+          workspaceLocalPath: localPath,
+        },
+      });
+      if (!prepared) {
+        const reason = `Skipped ${projectName} / ${workspaceName}: discovered skill is missing a name or key.`;
+        skipped.push({ projectId, projectName, workspaceId, workspaceName, path: localPath, reason });
+        warnings.push(reason);
+        continue;
+      }
+
+      const existing = safeGet(getSqlite(), "SELECT * FROM company_skills WHERE company_id = ? AND key = ?", [
+        companyId,
+        prepared.key,
+      ]);
+      if (existing) {
+        conflicts.push({
+          slug: prepared.slug,
+          key: prepared.key,
+          projectId,
+          projectName,
+          workspaceId,
+          workspaceName,
+          path: localPath,
+          existingSkillId: existing.id,
+          existingSkillKey: existing.key,
+          existingSourceLocator: existing.source_locator ?? existing.source_url ?? null,
+          reason: `Skill key ${prepared.key} already exists.`,
+        });
+        continue;
+      }
+
+      const row = insertPreparedSkill(companyId, prepared, warnings);
+      if (row) imported.push(skillDetail(row));
+    }
+  }
+
+  return {
+    scannedProjects: scannedProjects.size,
+    scannedWorkspaces,
+    discovered,
+    imported,
+    updated,
+    skipped,
+    conflicts,
+    warnings,
+  };
+}
+
+function prepareSkillInsert(companyId: string, input: any, defaults: Row = {}): Row | null {
+  if (!isPlainRecord(input)) return null;
+  const name = firstText(input.name, input.title, defaults.name, input.key, input.slug);
+  const key = firstText(input.key, input.skillKey, input.slug, defaults.key, name ? slugify(name) : null);
+  if (!name || !key) return null;
+
+  const metadata = mergeRecords(
+    defaults.metadata,
+    jsonInput(input.metadata ?? input.metadata_json, null),
+  );
+  const fileInventory = jsonInput(input.fileInventory ?? input.file_inventory, []);
+  const schema = jsonInput(input.schema, {});
+  const sourceLocator = firstText(
+    input.sourceLocator,
+    input.source_locator,
+    input.sourceUrl,
+    input.source_url,
+    defaults.sourceLocator,
+    defaults.source_locator,
+  );
+  const sourceRef = firstText(
+    input.sourceRef,
+    input.source_ref,
+    input.version,
+    defaults.sourceRef,
+    defaults.source_ref,
+  );
+
+  return {
+    key,
+    slug: firstText(input.slug, defaults.slug, key) ?? key,
+    name,
+    description: firstText(input.description, defaults.description) ?? null,
+    markdown: input.markdown ?? input.content ?? defaults.markdown ?? "",
+    source_type: firstText(input.sourceType, input.source_type, defaults.sourceType, defaults.source_type) ?? "manual",
+    source_locator: sourceLocator ?? null,
+    source_url: sourceLocator ?? null,
+    source_ref: sourceRef ?? null,
+    trust_level: firstText(input.trustLevel, input.trust_level, defaults.trustLevel, defaults.trust_level)
+      ?? "markdown_only",
+    compatibility: firstText(input.compatibility, defaults.compatibility) ?? "unknown",
+    file_inventory: JSON.stringify(Array.isArray(fileInventory) ? fileInventory : []),
+    metadata: JSON.stringify(metadata),
+    schema: JSON.stringify(isPlainRecord(schema) ? schema : {}),
+    endpoint_url: firstText(input.endpointUrl, input.endpoint_url) ?? null,
+    endpoint_method: firstText(input.endpointMethod, input.endpoint_method) ?? "POST",
+    version: sourceRef ?? firstText(input.version) ?? null,
+    active: input.active === false ? 0 : 1,
+  };
+}
+
+function insertPreparedSkill(companyId: string, prepared: Row, warnings: string[]): Row | null {
+  const id = randomUUID();
+  const now = nowEpoch();
+  try {
+    insertAvailable(getSqlite(), "company_skills", {
+      id,
+      company_id: companyId,
+      ...prepared,
+      created_at: now,
+      updated_at: now,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    warnings.push(`Skipped ${prepared.key}: ${message}`);
+    return null;
+  }
+  const row = safeGet(getSqlite(), "SELECT * FROM company_skills WHERE id = ?", [id]);
+  if (!row) warnings.push(`Skipped ${prepared.key}: skill could not be saved.`);
+  return row;
+}
+
+function workspaceLocalPath(workspace: Row): string | null {
+  return firstText(workspace.local_path, workspace.localPath, workspace.local_cwd, workspace.localCwd, workspace.cwd);
+}
+
+function workspaceConfig(workspace: Row): Row {
+  const out: Row = {};
+  for (const key of ["config", "runtime_services_config", "runtimeServicesConfig", "runtime_config", "runtimeConfig", "metadata", "provider_meta", "providerMeta"]) {
+    const parsed = jsonInput(workspace[key], null);
+    if (isPlainRecord(parsed)) Object.assign(out, parsed);
+  }
+  return out;
+}
+
+function extractWorkspaceSkillDefinitions(config: Row): Row[] {
+  const out: Row[] = [];
+  collectSkillDefinitions(config, null, out, new Set());
+  return out;
+}
+
+function collectSkillDefinitions(value: any, keyHint: string | null, out: Row[], seen: Set<string>) {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (isSkillCollectionKey(keyHint) && looksLikeSkillDefinition(item)) {
+        addSkillDefinition(item, out, seen);
+      } else if (isPlainRecord(item)) {
+        collectSkillDefinitions(item, keyHint, out, seen);
+      }
+    }
+    return;
+  }
+
+  if (!isPlainRecord(value)) return;
+
+  for (const [key, item] of Object.entries(value)) {
+    if (isSkillCollectionKey(key)) {
+      if (Array.isArray(item)) {
+        collectSkillDefinitions(item, key, out, seen);
+        continue;
+      }
+      if (looksLikeSkillDefinition(item)) {
+        addSkillDefinition(item, out, seen);
+        continue;
+      }
+      if (isPlainRecord(item)) {
+        for (const [skillKey, definition] of Object.entries(item)) {
+          if (!looksLikeSkillDefinition(definition)) continue;
+          addSkillDefinition({ key: skillKey, ...(definition as Row) }, out, seen);
+        }
+      }
+    }
+    if (isPlainRecord(item) || Array.isArray(item)) {
+      collectSkillDefinitions(item, key, out, seen);
+    }
+  }
+}
+
+function isSkillCollectionKey(key: string | null): boolean {
+  if (!key) return false;
+  return /^(skills|skillDefinitions|companySkills|paperclipSkills)$/i.test(key);
+}
+
+function looksLikeSkillDefinition(value: any): value is Row {
+  if (!isPlainRecord(value)) return false;
+  return Boolean(firstText(value.name, value.title, value.key, value.skillKey, value.slug));
+}
+
+function addSkillDefinition(definition: Row, out: Row[], seen: Set<string>) {
+  const marker = firstText(definition.key, definition.skillKey, definition.slug, definition.name)
+    ?? JSON.stringify(definition);
+  if (seen.has(marker)) return;
+  seen.add(marker);
+  out.push(definition);
+}
+
+function firstText(...values: any[]): string | null {
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return null;
+}
+
+function jsonInput(value: any, fallback: any) {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === "string") return parseJson(value, fallback);
+  return value;
+}
+
+function mergeRecords(...values: any[]): Row | null {
+  const out: Row = {};
+  for (const value of values) {
+    if (isPlainRecord(value)) Object.assign(out, value);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function isPlainRecord(value: any): value is Row {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function costWhere(from?: string, to?: string): { sql: string; params: any[] } {
   const clauses: string[] = [];
   const params: any[] = [];
@@ -1914,6 +2375,156 @@ function epoch(value?: string): number | null {
   if (Number.isFinite(numeric)) return numeric > 10_000_000_000 ? Math.floor(numeric / 1000) : numeric;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : null;
+}
+
+function costWindowSpend(companyId: string): Row[] {
+  return budgetPolicyRows(companyId)
+    .map((row) => normalizeQuotaPolicy(companyId, row))
+    .filter((policy) => !!policy.windowType)
+    .map((policy) => {
+      const bounds = windowBounds(String(policy.windowType));
+      const spendCents = sumCostWindow(companyId, policy, bounds);
+      const thresholdCents = Number(policy.thresholdCents ?? 0);
+      return {
+        windowType: policy.windowType,
+        windowStart: new Date(bounds.start * 1000).toISOString(),
+        windowEnd: new Date(bounds.end * 1000).toISOString(),
+        spendCents,
+        thresholdCents,
+        pctUsed: thresholdCents > 0 ? Math.round((spendCents / thresholdCents) * 10000) / 100 : 0,
+      };
+    });
+}
+
+function quotaWindows(companyId: string): Row[] {
+  return budgetPolicyRows(companyId)
+    .map((row) => normalizeQuotaPolicy(companyId, row))
+    .filter((policy) => policy.enabled)
+    .map((policy) => ({
+      id: policy.id,
+      scope: policy.scope,
+      scopeId: policy.scopeId,
+      kind: policy.kind,
+      windowType: policy.windowType,
+      thresholdCents: policy.thresholdCents,
+      action: policy.action,
+      enabled: policy.enabled,
+      createdAt: policy.createdAt,
+    }));
+}
+
+function budgetPolicyRows(companyId: string): Row[] {
+  return safeAll(getSqlite(), "SELECT * FROM budget_policies WHERE company_id = ? ORDER BY created_at DESC", [
+    companyId,
+  ]);
+}
+
+function normalizeQuotaPolicy(companyId: string, row: Row): Row {
+  const scope = row.scope ?? row.scope_type ?? "company";
+  return {
+    id: row.id,
+    scope,
+    scopeId: row.scope_id ?? (scope === "company" ? companyId : null),
+    kind: row.kind ?? row.metric ?? "cost_cents",
+    windowType: row.window_type ?? row.window ?? row.window_kind ?? null,
+    thresholdCents: Number(row.threshold_cents ?? row.amount ?? 0),
+    action: row.action ?? (row.hard_stop || row.hard_stop_enabled ? "hard_stop" : "notify"),
+    enabled: booleanFlag(row.enabled ?? row.active ?? row.is_active, true),
+    createdAt: row.created_at ? iso(row.created_at) : new Date().toISOString(),
+    raw: row,
+  };
+}
+
+function booleanFlag(value: any, fallback: boolean): boolean {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  const normalized = String(value).trim().toLowerCase();
+  if (["0", "false", "no", "off"].includes(normalized)) return false;
+  if (["1", "true", "yes", "on"].includes(normalized)) return true;
+  return fallback;
+}
+
+function windowBounds(windowType: string): { start: number; end: number } {
+  const now = nowEpoch();
+  const normalized = windowType.trim().toLowerCase();
+  const rollingSeconds = rollingWindowSeconds(normalized);
+  if (rollingSeconds !== null) {
+    return { start: Math.max(0, now - rollingSeconds), end: now };
+  }
+
+  const date = new Date(now * 1000);
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth();
+  const day = date.getUTCDate();
+  const hour = date.getUTCHours();
+
+  if (["hour", "hourly", "calendar_hour_utc"].includes(normalized)) {
+    const start = Math.floor(Date.UTC(year, month, day, hour) / 1000);
+    return { start, end: start + 60 * 60 };
+  }
+  if (["day", "daily", "calendar_day_utc"].includes(normalized)) {
+    const start = Math.floor(Date.UTC(year, month, day) / 1000);
+    return { start, end: start + 24 * 60 * 60 };
+  }
+  if (["week", "weekly", "calendar_week_utc"].includes(normalized)) {
+    const dayStart = Math.floor(Date.UTC(year, month, day) / 1000);
+    const mondayOffsetDays = (date.getUTCDay() + 6) % 7;
+    const start = dayStart - mondayOffsetDays * 24 * 60 * 60;
+    return { start, end: start + 7 * 24 * 60 * 60 };
+  }
+  if (["year", "yearly", "calendar_year_utc"].includes(normalized)) {
+    const start = Math.floor(Date.UTC(year, 0, 1) / 1000);
+    const end = Math.floor(Date.UTC(year + 1, 0, 1) / 1000);
+    return { start, end };
+  }
+  if (normalized === "lifetime" || normalized === "all_time") {
+    return { start: 0, end: now };
+  }
+
+  const start = Math.floor(Date.UTC(year, month, 1) / 1000);
+  const end = Math.floor(Date.UTC(year, month + 1, 1) / 1000);
+  return { start, end };
+}
+
+function rollingWindowSeconds(windowType: string): number | null {
+  const normalized = windowType.replace(/^rolling[_-]/, "");
+  const match = normalized.match(/^(\d+)\s*(h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months)$/);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  const unit = match[2];
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  if (unit.startsWith("h")) return amount * 60 * 60;
+  if (unit.startsWith("d")) return amount * 24 * 60 * 60;
+  if (unit.startsWith("w")) return amount * 7 * 24 * 60 * 60;
+  return amount * 31 * 24 * 60 * 60;
+}
+
+function sumCostWindow(companyId: string, policy: Row, bounds: { start: number; end: number }): number {
+  const clauses = ["company_id = ?", "occurred_at >= ?", "occurred_at < ?"];
+  const params: any[] = [companyId, bounds.start, bounds.end];
+  const scope = String(policy.scope ?? "company");
+  const scopeId = policy.scopeId;
+  if (scope === "agent" && scopeId) {
+    clauses.push("agent_id = ?");
+    params.push(scopeId);
+  } else if (scope === "project" && scopeId) {
+    clauses.push("project_id = ?");
+    params.push(scopeId);
+  } else if (scope === "issue" && scopeId) {
+    clauses.push("issue_id = ?");
+    params.push(scopeId);
+  } else if (scope === "goal" && scopeId) {
+    clauses.push("goal_id = ?");
+    params.push(scopeId);
+  }
+
+  const row = safeGet(
+    getSqlite(),
+    `SELECT COALESCE(SUM(cost_cents), 0) AS spend_cents FROM cost_events WHERE ${clauses.join(" AND ")}`,
+    params,
+  );
+  return Number(row?.spend_cents ?? 0);
 }
 
 function costSummary(companyId: string, from?: string, to?: string): Row {

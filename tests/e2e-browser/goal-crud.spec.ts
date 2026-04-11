@@ -30,12 +30,12 @@ test("creates a goal from the UI dialog and verifies via API", async ({ page }) 
   const goalTitle = `UI Goal ${stamp}`;
 
   await page.goto(`/${company.issuePrefix}/goals`);
-  await page.getByRole("button", { name: /New Goal/i }).click();
+  await page.getByRole("button", { name: /Add Goal/i }).click();
 
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
 
-  await dialog.getByPlaceholder(/title/i).first().fill(goalTitle);
+  await dialog.getByPlaceholder("Goal title").fill(goalTitle);
   await dialog.getByRole("button", { name: /Create/i }).click();
 
   const goals = await api<Goal[]>(`/companies/${company.id}/goals`);

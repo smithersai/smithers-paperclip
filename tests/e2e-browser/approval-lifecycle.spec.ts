@@ -11,20 +11,17 @@ import {
 test.beforeEach(async () => { await resetCompanies(); });
 test.afterEach(async ({ page }, testInfo) => { await attachFailureDiagnostics(page, testInfo); });
 
-test("shows pending approval in list and approves it from detail page", async ({ page }) => {
+test("shows pending approval in list and approves it", async ({ page }) => {
   const stamp = Date.now();
   const company = await createCompany(`E2E Approval Co ${stamp}`);
   const approval = await createApproval(company.id, `E2E Hire Approval ${stamp}`, "hire_agent");
 
   await page.goto(`/${company.issuePrefix}/approvals/pending`);
-  await expect(page.getByText(approval.title).first()).toBeVisible();
+  // Approval list shows the type as heading, not the custom title
+  await expect(page.getByText(/Hire Agent/i).first()).toBeVisible();
+  await expect(page.getByRole("tab", { name: /Pending/i })).toBeVisible();
 
-  // Navigate to detail
-  await page.getByRole("link", { name: new RegExp(approval.title) }).first().click();
-  await expect(page).toHaveURL(new RegExp(`/${company.issuePrefix}/approvals/${approval.id}`));
-  await expect(page.getByText(approval.title).first()).toBeVisible();
-
-  // Approve
+  // Approve directly from the list card
   await page.getByRole("button", { name: /Approve/i }).first().click();
 
   // Verify via API
@@ -32,13 +29,14 @@ test("shows pending approval in list and approves it from detail page", async ({
   expect(updated.status).toBe("approved");
 });
 
-test("rejects a pending approval from the detail page", async ({ page }) => {
+test("rejects a pending approval from the list", async ({ page }) => {
   const stamp = Date.now();
   const company = await createCompany(`E2E Reject Co ${stamp}`);
-  const approval = await createApproval(company.id, `E2E Reject Approval ${stamp}`, "budget_override_required");
+  // Use hire_agent type which renders inline Approve/Reject buttons
+  const approval = await createApproval(company.id, `E2E Reject Approval ${stamp}`, "hire_agent");
 
-  await page.goto(`/${company.issuePrefix}/approvals/${approval.id}`);
-  await expect(page.getByText(approval.title).first()).toBeVisible();
+  await page.goto(`/${company.issuePrefix}/approvals/pending`);
+  await expect(page.getByRole("tab", { name: /Pending/i })).toBeVisible();
 
   await page.getByRole("button", { name: /Reject/i }).first().click();
 

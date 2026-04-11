@@ -62,15 +62,8 @@ test("creates an issue from the sidebar New Issue button", async ({ page }) => {
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
 
-  // Fill title
-  const titleInput = dialog.locator('input[name="title"], input[placeholder*="title" i]').first();
-  if (await titleInput.isVisible()) {
-    await titleInput.fill(issueTitle);
-  } else {
-    // Some dialogs use a different input pattern
-    await dialog.locator("input").first().fill(issueTitle);
-  }
-
+  // Fill title using the exact placeholder from NewIssueDialog
+  await dialog.getByPlaceholder("Issue title").fill(issueTitle);
   await dialog.getByRole("button", { name: /Create/i }).click();
 
   // Verify via API

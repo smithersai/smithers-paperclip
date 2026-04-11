@@ -101,6 +101,27 @@ The Smithers usage review found that the server currently mixes Smithers workflo
 
 Correction batch principle: if behavior can be represented as a Smithers workflow, task, approval, signal, timer, cron row, event stream, memory operation, tool, sandbox, or MCP surface, that is the default implementation. Non-Smithers backend code is a transport adapter or compatibility projection until it can be removed.
 
+## E2E Playwright Coverage Wave
+
+Gap analysis of `features.md` against existing 21 Playwright browser test files (36 tests) identified 16 feature groups or sub-groups with no browser E2E coverage. Each ticket specifies the missing features, target spec file, and tests to write.
+
+72. `072-e2e-auth-access-control.md` — AUTH_AND_ACCESS_CONTROL: login, invites, permissions, sessions
+73. `073-e2e-instance-settings.md` — INSTANCE_SETTINGS: settings CRUD, feature flags, deployment config
+74. `074-e2e-plugin-management.md` — PLUGIN_MANAGEMENT: install, config, enable/disable, health UI
+75. `075-e2e-adapter-management.md` — ADAPTER_MANAGEMENT: listing, config, enable/disable, models
+76. `076-e2e-feedback-system.md` — FEEDBACK_SYSTEM: traces, voting, sharing preferences
+77. `077-e2e-company-skills.md` — COMPANY_SKILLS: registry, creation, deactivation, file listing
+78. `078-e2e-assets-storage.md` — ASSETS_AND_STORAGE: upload, serving, logo, attachments
+79. `079-e2e-realtime-live-updates.md` — REALTIME_AND_LIVE_UPDATES: WebSocket live UI updates
+80. `080-e2e-org-chart.md` — ORG_CHART: SVG rendering, hierarchy, pan/zoom
+81. `081-e2e-heartbeat-agent-runtime.md` — HEARTBEAT_AGENT_RUNTIME: runs, transcripts, cancellation
+82. `082-e2e-issue-execution-relations.md` — ISSUE_MANAGEMENT advanced: execution policy, relations, sub-tasks
+83. `083-e2e-company-portability.md` — COMPANY_AND_ORGANIZATION advanced: export/import, archival
+84. `084-e2e-routine-advanced.md` — ROUTINES_AND_SCHEDULING advanced: cron, webhooks, variables, run history
+85. `085-e2e-agent-advanced.md` — AGENT_MANAGEMENT advanced: instructions, memory, API keys, revisions
+86. `086-e2e-ui-interaction-advanced.md` — UI_INTERACTION: command palette, shortcuts, kanban, themes
+87. `087-e2e-documents-workproducts.md` — DOCUMENTS_AND_WORK_PRODUCTS: revisions, diffs, work products
+
 ## Milestone 1
 
 Milestone 1 is complete after tickets 001 through 009:

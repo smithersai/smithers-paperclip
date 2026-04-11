@@ -61,3 +61,133 @@ Key files if you want to understand how this Smithers implementation works:
 - `apps/ui/src/adapters/` — Runtime adapters for different LLM providers (Claude, Codex, Cursor, Gemini, etc.)
 - `apps/ui/src/api/` — API client modules
 - `apps/ui/src/context/` — React context providers (company, theme, live updates, etc.)
+
+## Install
+
+```bash
+pnpm install
+```
+
+## Local Run
+
+```bash
+pnpm dev
+```
+
+- API: `http://localhost:3100`
+- UI: `http://localhost:5173`
+- API health: `http://localhost:3100/api/health`
+
+Data persists by default in `.paperclip/instances/default`.
+
+## Docker Run
+
+```bash
+docker compose up --build
+```
+
+The compose file mounts `./data` to `/data` and persists both:
+
+- Product DB: `/data/paperclip.db`
+- Smithers DB: `/data/smithers.db`
+
+## Deployment Modes
+
+- `DEPLOYMENT_MODE=local_trusted` (default): no login required, board actor is implicit local admin.
+- `DEPLOYMENT_MODE=authenticated`: session or API key auth required.
+- `EXPOSURE=private`: authenticated private hostname guard is enforced.
+- `EXPOSURE=public`: internet-facing mode, still auth-gated.
+
+Hostname and trusted-origin controls:
+
+- `PRIVATE_HOST_ALLOWLIST` (comma-separated)
+- `TRUSTED_ORIGIN_ALLOWLIST` (comma-separated)
+
+You can manage hostnames with CLI:
+
+```bash
+cd apps/server
+bun src/cli/index.ts hostnames list
+bun src/cli/index.ts hostnames add api.internal
+bun src/cli/index.ts hostnames remove api.internal
+```
+
+## Storage and Secrets Providers
+
+- `STORAGE_PROVIDER=local` (default)
+- `STORAGE_PROVIDER=s3` currently degrades to local storage with a health warning if S3 config/runtime support is unavailable.
+- `SECRET_PROVIDER=local` (default)
+- `SECRET_PROVIDER=external` uses `EXTERNAL_SECRET_KEY` when provided; otherwise degrades to local encrypted secrets with a health warning.
+
+## Schema Evolution and Startup Policy
+
+- Migrations are idempotent and safe to run repeatedly.
+- Startup auto-applies migrations by default (`MIGRATIONS_AUTO_APPLY=true`).
+- Set `MIGRATIONS_AUTO_APPLY=false` to require pre-migrated schemas at startup.
+
+## Health and Observability
+
+`GET /api/health` reports:
+
+- deployment mode/exposure
+- bootstrap status
+- database probe
+- schema compatibility
+- storage provider readiness
+- secrets provider readiness
+
+Request logs, health payloads, and CLI env exports redact secret-like fields.
+
+## CLI Operations
+
+Run from `apps/server`:
+
+```bash
+bun src/cli/index.ts doctor
+bun src/cli/index.ts backup
+bun src/cli/index.ts restore <backupPath> --force
+bun src/cli/index.ts env
+bun src/cli/index.ts env --raw
+```
+
+- `backup` stores product DB, Smithers DB, and runtime env metadata.
+- `restore` supports restoring from backup directories or single `.db` files.
+- `env` exports runtime settings with redaction by default.
+
+## Auth, Runtimes, Plugins, Tools, Routines, Budgets
+
+- Auth endpoints and key-management routes are rate-limited.
+- Agent runtimes are surfaced through the copied UI runtime adapter manager.
+- Plugin APIs and tool routes are served from `apps/server/src/plugins/` and `apps/server/src/tools/`.
+- Routine scheduling and dispatch live in `apps/server/src/workflows/routine-*.workflow.tsx`.
+- Budget policies and incidents live in `apps/server/src/domain/services/budget-service.ts`.
+
+## Import/Export
+
+Company portability APIs and workflows:
+
+- Export: `apps/server/src/workflows/company-export.workflow.tsx`
+- Import preview/apply: `apps/server/src/workflows/company-import-preview.workflow.tsx`, `apps/server/src/workflows/company-import-apply.workflow.tsx`
+
+## Release Smoke
+
+Ported smoke: `tests/release-smoke/docker-auth-onboarding.spec.ts`
+
+Run:
+
+```bash
+pnpm test:release-smoke
+```
+
+## Troubleshooting
+
+- `401` on authenticated mode:
+  - sign in via `/auth` or use board/agent API keys.
+- `403 PRIVATE_HOST_REQUIRED` in private exposure:
+  - add hostname to `PRIVATE_HOST_ALLOWLIST` or use a private/local hostname.
+- `UNTRUSTED_ORIGIN` on board mutations:
+  - set matching `Origin/Referer` or configure `TRUSTED_ORIGIN_ALLOWLIST`.
+- Health shows degraded storage/secrets:
+  - check provider config env vars and current provider support.
+- Startup schema compatibility failure with `MIGRATIONS_AUTO_APPLY=false`:
+  - run once with `MIGRATIONS_AUTO_APPLY=true` or pre-apply migrations.

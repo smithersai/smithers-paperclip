@@ -1,5 +1,8 @@
 packages:
   - packages/*
   - packages/adapters/*
-  - server
-  - ui
+  - packages/plugins/*
+  - packages/plugins/examples/*
+  - apps/server
+  - apps/ui
+  - cli

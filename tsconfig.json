@@ -2,9 +2,21 @@
   "extends": "./tsconfig.base.json",
   "references": [
     { "path": "packages/shared" },
-    { "path": "packages/adapters/adapter-utils" },
-    { "path": "server" },
-    { "path": "ui" }
+    { "path": "packages/db" },
+    { "path": "packages/mcp-server" },
+    { "path": "packages/adapter-utils" },
+    { "path": "packages/adapters/claude-local" },
+    { "path": "packages/adapters/codex-local" },
+    { "path": "packages/adapters/cursor-local" },
+    { "path": "packages/adapters/gemini-local" },
+    { "path": "packages/adapters/openclaw-gateway" },
+    { "path": "packages/adapters/opencode-local" },
+    { "path": "packages/adapters/pi-local" },
+    { "path": "packages/plugins/sdk" },
+    { "path": "packages/plugins/create-paperclip-plugin" },
+    { "path": "apps/server" },
+    { "path": "apps/ui" },
+    { "path": "cli" }
   ],
   "files": []
 }

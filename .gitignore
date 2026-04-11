@@ -34,9 +34,30 @@ test-results/
 # Test instance data
 .paperclip-test/
 server/.paperclip-test/
+**/.paperclip-test*/
 
 .claude/worktrees/
 .paperclip/
 
-# Smithers execution logs
+# Smithers execution logs & runtime
 **/.smithers/executions/
+smithers.db
+smithers.db-wal
+smithers.db-shm
+**/smithers.db
+**/smithers.db-wal
+**/smithers.db-shm
+
+# DB files
+*.db
+*.db-wal
+*.db-shm
+
+# Worktrees
+.worktrees/
+
+# Smithers reports (generated)
+.smithers/reports/
+
+# Claude lock files
+.claude/scheduled_tasks.lock

@@ -679,7 +679,7 @@ export function issueRoutes() {
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
     const runId = typeof body.runId === "string" && body.runId.trim() ? body.runId.trim() : randomUUID();
-    const resolvedAgent = resolveCheckoutAgent(db, companyId, actor, body);
+    const resolvedAgent = resolveCheckoutAgent(c, db, companyId, actor, body);
     if ("response" in resolvedAgent) return resolvedAgent.response;
 
     const result = issueService.checkout(companyId, id, resolvedAgent.agent.id, runId, {
@@ -934,6 +934,85 @@ function normalizeExecutionDecisionOutcome(body: Record<string, any>): "approved
   }
   if (typeof body.approved === "boolean") {
     return body.approved ? "approved" : "changes_requested";
+  }
+  return null;
+}
+
+function resolveCheckoutAgent(
+  c: any,
+  db: ReturnType<typeof getSqlite>,
+  companyId: string,
+  actor: Actor,
+  body: Record<string, any>,
+): { agent: { id: string; url_key?: string | null; status?: string | null } } | { response: Response } {
+  const requested = firstString(
+    body.agentId,
+    body.agentAssigneeId,
+    body.assigneeAgentId,
+    body.agentKey,
+  );
+  let candidate = requested;
+
+  if (actor.type === "agent") {
+    if (requested && requested !== actor.agentId) {
+      return { response: httpError(c, 403, "FORBIDDEN", "Agent cannot checkout for another agent") as unknown as Response };
+    }
+    candidate = actor.agentId ?? null;
+  }
+
+  if (!candidate) {
+    return { response: httpError(c, 400, "VALIDATION", "agentId is required") as unknown as Response };
+  }
+
+  const agent = db
+    .prepare("SELECT id, url_key, status FROM agents WHERE (id = ? OR url_key = ?) AND company_id = ?")
+    .get(candidate, candidate, companyId) as { id: string; url_key?: string | null; status?: string | null } | undefined;
+  if (!agent) {
+    return { response: httpError(c, 404, "AGENT_NOT_FOUND", "Agent not found") as unknown as Response };
+  }
+
+  return { agent };
+}
+
+function checkoutError(c: any, result: Record<string, any>) {
+  const code = typeof result.code === "string" ? result.code : "CHECKOUT_CONFLICT";
+  const status = code === "NOT_FOUND" || code === "AGENT_NOT_FOUND"
+    ? 404
+    : code === "VALIDATION"
+      ? 400
+      : 409;
+  return c.json(
+    {
+      error: {
+        code,
+        message: result.reason ?? "Checkout failed",
+        details: {
+          currentStatus: result.currentStatus ?? null,
+          currentAgent: result.currentAgent ?? null,
+          currentRun: result.currentRun ?? null,
+          currentExecutionRun: result.currentExecutionRun ?? null,
+        },
+      },
+    },
+    status,
+  );
+}
+
+function parseExpectedStatuses(body: Record<string, any>): string[] | undefined {
+  const raw = body.expectedStatuses ?? body.expectedStatus;
+  const values = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [];
+  const statuses = values.map((value) => String(value).trim()).filter(Boolean);
+  return statuses.length ? statuses : undefined;
+}
+
+function parsePositiveNumber(value: unknown): number | undefined {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function firstString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
   }
   return null;
 }

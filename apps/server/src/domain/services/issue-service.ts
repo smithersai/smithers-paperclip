@@ -1439,7 +1439,7 @@ export const issueService = {
         return {
           success: false,
           code: "INVALID_STATE",
-          reason: `Issue status is "${issue.status}", must be "todo" or "backlog"`,
+          reason: `Issue status is "${issue.status}", expected one of: ${expectedStatuses.join(", ")}`,
           currentStatus: issue.status,
           currentAgent: issue.agent_assignee_id,
           currentRun: issue.checkout_run_id,

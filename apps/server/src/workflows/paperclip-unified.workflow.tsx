@@ -18,6 +18,7 @@ import {
 import { resolveConfig } from "../config.js";
 import { fromAgentRecord } from "../agents/factory.js";
 import { getSqlite } from "../domain/db/client.js";
+import { issueService } from "../domain/services/issue-service.js";
 import { agentInstructionService } from "../domain/services/agent-instruction-service.js";
 import {
   portabilityService,
@@ -783,6 +784,8 @@ function IssueCheckoutBranch({ ctx, input }: { ctx: any; input: IssueMutationInp
         const result = checkoutIssueInline(input.companyId, issueId, {
           runId: String(input.runId ?? ctx.runId),
           agentKey: asString(input.agentKey) ?? input.actorAgentId ?? null,
+          agentId: asString(input.agentId) ?? asString(input.agentAssigneeId) ?? asString(input.assigneeAgentId) ?? input.actorAgentId ?? null,
+          expectedStatuses: Array.isArray(input.expectedStatuses) ? input.expectedStatuses.map(String) : undefined,
         });
         return entityResult("issue", result.issue?.id ?? issueId, result, result.success ? null : result.message);
       }}
@@ -2336,28 +2339,36 @@ const allowedIssueTransitions: Record<string, string[]> = {
   cancelled: ["backlog", "todo"],
 };
 
-function checkoutIssueInline(companyId: string, issueId: string, input: { runId: string; agentKey?: string | null }) {
+function checkoutIssueInline(
+  companyId: string,
+  issueId: string,
+  input: {
+    runId: string;
+    agentId?: string | null;
+    agentKey?: string | null;
+    expectedStatuses?: string[];
+  },
+) {
   const db = getSqlite();
-  const checkout = db.transaction(() => {
-    const issue = db.prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?").get(issueId, companyId) as any;
-    if (!issue) return { success: false, message: "Issue not found" };
-    if (issue.checkout_run_id) {
-      return { success: false, message: `Issue is already checked out by run ${issue.checkout_run_id}` };
-    }
-    if (!["todo", "in_progress"].includes(issue.status)) {
-      return { success: false, message: `Cannot checkout issue in '${issue.status}' status` };
-    }
-    const now = nowEpoch();
-    db.prepare(
-      `UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, execution_agent_key = ?, execution_lock_at = ?,
-       status = 'in_progress', started_at = COALESCE(started_at, ?), updated_at = ?
-       WHERE id = ? AND company_id = ?`,
-    ).run(input.runId, input.runId, input.agentKey ?? null, now, now, now, issueId, companyId);
-    return { success: true, message: null };
-  });
-  const result = checkout();
+  const issue = db.prepare("SELECT agent_assignee_id FROM issues WHERE id = ? AND company_id = ?").get(issueId, companyId) as { agent_assignee_id?: string | null } | undefined;
+  const agentCandidate = input.agentId ?? input.agentKey ?? issue?.agent_assignee_id ?? null;
+  if (!agentCandidate) {
+    return { success: false, message: "agentId is required", issue: getIssueById(companyId, issueId) };
+  }
+  const agent = db
+    .prepare("SELECT id, url_key FROM agents WHERE (id = ? OR url_key = ?) AND company_id = ?")
+    .get(agentCandidate, agentCandidate, companyId) as { id: string; url_key?: string | null } | undefined;
+  if (!agent) {
+    return { success: false, message: "Agent not found", issue: getIssueById(companyId, issueId) };
+  }
+  const result = issueService.checkout(companyId, issueId, agent.id, input.runId, {
+    expectedStatuses: input.expectedStatuses,
+    executionAgentKey: input.agentKey ?? agent.url_key ?? agent.id,
+  }) as Record<string, any>;
   return {
-    ...result,
+    success: result.success,
+    message: result.success ? null : result.reason,
+    details: result,
     issue: getIssueById(companyId, issueId),
   };
 }

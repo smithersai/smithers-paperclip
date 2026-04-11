@@ -22,6 +22,7 @@ import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 import { portabilityService } from "../../domain/services/portability-service.js";
+import { issueService } from "../../domain/services/issue-service.js";
 
 type Db = ReturnType<typeof getSqlite>;
 type Row = Record<string, any>;
@@ -990,23 +991,22 @@ export function uiMissingRoutes() {
     if (!issue) return httpError(c, 404, "NOT_FOUND", "Issue not found");
     if (!canAccess(c, issue.company_id)) return forbidden(c);
     const body = await c.req.json().catch(() => ({}));
-    const runId = body.runId ?? randomUUID();
-    const checkout = getSqlite().transaction(() => {
-      // This compatibility checkout used a separate read/update and could double-checkout.
-      const current = getIssue(issue.id);
-      if (!current) return "missing";
-      if (current.checkout_run_id && current.checkout_run_id !== runId) return "locked";
-      const now = nowEpoch();
-      getSqlite()
-        .prepare(
-          "UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, agent_assignee_id = COALESCE(?, agent_assignee_id), status = 'in_progress', updated_at = ? WHERE id = ?",
-        )
-        .run(runId, runId, body.agentId ?? null, now, issue.id);
-      return "ok";
+    const actor = c.get("actor") as Actor;
+    const runId = typeof body.runId === "string" && body.runId.trim() ? body.runId.trim() : randomUUID();
+    const agentId = actor.type === "agent"
+      ? actor.agentId
+      : firstString(body.agentId, body.agentAssigneeId, body.assigneeAgentId, issue.agent_assignee_id);
+    if (!agentId) return httpError(c, 400, "VALIDATION", "agentId is required");
+    if (actor.type === "agent" && firstString(body.agentId, body.agentAssigneeId, body.assigneeAgentId) && firstString(body.agentId, body.agentAssigneeId, body.assigneeAgentId) !== actor.agentId) {
+      return httpError(c, 403, "FORBIDDEN", "Agent cannot checkout for another agent");
+    }
+
+    const result = issueService.checkout(issue.company_id, issue.id, agentId, runId, {
+      expectedStatuses: parseExpectedStatuses(body),
+      executionAgentKey: typeof body.agentKey === "string" ? body.agentKey : agentId,
+      staleAfterSeconds: parsePositiveNumber(body.staleAfterSeconds ?? body.staleLockSeconds),
     });
-    const result = checkout();
-    if (result === "missing") return httpError(c, 404, "NOT_FOUND", "Issue not found");
-    if (result === "locked") return httpError(c, 409, "ALREADY_CHECKED_OUT", "Issue is already checked out");
+    if (!result.success) return checkoutError(c, result as Record<string, any>);
     return ok(c, issueDetail(getIssue(issue.id)));
   });
   app.post("/issues/:id/release", (c) => {
@@ -1523,6 +1523,49 @@ function canAccess(c: any, companyId: string): boolean {
   if (!actor || actor.type === "none") return false;
   if (actor.type === "board" && actor.id === "__local_board__") return true;
   return actor.companyIds.includes(companyId);
+}
+
+function checkoutError(c: any, result: Record<string, any>) {
+  const code = typeof result.code === "string" ? result.code : "CHECKOUT_CONFLICT";
+  const status = code === "NOT_FOUND" || code === "AGENT_NOT_FOUND"
+    ? 404
+    : code === "VALIDATION"
+      ? 400
+      : 409;
+  return c.json(
+    {
+      error: {
+        code,
+        message: result.reason ?? "Checkout failed",
+        details: {
+          currentStatus: result.currentStatus ?? null,
+          currentAgent: result.currentAgent ?? null,
+          currentRun: result.currentRun ?? null,
+          currentExecutionRun: result.currentExecutionRun ?? null,
+        },
+      },
+    },
+    status,
+  );
+}
+
+function parseExpectedStatuses(body: Row): string[] | undefined {
+  const raw = body.expectedStatuses ?? body.expectedStatus;
+  const values = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [];
+  const statuses = values.map((value) => String(value).trim()).filter(Boolean);
+  return statuses.length ? statuses : undefined;
+}
+
+function parsePositiveNumber(value: unknown): number | undefined {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function firstString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
 }
 
 function accessibleCompanies(db: Db, actor?: Actor): Row[] {

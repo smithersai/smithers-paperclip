@@ -12,7 +12,7 @@ type ApprovalBridgeInput = {
   payload?: Record<string, unknown>;
 };
 
-export default smithers((ctx) => {
+export default smithers((ctx: any) => {
   const input = ctx.input as ApprovalBridgeInput;
   const decision = ctx.outputMaybe(outputs.approvalDecision, { nodeId: "wait-for-decision" });
 

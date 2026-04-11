@@ -122,6 +122,25 @@ Gap analysis of `features.md` against existing 21 Playwright browser test files 
 86. `086-e2e-ui-interaction-advanced.md` — UI_INTERACTION: command palette, shortcuts, kanban, themes
 87. `087-e2e-documents-workproducts.md` — DOCUMENTS_AND_WORK_PRODUCTS: revisions, diffs, work products
 
+## E2E Vitest API/CLI Coverage Wave
+
+Second sweep found 14 user-facing surfaces with zero vitest e2e coverage. These are non-browser surfaces (CLI, adapters, MCP, middleware, etc.) that need vitest-based e2e tests in `apps/server/e2e/`.
+
+88. `088-e2e-cli-commands.md` — CLI: 40+ commands across all domains (largest gap)
+89. `089-e2e-worktree-system.md` — WORKTREE_SYSTEM: creation, seeding, merge, isolation
+90. `090-e2e-builtin-adapters.md` — BUILTIN_ADAPTERS: 11 adapter runtimes
+91. `091-e2e-builtin-skills.md` — BUILT_IN_SKILLS: 7 built-in skill registrations
+92. `092-e2e-telemetry.md` — TELEMETRY: event tracking, consent management
+93. `093-e2e-deployment-modes.md` — DEPLOYMENT: mode behaviors, hostname guard
+94. `094-e2e-feedback-system-api.md` — FEEDBACK_SYSTEM: traces, voting, redaction, bundles
+95. `095-e2e-plugin-execution.md` — PLUGIN_EXECUTION: jobs, tools, workers, webhooks
+96. `096-e2e-plugin-host-services.md` — PLUGIN_HOST_SERVICES: RPC, event bus, lifecycle
+97. `097-e2e-middleware-infrastructure.md` — MIDDLEWARE: Prometheus, guards, validation
+98. `098-e2e-database-operations.md` — DATABASE_LAYER: backup/restore, migrations
+99. `099-e2e-heartbeat-runtime-advanced.md` — HEARTBEAT_AGENT_RUNTIME: streaming, cancellation, summaries
+100. `100-e2e-mcp-server-advanced.md` — MCP_SERVER: read/write tools, escape hatch, context
+101. `101-e2e-llm-text-reflection.md` — LLM_TEXT_REFLECTION + GITHUB_INTEGRATION
+
 ## Milestone 1
 
 Milestone 1 is complete after tickets 001 through 009:

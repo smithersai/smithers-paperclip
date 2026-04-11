@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const configDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(configDir, "../..");
-const serverDir = resolve(repoRoot, "server");
+const serverDir = resolve(repoRoot, "apps/server");
 
 export default defineConfig({
   testDir: ".",

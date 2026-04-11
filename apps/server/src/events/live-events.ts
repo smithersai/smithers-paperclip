@@ -2,6 +2,9 @@ import type { LiveEventType } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
 import type { ServerConfig } from "../config.js";
 import { getSqlite } from "../domain/db/client.js";
+import { allCompanyIds, companyIdsForUser, isInstanceAdminUser } from "../api/access-control.js";
+import { verifyLocalAgentJwt } from "../api/local-agent-jwt.js";
+import { redactSensitiveFields } from "../domain/services/redaction.js";
 
 export type LiveEventPayload = Record<string, unknown>;
 
@@ -29,6 +32,7 @@ const subscribersByCompany = new Map<string, Set<LiveEventListener>>();
 let nextEventId = 1;
 const SOCKET_OPEN = 1;
 const LIVE_SOCKET_HEARTBEAT_MS = 25_000;
+const BOARD_API_KEY_PREFIX = "pcp_board_";
 
 type LiveEventsActor = {
   type: "board" | "agent";
@@ -94,16 +98,16 @@ function companyExists(companyId: string): boolean {
   return !!row;
 }
 
-function allCompanyIds(): string[] {
-  const rows = getSqlite().prepare("SELECT id FROM companies").all() as { id: string }[];
-  return rows.map((row) => row.id);
+function boardKeyCompanyIds(userId: string | null): string[] {
+  const db = getSqlite();
+  if (!userId) return allCompanyIds(db);
+  return companyIdsForUser(userId, db);
 }
 
-function companyMembershipIds(userId: string): string[] {
-  const rows = getSqlite()
-    .prepare("SELECT company_id FROM company_memberships WHERE user_id = ?")
-    .all(userId) as { company_id: string }[];
-  return rows.map((row) => row.company_id);
+function sessionCompanyIds(userId: string): string[] {
+  const db = getSqlite();
+  if (isInstanceAdminUser(userId, db)) return allCompanyIds(db);
+  return companyIdsForUser(userId, db);
 }
 
 function authorizeLiveEventsRequest(
@@ -122,7 +126,7 @@ function authorizeLiveEventsRequest(
       actor: {
         type: "board",
         id: "__local_board__",
-        companyIds: allCompanyIds(),
+        companyIds: allCompanyIds(getSqlite()),
       },
     };
   }
@@ -136,7 +140,7 @@ function authorizeLiveEventsRequest(
   const keyHash = sha256(token);
   let actor: LiveEventsActor | null = null;
 
-  if (token.startsWith("pcp_")) {
+  if (token.startsWith("pcp_") && !token.startsWith(BOARD_API_KEY_PREFIX)) {
     const row = db
       .prepare(
         "SELECT ak.agent_id, ak.company_id FROM agent_api_keys ak WHERE ak.key_hash = ? AND ak.revoked_at IS NULL",
@@ -147,7 +151,7 @@ function authorizeLiveEventsRequest(
       const agent = db
         .prepare("SELECT id, status FROM agents WHERE id = ?")
         .get(row.agent_id) as { id: string; status: string } | undefined;
-      if (agent && agent.status !== "terminated") {
+      if (agent && agent.status !== "terminated" && agent.status !== "pending_approval") {
         actor = {
           type: "agent",
           id: row.agent_id,
@@ -155,7 +159,9 @@ function authorizeLiveEventsRequest(
         };
       }
     }
-  } else {
+  }
+
+  if (!actor) {
     const boardKey = db
       .prepare(
         "SELECT bk.user_id FROM board_api_keys bk WHERE bk.key_hash = ? AND bk.revoked_at IS NULL",
@@ -166,25 +172,44 @@ function authorizeLiveEventsRequest(
       actor = {
         type: "board",
         id: boardKey.user_id ?? "__api_key__",
-        companyIds: boardKey.user_id ? companyMembershipIds(boardKey.user_id) : allCompanyIds(),
+        companyIds: boardKeyCompanyIds(boardKey.user_id ?? null),
       };
-    } else {
-      const session = db
-        .prepare(
-          "SELECT s.user_id FROM sessions s WHERE s.token = ? AND s.expires_at > unixepoch()",
-        )
-        .get(keyHash) as { user_id: string } | undefined;
+    }
+  }
 
-      if (session) {
-        let companyIds = companyMembershipIds(session.user_id);
-        const user = db
-          .prepare("SELECT is_instance_admin FROM users WHERE id = ?")
-          .get(session.user_id) as { is_instance_admin: number } | undefined;
-        if (user?.is_instance_admin) companyIds = allCompanyIds();
+  if (!actor) {
+    const session = db
+      .prepare(
+        "SELECT s.user_id FROM sessions s WHERE s.token = ? AND s.expires_at > unixepoch()",
+      )
+      .get(keyHash) as { user_id: string } | undefined;
+
+    if (session) {
+      const companyIds = sessionCompanyIds(session.user_id);
+      actor = {
+        type: "board",
+        id: session.user_id,
+        companyIds,
+      };
+    }
+  }
+
+  if (!actor) {
+    const claims = verifyLocalAgentJwt(db, token);
+    if (claims) {
+      const agent = db
+        .prepare("SELECT id, company_id, status FROM agents WHERE id = ?")
+        .get(claims.agentId) as { id: string; company_id: string; status: string } | undefined;
+      if (
+        agent
+        && agent.company_id === claims.companyId
+        && agent.status !== "terminated"
+        && agent.status !== "pending_approval"
+      ) {
         actor = {
-          type: "board",
-          id: session.user_id,
-          companyIds,
+          type: "agent",
+          id: claims.agentId,
+          companyIds: [claims.companyId],
         };
       }
     }
@@ -233,7 +258,7 @@ function normalizeJson(value: unknown, seen = new WeakSet<object>()): unknown {
 }
 
 function normalizePayload(payload: LiveEventPayload): LiveEventPayload {
-  return normalizeJson(payload) as LiveEventPayload;
+  return normalizeJson(redactSensitiveFields(payload)) as LiveEventPayload;
 }
 
 export function publishLiveEvent(

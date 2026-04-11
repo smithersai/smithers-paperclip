@@ -205,8 +205,17 @@ export function budgetRoutes() {
     }
 
     const action = body.action ?? "keep_paused";
-    if (action !== "keep_paused" && action !== "raise_and_resume") {
-      return httpError(c, 400, "VALIDATION", "action must be keep_paused or raise_and_resume");
+    if (
+      action !== "keep_paused" &&
+      action !== "raise_and_resume" &&
+      action !== "raise_budget_and_resume"
+    ) {
+      return httpError(
+        c,
+        400,
+        "VALIDATION",
+        "action must be keep_paused, raise_and_resume, or raise_budget_and_resume",
+      );
     }
 
     const providedAmount = body.amount ?? body.newAmount ?? body.budgetAmount;

@@ -14,16 +14,18 @@ describe("Routine scheduling and webhooks", () => {
   });
 
   async function gatewayRpc(method: string, params: Record<string, unknown>) {
-    const res = await ctx.request.post("http://127.0.0.1:3101/rpc", {
+    const gatewayPort = Number.parseInt(process.env.SMITHERS_GATEWAY_PORT ?? String(ctx.config.port + 1), 10);
+    const res = await fetch(`http://127.0.0.1:${gatewayPort}/rpc`, {
+      method: "POST",
       headers: {
-        Authorization: "Bearer internal",
+        Authorization: `Bearer ${process.env.SMITHERS_GATEWAY_TOKEN ?? "internal"}`,
         "Content-Type": "application/json",
       },
-      data: {
+      body: JSON.stringify({
         id: randomUUID(),
         method,
         params,
-      },
+      }),
     });
     expect(res.ok).toBeTruthy();
     const body = await res.json();
@@ -31,8 +33,22 @@ describe("Routine scheduling and webhooks", () => {
     return body.payload;
   }
 
+  async function restartGateway() {
+    await ctx.gateway?.close();
+
+    const { createWorkflowGateway } = await import("../src/workflows/gateway.js");
+    const { attachGatewayLiveEventBridge } = await import("../src/events/compatibility-translator.js");
+
+    const gateway = createWorkflowGateway();
+    attachGatewayLiveEventBridge(gateway);
+    const gatewayPort = Number.parseInt(process.env.SMITHERS_GATEWAY_PORT ?? String(ctx.config.port + 1), 10);
+    await gateway.listen({ port: gatewayPort });
+    ctx.gateway = gateway;
+  }
+
   let companyId: string;
   let agentId: string;
+  let scheduleTriggerId: string;
 
   it("setup: create company + agent", async () => {
     const companyRes = await ctx.request.post("/api/companies", {
@@ -74,9 +90,19 @@ describe("Routine scheduling and webhooks", () => {
     expect(triggerRes.status).toBe(201);
     const trigger = await triggerRes.json();
     expect(trigger.nextRunAt).toBeTruthy();
+    scheduleTriggerId = trigger.id;
 
     const crons = await gatewayRpc("cron.list", {});
     expect(crons.some((cron: any) => cron.cronId === `gateway:routine.${trigger.id}` && cron.pattern === "*/5 * * * *")).toBe(true);
+  });
+
+  it("re-registers active schedule triggers on gateway startup", async () => {
+    await restartGateway();
+
+    const crons = await gatewayRpc("cron.list", {});
+    expect(
+      crons.some((cron: any) => cron.cronId === `gateway:routine.${scheduleTriggerId}` && cron.pattern === "*/5 * * * *"),
+    ).toBe(true);
   });
 
   it("manual run creates an interpolated linked issue", async () => {

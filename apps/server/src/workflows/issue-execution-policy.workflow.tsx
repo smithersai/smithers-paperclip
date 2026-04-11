@@ -35,6 +35,9 @@ export default smithers((ctx: any) => {
   const reviewDecisionNodeId = stage?.stageType === "review" && stage.stageId
     ? `review-decision-${stage.stageId}`
     : null;
+  const reviewDecisionEvent = stage?.stageType === "review" && stage.stageId
+    ? `policy.review-decision-${stage.stageId}`
+    : null;
   const approvalNodeId = stage?.stageType === "approval" && stage.stageId
     ? `approval-${stage.stageId}`
     : null;
@@ -87,10 +90,10 @@ export default smithers((ctx: any) => {
                 }}
               </Task>
 
-              {stage?.stageType === "review" && stage.stageId && reviewDecisionNodeId ? (
+              {stage?.stageType === "review" && stage.stageId && reviewDecisionNodeId && reviewDecisionEvent ? (
                 <WaitForEvent
                   id={reviewDecisionNodeId}
-                  event="issue.execution-decision"
+                  event={reviewDecisionEvent}
                   correlationId={`${input.issueId}:${stage.stageId}`}
                   output={outputs.runResult}
                   onTimeout="fail"

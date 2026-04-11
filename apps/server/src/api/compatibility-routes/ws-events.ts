@@ -37,6 +37,7 @@ app.get("/companies/:companyId/events/sse", companyScopeMiddleware(), (c) => {
       };
 
       const unsubscribe = subscribeLiveEvents(companyId, (event) => {
+        send(`id: ${event.id}\n`);
         send(`event: ${event.type}\n`);
         send(`data: ${JSON.stringify(event)}\n\n`);
       });

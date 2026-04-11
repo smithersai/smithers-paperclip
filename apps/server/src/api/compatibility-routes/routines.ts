@@ -77,14 +77,21 @@ export function routineRoutes() {
 
     if (Array.isArray(body.triggers)) {
       for (const trigger of body.triggers) {
+        const triggerType = trigger.type ?? trigger.kind;
+        if (!triggerType) continue;
         const created = routineService.addTrigger(companyId, id, {
-          type: trigger.type,
+          type: triggerType,
+          label: trigger.label,
+          enabled: trigger.enabled,
           cronExpression: trigger.cronExpression,
           timezone: trigger.timezone,
+          publicTriggerId: trigger.publicTriggerId,
+          publicId: trigger.publicId,
           signingMode: trigger.signingMode,
           signingSecret: trigger.signingSecret,
+          replayWindowSec: trigger.replayWindowSec,
         });
-        if (trigger.type === "schedule") {
+        if (triggerType === "schedule") {
           await routineService.syncGatewayCronForTrigger(created.id);
         }
       }
@@ -232,21 +239,27 @@ export function routineRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Routine not found");
     }
 
-    if (!body.type) {
-      return httpError(c, 400, "VALIDATION", "type is required");
+    const triggerType = body.type ?? body.kind;
+    if (!triggerType) {
+      return httpError(c, 400, "VALIDATION", "type or kind is required");
     }
 
     const row = routineService.addTrigger(companyId, routineId, {
-      type: body.type,
+      type: triggerType,
+      label: body.label,
+      enabled: body.enabled,
       cronExpression: body.cronExpression,
       timezone: body.timezone,
+      publicTriggerId: body.publicTriggerId,
+      publicId: body.publicId,
       signingMode: body.signingMode,
       signingSecret: body.signingSecret,
+      replayWindowSec: body.replayWindowSec,
     });
-    if (body.type === "schedule") {
+    if (triggerType === "schedule") {
       await routineService.syncGatewayCronForTrigger(row.id);
     }
-    return c.json(toJson(enrichRow(row, "routine")), 201);
+    return c.json(toJson(enrichRow(row, "routineTrigger")), 201);
   });
 
   // PATCH /:id/triggers/:tid — update trigger
@@ -267,13 +280,19 @@ export function routineRoutes() {
     }
 
     const validFields = [
+      "label",
       "type",
       "kind",
       "enabled",
       "cronExpression",
       "timezone",
+      "publicTriggerId",
+      "publicId",
       "signingMode",
       "signingSecret",
+      "replayWindowSec",
+      "secretId",
+      "lastRotatedAt",
     ];
     const patch: Record<string, any> = {};
     for (const field of validFields) {
@@ -285,8 +304,11 @@ export function routineRoutes() {
     }
 
     const row = routineService.updateTrigger(companyId, routineId, tid, patch);
+    if (!row) {
+      return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+    }
     await routineService.syncGatewayCronForTrigger(tid);
-    return c.json(toJson(enrichRow(row, "routine")));
+    return c.json(toJson(enrichRow(row, "routineTrigger")));
   });
 
   // DELETE /:id/triggers/:tid — delete trigger
@@ -306,8 +328,46 @@ export function routineRoutes() {
     }
 
     await routineService.removeGatewayCronForTrigger(tid);
-    db.prepare("DELETE FROM routine_triggers WHERE id = ?").run(tid);
+    routineService.deleteTrigger(companyId, routineId, tid);
     return c.body(null, 204);
+  });
+
+  // POST /:id/triggers/:tid/rotate-secret — rotate webhook trigger secret
+  app.post("/:id/triggers/:tid/rotate-secret", async (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const routineId = c.req.param("id") as string;
+    const tid = c.req.param("tid") as string;
+    const db = getSqlite();
+
+    const existing = db
+      .prepare(
+        "SELECT id FROM routine_triggers WHERE id = ? AND routine_id = ? AND company_id = ?",
+      )
+      .get(tid, routineId, companyId);
+    if (!existing) {
+      return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+    }
+
+    try {
+      const rotated = routineService.rotateTriggerSecret(companyId, tid);
+      if (!rotated) {
+        return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+      }
+      return c.json({
+        trigger: toJson(enrichRow(rotated.trigger, "routineTrigger")),
+        secretMaterial: {
+          webhookUrl: `/api/webhooks/routines/${rotated.webhookPublicId}`,
+          webhookSecret: rotated.signingSecret,
+        },
+      });
+    } catch (error) {
+      return httpError(
+        c,
+        400,
+        "VALIDATION",
+        error instanceof Error ? error.message : "Unable to rotate trigger secret",
+      );
+    }
   });
 
   // POST /:id/run — manual run
@@ -327,10 +387,11 @@ export function routineRoutes() {
       return httpError(c, 400, "INVALID_STATE", "Routine must be active to run");
     }
 
+    const source = body.source === "api" ? "api" : "manual";
     const result = routineService.dispatchRoutine({
       companyId,
       routineId,
-      source: "manual",
+      source,
       payload: body.payload ?? {},
       idempotencyKey: body.idempotencyKey ?? c.req.header("Idempotency-Key") ?? c.req.header("X-Idempotency-Key") ?? null,
       createdStatus: "pending",

@@ -3,15 +3,20 @@
  */
 
 import { Hono } from "hono";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import type { ServerConfig } from "../../config.js";
 import { getSqlite } from "../../domain/db/client.js";
+import { assetService } from "../../domain/services/asset-service.js";
 import { toJson, httpError, nowEpoch } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 
-export function attachmentRoutes() {
+export function attachmentRoutes(config: Pick<ServerConfig, "instanceDir">) {
   const app = new Hono<AppEnv>();
+  const assetsDir = resolve(process.cwd(), config.instanceDir, "assets");
 
   app.use("/*", companyScopeMiddleware());
 
@@ -64,34 +69,42 @@ export function attachmentRoutes() {
       }
 
       const fileBuffer = Buffer.from(await file.arrayBuffer());
+      const assetObjectId = randomUUID();
+      const objectKey = `attachments/${companyId}/${issueId}/${assetObjectId}`;
+      const contentPath = join(assetsDir, objectKey);
+      const fileContentType = file.type || "application/octet-stream";
+      const originalFilename = file.name || "unnamed";
+      const hash = createHash("sha256").update(fileBuffer).digest("hex");
+      mkdirSync(dirname(contentPath), { recursive: true });
+      writeFileSync(contentPath, fileBuffer);
 
-      // Create asset record
-      const assetId = randomUUID();
-      const objectKey = `attachments/${companyId}/${issueId}/${assetId}`;
-
-      db.prepare(
-        `INSERT INTO assets (id, company_id, provider, object_key, content_type, byte_size, original_filename, creator_type, creator_id, created_at)
-         VALUES (?, ?, 'local', ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        assetId,
+      const asset = assetService.create(
         companyId,
-        objectKey,
-        file.type || "application/octet-stream",
-        fileBuffer.length,
-        file.name || "unnamed",
-        actor.type,
-        actor.id,
-        now
+        {
+          objectKey,
+          contentType: fileContentType,
+          byteSize: fileBuffer.length,
+          hash,
+          originalFilename,
+          creatorType: actor.type,
+          creatorId: actor.id ?? actor.agentId ?? undefined,
+          contentPath,
+        },
       );
+      if (!asset) {
+        return httpError(c, 500, "INTERNAL_ERROR", "Failed to create asset");
+      }
 
       // Create attachment record
       const attachmentId = randomUUID();
-      const commentId = formData.get("commentId") as string | null;
+      const commentId =
+        (formData.get("commentId") as string | null) ??
+        (formData.get("issueCommentId") as string | null);
 
       db.prepare(
         `INSERT INTO attachments (id, company_id, issue_id, comment_id, asset_id, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(attachmentId, companyId, issueId, commentId, assetId, now);
+      ).run(attachmentId, companyId, issueId, commentId, asset.id, now);
 
       return c.json(
         {
@@ -99,10 +112,10 @@ export function attachmentRoutes() {
             companyId,
             issueId,
             commentId,
-            assetId,
-            contentType: file.type || "application/octet-stream",
+            assetId: asset.id,
+            contentType: fileContentType,
             byteSize: fileBuffer.length,
-            originalFilename: file.name || "unnamed",
+            originalFilename,
             createdAt: now,
           },
         201
@@ -145,14 +158,33 @@ export function attachmentRoutes() {
 
     const existing = db
       .prepare(
-        "SELECT id FROM attachments WHERE id = ? AND issue_id = ? AND company_id = ?"
+        "SELECT id, asset_id FROM attachments WHERE id = ? AND issue_id = ? AND company_id = ?"
       )
-      .get(id, issueId, companyId);
+      .get(id, issueId, companyId) as { id: string; asset_id: string | null } | undefined;
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Attachment not found");
     }
 
     db.prepare("DELETE FROM attachments WHERE id = ?").run(id);
+    if (existing.asset_id) {
+      const remainingRefs = db
+        .prepare("SELECT COUNT(*) as cnt FROM attachments WHERE asset_id = ?")
+        .get(existing.asset_id) as { cnt: number };
+      if ((remainingRefs?.cnt ?? 0) === 0) {
+        const asset = db
+          .prepare("SELECT content_path FROM assets WHERE id = ? AND company_id = ?")
+          .get(existing.asset_id, companyId) as { content_path?: string | null } | undefined;
+        assetService.delete(existing.asset_id);
+        const path = asset?.content_path ?? null;
+        if (path && existsSync(path)) {
+          try {
+            unlinkSync(path);
+          } catch {
+            // best-effort cleanup
+          }
+        }
+      }
+    }
     return c.body(null, 204);
   });
 

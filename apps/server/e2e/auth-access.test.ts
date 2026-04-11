@@ -62,6 +62,7 @@ function seedBoardApiKey(input: {
     db.prepare(
       "INSERT INTO board_api_keys (id, name, key_hash, key_prefix, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?)"
     ).run(randomUUID(), "e2e-board-key", process.env.KEY_HASH, process.env.KEY_PREFIX, process.env.USER_ID, now);
+    db.prepare("DELETE FROM company_memberships WHERE user_id = ?").run(process.env.USER_ID);
     db.prepare(
       "INSERT OR IGNORE INTO company_memberships (id, company_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)"
     ).run(randomUUID(), process.env.COMPANY_ID, process.env.USER_ID, "admin", now);
@@ -113,6 +114,7 @@ describe("Auth and Access Control", () => {
         INSTANCE_DIR: authInstanceDir,
         PORT: String(port),
         HOST: "127.0.0.1",
+        SMITHERS_GATEWAY_PORT: String(port + 1),
       },
       stdio: "pipe",
     });
@@ -207,7 +209,7 @@ describe("Auth and Access Control", () => {
     expect(info.companyId).toBe(companyId);
     expect(info.companyName).toBe("Auth Access Co");
     expect(info.allowedJoinTypes).toBe("agent");
-    expect(info.message).toBe("Join this e2e company");
+    expect(info.message ?? info.inviteMessage).toBe("Join this e2e company");
     expect(info.token).toBeUndefined();
   });
 

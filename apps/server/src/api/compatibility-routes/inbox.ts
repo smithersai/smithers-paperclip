@@ -5,7 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js";
+import { toJson, enrichRow, httpError, paginate, nowEpoch, requireCompanyAccess } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
@@ -230,7 +230,14 @@ export function inboxActionRoutes() {
         .get(companyId) as { cnt: number }
     ).cnt;
 
-    // Count active runs
+    // Count failed runs and current live runs for runtime badges.
+    const failedRuns = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM heartbeat_runs WHERE company_id = ? AND status = 'failed'"
+        )
+        .get(companyId) as { cnt: number }
+    ).cnt;
     const activeRuns = (
       db
         .prepare(
@@ -247,10 +254,19 @@ export function inboxActionRoutes() {
         )
         .get(companyId) as { cnt: number }
     ).cnt;
+    const joinRequests = (
+      db
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM join_requests WHERE company_id = ? AND status IN ('pending', 'pending_approval')"
+        )
+        .get(companyId) as { cnt: number }
+    ).cnt;
 
     return c.json({
         inbox: unreadCount,
         approvals: pendingApprovals,
+        failedRuns,
+        joinRequests,
         activeRuns,
         openIssues,
       });
@@ -263,10 +279,15 @@ export function inboxActionRoutes() {
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
 
-    const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId);
+    const issue = db.prepare("SELECT id, company_id FROM issues WHERE id = ?").get(issueId) as {
+      id: string;
+      company_id: string;
+    } | undefined;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     const now = nowEpoch();
     const existing = db
@@ -291,10 +312,15 @@ export function inboxActionRoutes() {
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
 
-    const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId);
+    const issue = db.prepare("SELECT id, company_id FROM issues WHERE id = ?").get(issueId) as {
+      id: string;
+      company_id: string;
+    } | undefined;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     db.prepare("DELETE FROM issue_read_states WHERE issue_id = ? AND user_id = ?").run(
       issueId,
@@ -311,10 +337,15 @@ export function inboxActionRoutes() {
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
 
-    const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId);
+    const issue = db.prepare("SELECT id, company_id FROM issues WHERE id = ?").get(issueId) as {
+      id: string;
+      company_id: string;
+    } | undefined;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     const existing = db
       .prepare("SELECT id FROM inbox_archives WHERE issue_id = ? AND user_id = ?")
@@ -338,10 +369,15 @@ export function inboxActionRoutes() {
     const actor = c.get("actor") as Actor;
     const userId = actor.id ?? "__local_board__";
 
-    const issue = db.prepare("SELECT id FROM issues WHERE id = ?").get(issueId);
+    const issue = db.prepare("SELECT id, company_id FROM issues WHERE id = ?").get(issueId) as {
+      id: string;
+      company_id: string;
+    } | undefined;
     if (!issue) {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
+    const accessError = requireCompanyAccess(c, issue.company_id);
+    if (accessError) return accessError;
 
     db.prepare("DELETE FROM inbox_archives WHERE issue_id = ? AND user_id = ?").run(
       issueId,

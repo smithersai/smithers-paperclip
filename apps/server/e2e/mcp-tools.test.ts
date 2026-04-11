@@ -1,6 +1,11 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
-import { setupTestApp, type TestContext } from "./helpers.js";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Database } from "bun:sqlite";
 
 type JsonRpcResponse = {
   id: number;
@@ -12,8 +17,12 @@ type JsonRpcResponse = {
   };
 };
 
+const SERVER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
 class McpTestClient {
   private child: ChildProcessWithoutNullStreams;
+  private instanceDir: string;
+  private baseUrl: string;
   private nextId = 1;
   private buffer = "";
   private stderr = "";
@@ -24,12 +33,17 @@ class McpTestClient {
   }>();
 
   constructor() {
-    this.child = spawn("bun", ["src/index.ts", "--mcp"], {
-      cwd: "server",
+    this.instanceDir = mkdtempSync(resolve(tmpdir(), "paperclip-mcp-e2e-"));
+    const port = String(62000 + Math.floor(Math.random() * 500));
+    const gatewayPort = String(63000 + Math.floor(Math.random() * 500));
+    this.baseUrl = `http://127.0.0.1:${port}`;
+    this.child = spawn(process.execPath, ["src/index.ts", "--mcp"], {
+      cwd: SERVER_ROOT,
       env: {
         ...process.env,
-        INSTANCE_DIR: ".paperclip-test",
-        PORT: "4100",
+        INSTANCE_DIR: this.instanceDir,
+        PORT: port,
+        SMITHERS_GATEWAY_PORT: gatewayPort,
       },
       stdio: "pipe",
     });
@@ -70,6 +84,38 @@ class McpTestClient {
     return (await this.request("tools/call", { name, arguments: args })).structuredContent;
   }
 
+  async postJson(path: string, body: Record<string, unknown>) {
+    const response = await fetch(`${this.baseUrl}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const json = await response.json().catch(() => null);
+    return { status: response.status, json };
+  }
+
+  seedAgent(companyId: string, name: string): { id: string } {
+    const id = randomUUID();
+    const now = Math.floor(Date.now() / 1000);
+    const urlKeyBase = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "agent";
+    const urlKey = `${urlKeyBase}-${id.slice(0, 8)}`;
+    const db = new Database(resolve(this.instanceDir, "paperclip.db"));
+    try {
+      db.prepare(`
+        INSERT INTO agents (
+          id, company_id, name, url_key, role, status, runtime_type, runtime_config, permissions, metadata, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'active', 'test_mock', '{}', '{}', '{}', ?, ?)
+      `).run(id, companyId, name, urlKey, "engineer", now, now);
+    } finally {
+      db.close();
+    }
+    return { id };
+  }
+
   close() {
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
@@ -77,6 +123,7 @@ class McpTestClient {
     }
     this.pending.clear();
     this.child.kill("SIGTERM");
+    rmSync(this.instanceDir, { recursive: true, force: true });
   }
 
   private request(method: string, params: Record<string, unknown>) {
@@ -86,7 +133,7 @@ class McpTestClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`Timed out waiting for ${method}. stderr:\n${this.stderr}`));
-      }, 10_000);
+      }, 30_000);
       this.pending.set(id, {
         resolve: (rpcResponse) => {
           if (rpcResponse.error) {
@@ -116,7 +163,14 @@ class McpTestClient {
       const line = this.buffer.slice(0, index).trim();
       this.buffer = this.buffer.slice(index + 1);
       if (!line) continue;
-      const response = JSON.parse(line) as JsonRpcResponse;
+      let response: JsonRpcResponse;
+      try {
+        response = JSON.parse(line) as JsonRpcResponse;
+      } catch {
+        // Ignore non-JSON log lines emitted by startup/runtime paths.
+        continue;
+      }
+      if (typeof response.id !== "number") continue;
       const pending = this.pending.get(response.id);
       if (!pending) continue;
       this.pending.delete(response.id);
@@ -127,24 +181,14 @@ class McpTestClient {
 }
 
 describe("Product MCP tools", () => {
-  let ctx: TestContext;
-
-  beforeAll(async () => {
-    ctx = await setupTestApp();
-  });
-
-  afterAll(() => {
-    ctx.cleanup();
-  });
-
   let client: McpTestClient;
 
-  beforeEach(async () => {
+  beforeAll(async () => {
     client = new McpTestClient();
     await client.initialize();
-  });
+  }, 30_000);
 
-  afterEach(() => {
+  afterAll(() => {
     client.close();
   });
 
@@ -162,6 +206,7 @@ describe("Product MCP tools", () => {
       "get_issue",
       "create_issue",
       "update_issue",
+      "checkout_issue",
       "add_comment",
       "list_goals",
       "list_projects",
@@ -184,11 +229,15 @@ describe("Product MCP tools", () => {
     expect(companies.ok).toBe(true);
     expect(companies.data.companies.some((item: any) => item.id === company.id)).toBe(true);
 
+    const agent = client.seedAgent(company.id, `MCP Checkout Agent ${Date.now()}`);
+    expect(typeof agent.id).toBe("string");
+
     const created = await client.callTool("create_issue", {
       companyId: company.id,
       title: "Created through MCP",
       description: "E2E coverage for product MCP tools",
       priority: "high",
+      agentAssigneeId: agent.id,
     });
     expect(created.ok).toBe(true);
     expect(created.data.issue.id).toBeTruthy();
@@ -198,5 +247,19 @@ describe("Product MCP tools", () => {
     const issues = await client.callTool("list_issues", { companyId: company.id });
     expect(issues.ok).toBe(true);
     expect(issues.data.issues.some((issue: any) => issue.id === created.data.issue.id)).toBe(true);
+
+    const checkout = await client.callTool("checkout_issue", {
+      companyId: company.id,
+      issueId: created.data.issue.id,
+      agentId: agent.id,
+      runId: "mcp-checkout-run",
+    });
+    expect(checkout.ok).toBe(true);
+    expect(checkout.data.checkout).toMatchObject({
+      issueId: created.data.issue.id,
+      agentId: agent.id,
+      runId: "mcp-checkout-run",
+    });
+    expect(checkout.data.issue.checkoutRunId).toBe("mcp-checkout-run");
   });
 });

@@ -12,7 +12,7 @@ import { issueService } from "../domain/services/issue-service.js";
 import { projectService } from "../domain/services/project-service.js";
 import { nowEpoch } from "../domain/services/helpers.js";
 import { enrichRow, toJson } from "../api/helpers.js";
-import { invokeWorkflowRun } from "../workflows/gateway.js";
+import { startWorkflowRun } from "../workflows/run-service.js";
 
 type ToolEnvelope<Data> =
   | { ok: true; data: Data }
@@ -485,6 +485,15 @@ const updateIssueInputSchema = z.object({
   executionWorkspacePreference: nullableString.optional().describe("New execution workspace preference."),
 });
 
+const checkoutIssueInputSchema = z.object({
+  companyId: companyIdSchema,
+  issueId: z.string().min(1).describe("Issue ID."),
+  agentId: nullableString.optional().describe("Agent ID. Defaults to the issue's current assignee."),
+  runId: z.string().min(1).optional().describe("Run ID used for idempotent checkout."),
+  expectedStatuses: z.array(issueStatusSchema).optional().describe("Optional allowed source statuses before checkout."),
+  staleAfterSeconds: z.number().int().positive().optional().describe("Override stale lock adoption threshold in seconds."),
+});
+
 const addCommentInputSchema = z.object({
   companyId: companyIdSchema,
   issueId: z.string().min(1).describe("Issue ID."),
@@ -644,6 +653,50 @@ export function createProductMcpTools(config: ServerConfig): ProductMcpTool[] {
       },
     }),
     createProductTool({
+      name: "checkout_issue",
+      description: "Atomically checkout an issue for an agent and acquire the execution lock.",
+      schema: checkoutIssueInputSchema,
+      sideEffect: true,
+      idempotent: true,
+      handler: (input) => {
+        const issue = requireIssue(input.companyId, input.issueId) as any;
+        const agentId =
+          (typeof input.agentId === "string" && input.agentId.trim().length > 0 ? input.agentId : null) ??
+          issue.agent_assignee_id ??
+          issue.assignee_agent_id ??
+          null;
+        if (!agentId) {
+          throw new ProductToolError("VALIDATION", "agentId is required when the issue has no assigned agent");
+        }
+        requireAgent(input.companyId, agentId);
+        const runId = (input.runId?.trim() || randomUUID());
+        const result = issueService.checkout(input.companyId, input.issueId, agentId, runId, {
+          expectedStatuses: input.expectedStatuses,
+          staleAfterSeconds: input.staleAfterSeconds,
+          executionAgentKey: agentId,
+        }) as Record<string, any>;
+        if (!result.success) {
+          throw new ProductToolError(result.code ?? "CHECKOUT_FAILED", result.reason ?? "Issue checkout failed", {
+            issueId: input.issueId,
+            agentId,
+            runId,
+            currentStatus: result.currentStatus ?? null,
+            currentAgent: result.currentAgent ?? null,
+            currentRun: result.currentRun ?? null,
+          });
+        }
+        return {
+          checkout: {
+            issueId: input.issueId,
+            agentId,
+            runId,
+            idempotent: result.idempotent === true,
+          },
+          issue: getIssueDetail(input.companyId, input.issueId),
+        };
+      },
+    }),
+    createProductTool({
       name: "add_comment",
       description: "Add a comment to an issue scoped to a company.",
       schema: addCommentInputSchema,
@@ -767,26 +820,17 @@ export function createProductMcpTools(config: ServerConfig): ProductMcpTool[] {
           );
 
         try {
-          await invokeWorkflowRun(config, {
-            workflow: "paperclip.unified",
+          await startWorkflowRun(config, {
+            workflow: "agent.heartbeat",
             runId,
             input: {
-              route: "agent.heartbeat",
-              trigger: {
-                kind: input.source === "timer" ? "timer" : input.source === "assignment" ? "assignment" : "manual",
-                source: input.source,
-                detail: input.triggerDetail,
-                idempotencyKey: input.wakeupRequestId ?? null,
-              },
-              payload: {
-                companyId: input.companyId,
-                agentId: agent.id,
-                issueId: input.issueId ?? null,
-                source: input.source,
-                triggerDetail: input.triggerDetail,
-                reason: input.reason,
-                wakeupRequestId: input.wakeupRequestId ?? null,
-              },
+              companyId: input.companyId,
+              agentId: agent.id,
+              issueId: input.issueId ?? null,
+              source: input.source,
+              triggerDetail: input.triggerDetail,
+              reason: input.reason,
+              wakeupRequestId: input.wakeupRequestId ?? null,
             },
           });
         } catch (error) {

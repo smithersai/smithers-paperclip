@@ -13,13 +13,46 @@ export interface StorageProvider {
 
 export { LocalStorageProvider } from "./local.js";
 
-let _storage: StorageProvider | null = null;
+export type StorageProviderHealth = {
+  configuredProvider: string;
+  effectiveProvider: string;
+  status: "ok" | "degraded" | "error";
+  message?: string;
+  details?: Record<string, unknown>;
+};
 
-export function initStorage(provider: StorageProvider) {
+let _storage: StorageProvider | null = null;
+let _storageHealth: StorageProviderHealth = {
+  configuredProvider: "local",
+  effectiveProvider: "local",
+  status: "error",
+  message: "Storage not initialized",
+};
+
+export function initStorage(provider: StorageProvider, health?: StorageProviderHealth) {
   _storage = provider;
+  _storageHealth = health ?? {
+    configuredProvider: "local",
+    effectiveProvider: "local",
+    status: "ok",
+  };
 }
 
 export function getStorage(): StorageProvider {
   if (!_storage) throw new Error("Storage not initialized");
   return _storage;
+}
+
+export function getStorageHealth(): StorageProviderHealth {
+  return _storageHealth;
+}
+
+export function resetStorageForTest() {
+  _storage = null;
+  _storageHealth = {
+    configuredProvider: "local",
+    effectiveProvider: "local",
+    status: "error",
+    message: "Storage not initialized",
+  };
 }

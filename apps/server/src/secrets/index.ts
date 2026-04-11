@@ -14,9 +14,62 @@ export interface SecretProvider {
 }
 
 let _encryptionKey: Buffer | null = null;
+let _secretsHealth: SecretProviderHealth = {
+  configuredProvider: "local",
+  effectiveProvider: "local",
+  status: "error",
+  message: "Secrets not initialized",
+};
 
-export function initSecrets(instancePath: string) {
-  _encryptionKey = createHash("sha256").update(`paperclip-secrets:${instancePath}`).digest();
+export type SecretProviderMode = "local" | "external";
+export type SecretProviderHealth = {
+  configuredProvider: SecretProviderMode;
+  effectiveProvider: SecretProviderMode;
+  status: "ok" | "degraded" | "error";
+  message?: string;
+  details?: Record<string, unknown>;
+};
+
+export function initSecrets(
+  instancePath: string,
+  options: {
+    provider?: SecretProviderMode;
+    externalKeyMaterial?: string | undefined;
+  } = {},
+) {
+  const configuredProvider = options.provider ?? "local";
+  const localKey = createHash("sha256").update(`paperclip-secrets:${instancePath}`).digest();
+
+  if (configuredProvider === "local") {
+    _encryptionKey = localKey;
+    _secretsHealth = {
+      configuredProvider: "local",
+      effectiveProvider: "local",
+      status: "ok",
+    };
+    return;
+  }
+
+  const externalMaterial = options.externalKeyMaterial?.trim();
+  if (!externalMaterial) {
+    _encryptionKey = localKey;
+    _secretsHealth = {
+      configuredProvider: "external",
+      effectiveProvider: "local",
+      status: "degraded",
+      message: "SECRET_PROVIDER=external requires EXTERNAL_SECRET_KEY. Falling back to local encrypted secrets.",
+    };
+    return;
+  }
+
+  _encryptionKey = createHash("sha256")
+    .update(`paperclip-secrets:external:${externalMaterial}`)
+    .digest();
+  _secretsHealth = {
+    configuredProvider: "external",
+    effectiveProvider: "external",
+    status: "ok",
+  };
 }
 
 function getKey(): Buffer {
@@ -44,4 +97,18 @@ export function decrypt(ciphertext: string): string {
 
 export function secretFingerprint(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+
+export function getSecretsHealth(): SecretProviderHealth {
+  return _secretsHealth;
+}
+
+export function resetSecretsForTest() {
+  _encryptionKey = null;
+  _secretsHealth = {
+    configuredProvider: "local",
+    effectiveProvider: "local",
+    status: "error",
+    message: "Secrets not initialized",
+  };
 }

@@ -6,8 +6,18 @@
   "description": "Minimal local plugin used by the plugin system e2e test.",
   "author": "Paperclip",
   "categories": ["example"],
-  "capabilities": ["tool:hello.greet"],
+  "capabilities": [
+    "tool:hello.greet",
+    "jobs.schedule",
+    "webhooks.receive",
+    "plugin.state.read",
+    "plugin.state.write"
+  ],
   "entrypoint": "index.ts",
+  "entrypoints": {
+    "worker": "index.ts",
+    "ui": "ui"
+  },
   "tools": [
     {
       "name": "hello.greet",
@@ -27,5 +37,40 @@
       "sideEffect": false,
       "idempotent": true
     }
-  ]
+  ],
+  "jobs": [
+    {
+      "jobKey": "sync",
+      "displayName": "Hello Sync Job",
+      "description": "Simple scheduled test job."
+    }
+  ],
+  "webhooks": [
+    {
+      "endpointKey": "incoming",
+      "displayName": "Incoming Webhook",
+      "description": "Simple webhook handler for tests."
+    }
+  ],
+  "ui": {
+    "slots": [
+      {
+        "type": "globalToolbarButton",
+        "id": "hello-toolbar",
+        "displayName": "Hello Toolbar",
+        "exportName": "HelloToolbarButton"
+      }
+    ],
+    "launchers": [
+      {
+        "id": "hello-launcher",
+        "displayName": "Hello Launcher",
+        "placementZone": "globalToolbarButton",
+        "action": {
+          "type": "performAction",
+          "target": "hello.refresh"
+        }
+      }
+    ]
+  }
 }

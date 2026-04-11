@@ -3,6 +3,7 @@
  */
 
 import { Hono } from "hono";
+import { resolveConfig } from "../../config.js";
 import { getSqlite } from "../../domain/db/client.js";
 import {
   toJson,
@@ -14,7 +15,9 @@ import {
 } from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
-import { publishRunStatus } from "../../events/live-events.js";
+import { publishAgentStatus, publishRunStatus } from "../../events/live-events.js";
+import { setWakeupRequestStatus } from "../../workflows/run-finalizers.js";
+import { cancelWorkflowRun, WorkflowRunServiceError } from "../../workflows/run-service.js";
 
 export function runRoutes() {
   const app = new Hono<AppEnv>();
@@ -71,6 +74,7 @@ export function runRoutes() {
     const id = c.req.param("id") as string;
     const db = getSqlite();
     const { limit, offset } = paginate(c);
+    const afterSeq = Math.max(Number(c.req.query("afterSeq") ?? 0) || 0, 0);
 
     const run = db.prepare("SELECT id, company_id FROM heartbeat_runs WHERE id = ?").get(id) as any;
     if (!run) {
@@ -81,9 +85,9 @@ export function runRoutes() {
 
     const rows = db
       .prepare(
-        "SELECT * FROM heartbeat_run_events WHERE run_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?"
+        "SELECT * FROM heartbeat_run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ? OFFSET ?"
       )
-      .all(id, limit, offset);
+      .all(id, afterSeq, limit, offset);
 
     return c.json(rows.map((r) => toJson(enrichRow(r, "heartbeatRun"))));
   });
@@ -102,23 +106,45 @@ export function runRoutes() {
     const accessError = requireCompanyAccess(c, run.company_id);
     if (accessError) return accessError;
 
+    const offset = Math.max(Number(c.req.query("offset") ?? 0) || 0, 0);
+    const limitBytes = Math.min(Number(c.req.query("limitBytes") ?? 256000) || 256000, 1_000_000);
+
     const logs = db
       .prepare("SELECT * FROM run_logs WHERE run_id = ? ORDER BY created_at ASC")
-      .all(id);
+      .all(id) as any[];
+    const content = logs
+      .map((row) =>
+        JSON.stringify({
+          ts: row.data && typeof row.data === "string"
+            ? (() => {
+                try {
+                  const parsed = JSON.parse(row.data);
+                  return typeof parsed.ts === "string" ? parsed.ts : new Date(Number(row.created_at ?? nowEpoch()) * 1000).toISOString();
+                } catch {
+                  return new Date(Number(row.created_at ?? nowEpoch()) * 1000).toISOString();
+                }
+              })()
+            : new Date(Number(row.created_at ?? nowEpoch()) * 1000).toISOString(),
+          stream: row.level === "error" ? "stderr" : "stdout",
+          chunk: row.message ?? "",
+        }),
+      )
+      .join("\n")
+      .concat(logs.length > 0 ? "\n" : "");
+    const chunk = content.slice(offset, offset + limitBytes);
+    const nextOffset = offset + chunk.length < content.length ? offset + chunk.length : undefined;
 
     return c.json({
-        runId: id,
-        logStore: run.log_store,
-        logRef: run.log_ref,
-        logBytes: run.log_bytes,
-        stdoutExcerpt: run.stdout_excerpt,
-        stderrExcerpt: run.stderr_excerpt,
-        entries: logs.map((r) => toJson(enrichRow(r, "runLog"))),
-      });
+      runId: id,
+      store: run.log_store ?? "inline",
+      logRef: run.log_ref ?? id,
+      content: chunk,
+      ...(nextOffset === undefined ? {} : { nextOffset }),
+    });
   });
 
   // POST /heartbeat-runs/:id/cancel — cancel run
-  app.post("/heartbeat-runs/:id/cancel", (c) => {
+  app.post("/heartbeat-runs/:id/cancel", async (c) => {
     const id = c.req.param("id") as string;
     const db = getSqlite();
 
@@ -141,11 +167,59 @@ export function runRoutes() {
     }
 
     const now = nowEpoch();
+    let gatewayCancelWarning: string | null = null;
+    try {
+      await cancelWorkflowRun(resolveConfig(), id);
+    } catch (error) {
+      if (error instanceof WorkflowRunServiceError && error.code === "RUN_NOT_ACTIVE") {
+        // Local projection-only cancellation still applies.
+      } else {
+        gatewayCancelWarning = error instanceof Error ? error.message : String(error);
+        console.warn("[paperclip-smithers] cancel RPC failed; applying local cancellation projection", {
+          runId: id,
+          warning: gatewayCancelWarning,
+        });
+      }
+    }
+
     db.prepare(
       "UPDATE heartbeat_runs SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ?"
     ).run(now, now, id);
+    db.prepare(
+      `UPDATE agents
+       SET status = 'active', updated_at = ?
+       WHERE id = ? AND company_id = ? AND status = 'running'`,
+    ).run(now, run.agent_id, run.company_id);
+
+    if (run.issue_id) {
+      db.prepare(
+        `UPDATE issues
+         SET status = CASE WHEN checkout_run_id = ? AND status = 'in_progress' THEN 'todo' ELSE status END,
+             agent_assignee_id = CASE WHEN checkout_run_id = ? THEN NULL ELSE agent_assignee_id END,
+             checkout_run_id = CASE WHEN checkout_run_id = ? THEN NULL ELSE checkout_run_id END,
+             execution_run_id = CASE WHEN execution_run_id = ? THEN NULL ELSE execution_run_id END,
+             execution_agent_key = CASE WHEN execution_run_id = ? OR checkout_run_id = ? THEN NULL ELSE execution_agent_key END,
+             execution_lock_at = CASE WHEN execution_run_id = ? OR checkout_run_id = ? THEN NULL ELSE execution_lock_at END,
+             updated_at = ?
+         WHERE id = ? AND company_id = ?`,
+      ).run(id, id, id, id, id, id, id, id, now, run.issue_id, run.company_id);
+    }
+
+    setWakeupRequestStatus(db, {
+      wakeupRequestId: run.wakeup_request_id ?? null,
+      status: "cancelled",
+      runId: id,
+      now,
+      error: "Cancelled by user request",
+    });
 
     const updated = db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(id) as any;
+    publishAgentStatus(updated.company_id, {
+      agentId: updated.agent_id,
+      status: "active",
+      runId: updated.id,
+      updatedAt: new Date(now * 1000).toISOString(),
+    });
     publishRunStatus(updated.company_id, {
       runId: updated.id,
       agentId: updated.agent_id,
@@ -154,6 +228,7 @@ export function runRoutes() {
       status: updated.status,
       triggerDetail: updated.trigger_detail ?? null,
       source: updated.source ?? null,
+      ...(gatewayCancelWarning ? { gatewayWarning: gatewayCancelWarning } : {}),
       finishedAt: new Date(now * 1000).toISOString(),
     });
     return c.json(toJson(enrichRow(updated, "heartbeatRun")));

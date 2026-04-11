@@ -56,10 +56,14 @@ export const assetService = {
   },
 
   /** Fetch an asset by id. */
-  getById(id: string) {
-    const row = db()
-      .prepare("SELECT * FROM assets WHERE id = ?")
-      .get(id) as Record<string, any> | undefined;
+  getById(id: string, companyId?: string) {
+    const row = companyId
+      ? (db()
+          .prepare("SELECT * FROM assets WHERE id = ? AND company_id = ?")
+          .get(id, companyId) as Record<string, any> | undefined)
+      : (db()
+          .prepare("SELECT * FROM assets WHERE id = ?")
+          .get(id) as Record<string, any> | undefined);
     return row ? toCamel(row) : null;
   },
 

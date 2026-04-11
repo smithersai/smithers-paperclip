@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { stat, readFile } from "node:fs/promises";
 import { resolve, relative, sep } from "node:path";
 import { defineTool, getDefinedToolMetadata } from "smithers-orchestrator";
+import { pluginManifestV1Schema } from "@paperclipai/shared";
 import { z } from "zod";
 import { executePluginTool } from "./sandbox.js";
 
@@ -24,12 +25,68 @@ export type PluginToolManifest = {
   idempotent: boolean;
 };
 
+export type PluginJobManifest = {
+  jobKey: string;
+  displayName: string;
+  description?: string;
+  schedule?: string;
+};
+
+export type PluginWebhookManifest = {
+  endpointKey: string;
+  displayName: string;
+  description?: string;
+};
+
+export type PluginUiSlotManifest = {
+  type: string;
+  id: string;
+  displayName: string;
+  exportName: string;
+  entityTypes?: string[];
+  routePath?: string;
+  order?: number;
+};
+
+export type PluginLauncherManifest = {
+  id: string;
+  displayName: string;
+  description?: string;
+  placementZone: string;
+  exportName?: string;
+  entityTypes?: string[];
+  order?: number;
+  action: {
+    type: string;
+    target: string;
+    params?: Record<string, unknown>;
+  };
+  render?: {
+    environment: string;
+    bounds?: string;
+  };
+};
+
 export type PluginManifest = {
+  id: string;
   name: string;
   version: string;
   capabilities: string[];
   entrypoint: string;
+  entrypoints: {
+    worker: string;
+    ui?: string;
+  };
   tools: PluginToolManifest[];
+  jobs: PluginJobManifest[];
+  webhooks: PluginWebhookManifest[];
+  ui: {
+    slots: PluginUiSlotManifest[];
+    launchers: PluginLauncherManifest[];
+  };
+  launchers: PluginLauncherManifest[];
+  instanceConfigSchema?: JsonObject;
+  minimumHostVersion?: string;
   displayName?: string;
   description?: string;
   author?: string;
@@ -48,6 +105,7 @@ export type LoadedPluginMetadata = {
   manifest: PluginManifest;
   packagePath: string;
   entrypointPath: string;
+  uiEntrypointPath: string | null;
 };
 
 export type PluginToolRegistration = {
@@ -163,7 +221,188 @@ function validateToolManifest(value: unknown, index: number, pluginCapabilities:
   };
 }
 
-export function validatePluginManifest(value: unknown): PluginManifest {
+function validateJobManifest(value: unknown, index: number): PluginJobManifest {
+  if (!isObject(value)) {
+    throw new PluginManifestValidationError(`jobs[${index}] must be an object`);
+  }
+  return {
+    jobKey: assertString(value.jobKey, `jobs[${index}].jobKey`),
+    displayName: assertString(value.displayName, `jobs[${index}].displayName`),
+    description: optionalString(value.description),
+    schedule: optionalString(value.schedule),
+  };
+}
+
+function validateWebhookManifest(value: unknown, index: number): PluginWebhookManifest {
+  if (!isObject(value)) {
+    throw new PluginManifestValidationError(`webhooks[${index}] must be an object`);
+  }
+  return {
+    endpointKey: assertString(value.endpointKey, `webhooks[${index}].endpointKey`),
+    displayName: assertString(value.displayName, `webhooks[${index}].displayName`),
+    description: optionalString(value.description),
+  };
+}
+
+function validateUiSlotManifest(value: unknown, index: number): PluginUiSlotManifest {
+  if (!isObject(value)) {
+    throw new PluginManifestValidationError(`ui.slots[${index}] must be an object`);
+  }
+
+  return {
+    type: assertString(value.type, `ui.slots[${index}].type`),
+    id: assertString(value.id, `ui.slots[${index}].id`),
+    displayName: assertString(value.displayName, `ui.slots[${index}].displayName`),
+    exportName: assertString(value.exportName, `ui.slots[${index}].exportName`),
+    entityTypes: value.entityTypes ? stringArray(value.entityTypes, `ui.slots[${index}].entityTypes`) : undefined,
+    routePath: optionalString(value.routePath),
+    order: typeof value.order === "number" && Number.isFinite(value.order) ? Math.trunc(value.order) : undefined,
+  };
+}
+
+function validateLauncherManifest(value: unknown, index: number, field: string): PluginLauncherManifest {
+  if (!isObject(value)) {
+    throw new PluginManifestValidationError(`${field}[${index}] must be an object`);
+  }
+
+  const action = isObject(value.action) ? value.action : null;
+  if (!action) {
+    throw new PluginManifestValidationError(`${field}[${index}].action must be an object`);
+  }
+
+  return {
+    id: assertString(value.id, `${field}[${index}].id`),
+    displayName: assertString(value.displayName, `${field}[${index}].displayName`),
+    description: optionalString(value.description),
+    placementZone: assertString(value.placementZone, `${field}[${index}].placementZone`),
+    exportName: optionalString(value.exportName),
+    entityTypes: value.entityTypes ? stringArray(value.entityTypes, `${field}[${index}].entityTypes`) : undefined,
+    order: typeof value.order === "number" && Number.isFinite(value.order) ? Math.trunc(value.order) : undefined,
+    action: {
+      type: assertString(action.type, `${field}[${index}].action.type`),
+      target: assertString(action.target, `${field}[${index}].action.target`),
+      params: isObject(action.params) ? action.params : undefined,
+    },
+    render: isObject(value.render)
+      ? {
+          environment: assertString(value.render.environment, `${field}[${index}].render.environment`),
+          bounds: optionalString(value.render.bounds),
+        }
+      : undefined,
+  };
+}
+
+function normalizeManifestV1(value: unknown): PluginManifest | null {
+  const parsed = pluginManifestV1Schema.safeParse(value);
+  if (!parsed.success) {
+    return null;
+  }
+
+  const manifest = parsed.data;
+  const pluginCapabilities = new Set(manifest.capabilities);
+
+  const tools: PluginToolManifest[] = (manifest.tools ?? []).map((tool) => {
+    const sideEffect = typeof (tool as any).sideEffect === "boolean" ? (tool as any).sideEffect : false;
+    const idempotent = typeof (tool as any).idempotent === "boolean" ? (tool as any).idempotent : !sideEffect;
+    return {
+      name: tool.name,
+      description: tool.description,
+      exportName: typeof (tool as any).exportName === "string" && (tool as any).exportName.trim() !== ""
+        ? (tool as any).exportName.trim()
+        : defaultExportName(tool.name),
+      capabilities: pluginCapabilities.has("agent.tools.register") ? ["agent.tools.register"] : [],
+      inputSchema: isObject(tool.parametersSchema)
+        ? tool.parametersSchema
+        : { type: "object", additionalProperties: true },
+      sideEffect,
+      idempotent,
+    };
+  });
+
+  return {
+    id: manifest.id,
+    name: manifest.id,
+    version: manifest.version,
+    capabilities: [...manifest.capabilities],
+    entrypoint: manifest.entrypoints.worker,
+    entrypoints: {
+      worker: manifest.entrypoints.worker,
+      ui: manifest.entrypoints.ui,
+    },
+    tools,
+    jobs: [...(manifest.jobs ?? [])].map((job) => ({
+      jobKey: job.jobKey,
+      displayName: job.displayName,
+      description: job.description,
+      schedule: job.schedule,
+    })),
+    webhooks: [...(manifest.webhooks ?? [])].map((webhook) => ({
+      endpointKey: webhook.endpointKey,
+      displayName: webhook.displayName,
+      description: webhook.description,
+    })),
+    ui: {
+      slots: [...(manifest.ui?.slots ?? [])].map((slot) => ({
+        type: slot.type,
+        id: slot.id,
+        displayName: slot.displayName,
+        exportName: slot.exportName,
+        entityTypes: slot.entityTypes,
+        routePath: slot.routePath,
+        order: slot.order,
+      })),
+      launchers: [...(manifest.ui?.launchers ?? [])].map((launcher) => ({
+        id: launcher.id,
+        displayName: launcher.displayName,
+        description: launcher.description,
+        placementZone: launcher.placementZone,
+        exportName: launcher.exportName,
+        entityTypes: launcher.entityTypes,
+        order: launcher.order,
+        action: {
+          type: launcher.action.type,
+          target: launcher.action.target,
+          params: launcher.action.params,
+        },
+        render: launcher.render
+          ? {
+              environment: launcher.render.environment,
+              bounds: launcher.render.bounds,
+            }
+          : undefined,
+      })),
+    },
+    launchers: [...(manifest.launchers ?? [])].map((launcher) => ({
+      id: launcher.id,
+      displayName: launcher.displayName,
+      description: launcher.description,
+      placementZone: launcher.placementZone,
+      exportName: launcher.exportName,
+      entityTypes: launcher.entityTypes,
+      order: launcher.order,
+      action: {
+        type: launcher.action.type,
+        target: launcher.action.target,
+        params: launcher.action.params,
+      },
+      render: launcher.render
+        ? {
+            environment: launcher.render.environment,
+            bounds: launcher.render.bounds,
+          }
+        : undefined,
+    })),
+    instanceConfigSchema: manifest.instanceConfigSchema,
+    minimumHostVersion: manifest.minimumHostVersion ?? manifest.minimumPaperclipVersion,
+    displayName: manifest.displayName,
+    description: manifest.description,
+    author: manifest.author,
+    categories: [...manifest.categories],
+    apiVersion: manifest.apiVersion,
+  };
+}
+
+function normalizeLegacyManifest(value: unknown): PluginManifest {
   if (!isObject(value)) {
     throw new PluginManifestValidationError("manifest must be a JSON object");
   }
@@ -178,24 +417,61 @@ export function validatePluginManifest(value: unknown): PluginManifest {
   if (value.tools !== undefined && !Array.isArray(value.tools)) {
     throw new PluginManifestValidationError("tools must be an array when provided");
   }
+  if (value.jobs !== undefined && !Array.isArray(value.jobs)) {
+    throw new PluginManifestValidationError("jobs must be an array when provided");
+  }
+  if (value.webhooks !== undefined && !Array.isArray(value.webhooks)) {
+    throw new PluginManifestValidationError("webhooks must be an array when provided");
+  }
+
+  const ui = isObject(value.ui) ? value.ui : {};
+  const uiSlotsRaw = Array.isArray(ui.slots) ? ui.slots : [];
+  const uiLaunchersRaw = Array.isArray(ui.launchers) ? ui.launchers : [];
+  const launchersRaw = Array.isArray(value.launchers) ? value.launchers : [];
 
   const capabilitySet = new Set(capabilities);
   const tools = (value.tools ?? []).map((tool, index) =>
     validateToolManifest(tool, index, capabilitySet),
   );
 
+  const entrypoints = isObject(value.entrypoints)
+    ? value.entrypoints
+    : { worker: entrypoint, ui: optionalString(value.uiEntrypoint) };
+
   return {
+    id: name,
     name,
     version,
     capabilities,
     entrypoint,
+    entrypoints: {
+      worker: assertString(entrypoints.worker, "entrypoints.worker"),
+      ui: optionalString(entrypoints.ui),
+    },
     tools,
+    jobs: (value.jobs ?? []).map((job, index) => validateJobManifest(job, index)),
+    webhooks: (value.webhooks ?? []).map((webhook, index) => validateWebhookManifest(webhook, index)),
+    ui: {
+      slots: uiSlotsRaw.map((slot, index) => validateUiSlotManifest(slot, index)),
+      launchers: uiLaunchersRaw.map((launcher, index) => validateLauncherManifest(launcher, index, "ui.launchers")),
+    },
+    launchers: launchersRaw.map((launcher, index) => validateLauncherManifest(launcher, index, "launchers")),
+    instanceConfigSchema: isObject(value.instanceConfigSchema) ? value.instanceConfigSchema : undefined,
+    minimumHostVersion: optionalString(value.minimumHostVersion),
     displayName: optionalString(value.displayName),
     description: optionalString(value.description),
     author: optionalString(value.author),
     categories,
     apiVersion,
   };
+}
+
+export function validatePluginManifest(value: unknown): PluginManifest {
+  const normalizedV1 = normalizeManifestV1(value);
+  if (normalizedV1) {
+    return normalizedV1;
+  }
+  return normalizeLegacyManifest(value);
 }
 
 function assertInsideDirectory(rootPath: string, childPath: string, field: string) {
@@ -321,7 +597,7 @@ function createToolRegistration(
 
 export async function loadPluginFromDirectory(
   directoryPath: string,
-  options: { pluginId?: string } = {},
+  options: { pluginId?: string; packageName?: string } = {},
 ): Promise<LoadedPlugin> {
   const packagePath = resolve(directoryPath);
   const packageStat = await stat(packagePath).catch(() => null);
@@ -354,10 +630,19 @@ export async function loadPluginFromDirectory(
     throw new PluginManifestValidationError("entrypoint must be an existing file");
   }
 
+  const uiEntrypoint = manifest.entrypoints.ui ? resolve(packagePath, manifest.entrypoints.ui) : null;
+  if (uiEntrypoint) {
+    assertInsideDirectory(packagePath, uiEntrypoint, "entrypoints.ui");
+    const uiStat = await stat(uiEntrypoint).catch(() => null);
+    if (!uiStat || (!uiStat.isFile() && !uiStat.isDirectory())) {
+      throw new PluginManifestValidationError("entrypoints.ui must be an existing file or directory");
+    }
+  }
+
   const metadata: LoadedPluginMetadata = {
     id: options.pluginId ?? randomUUID(),
-    pluginKey: manifest.name,
-    packageName: manifest.name,
+    pluginKey: manifest.id,
+    packageName: options.packageName ?? manifest.name,
     version: manifest.version,
     apiVersion: manifest.apiVersion,
     categories: manifest.categories,
@@ -365,6 +650,7 @@ export async function loadPluginFromDirectory(
     manifest,
     packagePath,
     entrypointPath,
+    uiEntrypointPath: uiEntrypoint,
   };
 
   return {

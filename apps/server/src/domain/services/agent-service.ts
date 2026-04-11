@@ -9,6 +9,12 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
+import {
+  assertAgentMayPause,
+  assertAgentMayResume,
+  detectReportingCycle,
+  isAgentShortnameAvailable,
+} from "./invariants.js";
 
 function db() {
   return getSqlite();
@@ -24,6 +30,24 @@ function hydrateAgent(row: Record<string, any>): Record<string, any> {
 }
 
 export const agentService = {
+  assertShortnameAvailable(companyId: string, urlKey: string, excludeId?: string) {
+    const rows = excludeId
+      ? (db()
+          .prepare("SELECT url_key, status FROM agents WHERE company_id = ? AND url_key = ? AND id != ?")
+          .all(companyId, urlKey, excludeId) as Array<{ url_key: string; status: string | null }>)
+      : (db()
+          .prepare("SELECT url_key, status FROM agents WHERE company_id = ? AND url_key = ?")
+          .all(companyId, urlKey) as Array<{ url_key: string; status: string | null }>);
+
+    const available = isAgentShortnameAvailable(
+      urlKey,
+      rows.map((row) => ({ urlKey: row.url_key, status: row.status })),
+    );
+    if (!available) {
+      throw new Error(`Agent with url_key "${urlKey}" already exists in this company`);
+    }
+  },
+
   /** List agents for a company. */
   list(companyId: string) {
     const rows = db()
@@ -61,13 +85,13 @@ export const agentService = {
     const now = nowEpoch();
     const urlKey = this.generateUrlKey(data.name);
 
-    // Validate urlKey uniqueness within company
-    const existing = db()
-      .prepare("SELECT id FROM agents WHERE company_id = ? AND url_key = ?")
-      .get(companyId, urlKey);
-    if (existing) {
-      throw new Error(`Agent with url_key "${urlKey}" already exists in this company`);
+    const company = db().prepare("SELECT id FROM companies WHERE id = ?").get(companyId);
+    if (!company) {
+      throw new Error(`Company not found: ${companyId}`);
     }
+
+    // Shortnames collide only against non-terminated agents.
+    this.assertShortnameAvailable(companyId, urlKey);
 
     // Validate reportsTo: must be in same company and no cycles
     if (data.reportsTo) {
@@ -118,12 +142,7 @@ export const agentService = {
     // If urlKey is changing, validate uniqueness
     if (data.name !== undefined) {
       const newUrlKey = this.generateUrlKey(data.name);
-      const existing = db()
-        .prepare("SELECT id FROM agents WHERE company_id = ? AND url_key = ? AND id != ?")
-        .get(companyId, newUrlKey, id);
-      if (existing) {
-        throw new Error(`Agent with url_key "${newUrlKey}" already exists in this company`);
-      }
+      this.assertShortnameAvailable(companyId, newUrlKey, id);
       data.urlKey = newUrlKey;
     }
 
@@ -172,6 +191,10 @@ export const agentService = {
 
   /** Pause an agent. */
   pause(companyId: string, id: string, reason?: string) {
+    const current = this.getById(companyId, id);
+    if (!current) return null;
+    assertAgentMayPause(current.status);
+
     const now = nowEpoch();
     db()
       .prepare(
@@ -183,6 +206,10 @@ export const agentService = {
 
   /** Resume a paused agent. */
   resume(companyId: string, id: string) {
+    const current = this.getById(companyId, id);
+    if (!current) return null;
+    assertAgentMayResume(current.status);
+
     const now = nowEpoch();
     db()
       .prepare(
@@ -224,19 +251,14 @@ export const agentService = {
 
   /** Validate that a manager assignment will not create an agent cycle. */
   validateNoCycles(companyId: string, agentId: string, newManagerId: string) {
-    // Walk from newManagerId up the chain. If we ever reach agentId, there's a cycle.
-    let current: string | null = newManagerId;
-    const visited = new Set<string>();
-    while (current) {
-      if (current === agentId) {
-        throw new Error("Cycle detected in reporting chain");
-      }
-      if (visited.has(current)) break; // already visited, no cycle involving agentId
-      visited.add(current);
+    const hasCycle = detectReportingCycle(agentId, newManagerId, (currentId) => {
       const row = db()
         .prepare("SELECT reports_to FROM agents WHERE id = ? AND company_id = ?")
-        .get(current, companyId) as { reports_to: string | null } | undefined;
-      current = row?.reports_to ?? null;
+        .get(currentId, companyId) as { reports_to: string | null } | undefined;
+      return row?.reports_to ?? null;
+    });
+    if (hasCycle) {
+      throw new Error("Cycle detected in reporting chain");
     }
   },
 

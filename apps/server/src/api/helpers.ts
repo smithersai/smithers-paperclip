@@ -137,6 +137,7 @@ export function enrichRow(row: any, entityType?: string): any {
     "resultJson", "contextSnapshot", "metadataJson", "stopPolicy",
     "manifestJson", "configJson", "valueJson", "headers", "changedKeys",
     "beforeConfig", "afterConfig",
+    "targetSummary", "payloadSnapshot", "redactionSummary", "privacy", "integrity",
   ];
   const out = { ...camelizeRow(row) };
   for (const field of jsonFields) {

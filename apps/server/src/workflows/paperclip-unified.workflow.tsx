@@ -17,14 +17,25 @@ import {
 } from "smithers-orchestrator";
 import { resolveConfig } from "../config.js";
 import { fromAgentRecord } from "../agents/factory.js";
+import {
+  applyRuntimeSessionHint,
+  loadRuntimeSessionHint,
+  persistRuntimeSessionProjection,
+  projectHeartbeatRunSession,
+  runtimeTaskKey,
+} from "../agents/runtime-session.js";
 import { getSqlite } from "../domain/db/client.js";
 import { issueService } from "../domain/services/issue-service.js";
 import { agentInstructionService } from "../domain/services/agent-instruction-service.js";
+import { budgetService } from "../domain/services/budget-service.js";
+import { secretService } from "../domain/services/secret-service.js";
+import { pluginRegistryService } from "../plugins/registry.js";
 import {
   portabilityService,
   type CollisionStrategy,
   type PortabilityInclude,
 } from "../domain/services/portability-service.js";
+import { redactSensitiveFields } from "../domain/services/redaction.js";
 import { paperclipProductToolNames, registerTools } from "../tools/registry.js";
 import {
   heartbeatTaskMemoryConfig,
@@ -269,14 +280,18 @@ type ParsedCron = {
 const ROUTINE_CATCH_UP_CAP = Number.parseInt(process.env.ROUTINE_CATCH_UP_CAP ?? "5", 10) || 5;
 const routineSchemaEnsured = new WeakSet<object>();
 const paperclipProductTools = registerTools();
-const heartbeatAllowTools = [
+const baseHeartbeatAllowTools = [
   "read",
   "write",
   "edit",
   "grep",
   "bash",
-  ...paperclipProductToolNames,
 ];
+
+function heartbeatAllowTools(): string[] {
+  const pluginToolNames = Object.keys(pluginRegistryService.runtimeToolMapSync());
+  return Array.from(new Set([...baseHeartbeatAllowTools, ...paperclipProductToolNames, ...pluginToolNames]));
+}
 
 export default smithers((ctx: any) => {
   const route = ctx.outputMaybe(outputs.workflowRoute, { nodeId: "route" }) as RouteOutput | undefined;
@@ -334,8 +349,9 @@ function DecisionTable(props: { rules: Array<{ when: boolean; then: any }>; defa
 function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
   const agentStatusCheck = ctx.outputMaybe(outputs.heartbeatPreflightCheck, { nodeId: "hb.preflight.agent-status" });
   const budgetCheck = ctx.outputMaybe(outputs.heartbeatPreflightCheck, { nodeId: "hb.preflight.budget" });
+  const wakePolicyCheck = ctx.outputMaybe(outputs.heartbeatPreflightCheck, { nodeId: "hb.preflight.wake-policy" });
   const concurrencyCheck = ctx.outputMaybe(outputs.heartbeatPreflightCheck, { nodeId: "hb.preflight.concurrency" });
-  const preflightChecksReady = Boolean(agentStatusCheck && budgetCheck && concurrencyCheck);
+  const preflightChecksReady = Boolean(agentStatusCheck && budgetCheck && wakePolicyCheck && concurrencyCheck);
   const preflight = ctx.outputMaybe(outputs.preflight, { nodeId: "hb.preflight" });
   const checkout = ctx.outputMaybe(outputs.checkout, { nodeId: "hb.checkout" });
   const execution = ctx.outputMaybe(outputs.execution, { nodeId: "hb.execute" });
@@ -358,8 +374,9 @@ function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
       id="hb.execute"
       output={outputs.execution}
       agent={executionAgent}
-      allowTools={heartbeatAllowTools}
+      allowTools={heartbeatAllowTools()}
       timeoutMs={preflight.timeoutMs}
+      retries={heartbeatRuntimeRetries(preflight.runtimeType, preflight.runtimeConfig)}
       memory={heartbeatTaskMemoryConfig({
         companyId: input.companyId,
         agentId: input.agentId,
@@ -375,7 +392,7 @@ function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
         },
       }}
     >
-      {buildHeartbeatPrompt(input, preflight, checkout)}
+      {buildHeartbeatPrompt(ctx.runId, input, preflight, checkout)}
     </Task>
   ) : null;
 
@@ -383,12 +400,15 @@ function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
     <TryCatchFinally
       try={
         <Sequence>
-          <Parallel id="hb.preflight.checks" maxConcurrency={3}>
+          <Parallel id="hb.preflight.checks" maxConcurrency={4}>
             <Task key="hb.preflight.agent-status" id="hb.preflight.agent-status" output={outputs.heartbeatPreflightCheck}>
               {() => checkHeartbeatAgentStatusInline(input)}
             </Task>
             <Task key="hb.preflight.budget" id="hb.preflight.budget" output={outputs.heartbeatPreflightCheck}>
               {() => checkHeartbeatBudgetInline(input)}
+            </Task>
+            <Task key="hb.preflight.wake-policy" id="hb.preflight.wake-policy" output={outputs.heartbeatPreflightCheck}>
+              {() => checkHeartbeatWakePolicyInline(input)}
             </Task>
             <Task key="hb.preflight.concurrency" id="hb.preflight.concurrency" output={outputs.heartbeatPreflightCheck}>
               {() => checkHeartbeatConcurrencyInline(input)}
@@ -400,6 +420,7 @@ function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
               {() => runHeartbeatPreflight(ctx.runId, input, {
                 agentStatus: agentStatusCheck,
                 budget: budgetCheck,
+                wakePolicy: wakePolicyCheck,
                 concurrency: concurrencyCheck,
               })}
             </Task>
@@ -435,7 +456,7 @@ function HeartbeatBranch({ ctx, input }: { ctx: any; input: HeartbeatInput }) {
       }
       catch={(error: any) => (
         <Task id="hb.error" output={outputs.runResult}>
-          {() => handleHeartbeatError(ctx.runId, input, error)}
+          {() => handleHeartbeatError(ctx.runId, input, error, preflight)}
         </Task>
       )}
     />
@@ -1253,14 +1274,85 @@ function checkHeartbeatBudgetInline(input: HeartbeatInput) {
   });
 }
 
+function checkHeartbeatWakePolicyInline(input: HeartbeatInput) {
+  const db = getSqlite();
+  const agent = db
+    .prepare("SELECT runtime_config FROM agents WHERE id = ? AND company_id = ?")
+    .get(input.agentId, input.companyId) as { runtime_config?: unknown } | undefined;
+  if (!agent) {
+    return heartbeatPreflightCheck("wake_policy", true, null, {});
+  }
+
+  const runtimeConfig = parseRuntimeConfig(agent.runtime_config);
+  const policy = parseJsonObject(runtimeConfig.heartbeat) ?? {};
+  const allowedSources = Array.isArray(policy.allowedSources)
+    ? policy.allowedSources.filter((value): value is string => typeof value === "string")
+    : [];
+
+  if (input.source === "timer" && policy.enabled === false) {
+    return heartbeatPreflightCheck("wake_policy", false, "Timer heartbeat is disabled for this agent", {
+      policy,
+    });
+  }
+  if (input.source === "assignment" && policy.wakeOnAssignment === false) {
+    return heartbeatPreflightCheck("wake_policy", false, "Assignment wakeups are disabled for this agent", {
+      policy,
+    });
+  }
+  if (allowedSources.length > 0 && !allowedSources.includes(input.source)) {
+    return heartbeatPreflightCheck("wake_policy", false, `Wake source '${input.source}' is disabled by policy`, {
+      policy,
+      allowedSources,
+    });
+  }
+
+  return heartbeatPreflightCheck("wake_policy", true, null, {
+    policy,
+  });
+}
+
+function recoverOrphanedAgentStateInline(companyId: string, agentId: string) {
+  const db = getSqlite();
+  const activeRun = db.prepare(
+    `SELECT id FROM heartbeat_runs
+     WHERE company_id = ? AND agent_id = ? AND status IN ('queued', 'running')
+     ORDER BY created_at DESC
+     LIMIT 1`,
+  ).get(companyId, agentId) as { id: string } | undefined;
+  if (activeRun) return false;
+
+  const now = nowEpoch();
+  db.prepare("UPDATE agents SET status = 'active', updated_at = ? WHERE id = ? AND company_id = ? AND status = 'running'")
+    .run(now, agentId, companyId);
+  db.prepare(
+    `UPDATE issues
+     SET execution_lock_at = NULL,
+         updated_at = ?
+     WHERE company_id = ?
+       AND agent_assignee_id = ?
+       AND execution_lock_at IS NOT NULL
+       AND (
+         execution_run_id IS NULL OR execution_run_id NOT IN (
+           SELECT id FROM heartbeat_runs
+           WHERE company_id = ? AND agent_id = ? AND status IN ('queued', 'running')
+         )
+       )`,
+  ).run(now, companyId, agentId, companyId, agentId);
+  return true;
+}
+
 function checkHeartbeatConcurrencyInline(input: HeartbeatInput) {
-  const agent = getSqlite()
+  const db = getSqlite();
+  const agent = db
     .prepare("SELECT status FROM agents WHERE id = ? AND company_id = ?")
     .get(input.agentId, input.companyId) as any;
   if (!agent) {
     return heartbeatPreflightCheck("concurrency", true, null, {});
   }
   if (agent.status === "running") {
+    if (recoverOrphanedAgentStateInline(input.companyId, input.agentId)) {
+      return heartbeatPreflightCheck("concurrency", true, null, { recovered: true });
+    }
     return heartbeatPreflightCheck("concurrency", false, "Agent is running", {});
   }
   return heartbeatPreflightCheck("concurrency", true, null, {});
@@ -1269,34 +1361,62 @@ function checkHeartbeatConcurrencyInline(input: HeartbeatInput) {
 function runHeartbeatPreflight(
   runId: string,
   input: HeartbeatInput,
-  checks: { agentStatus: any; budget: any; concurrency: any },
+  checks: { agentStatus: any; budget: any; wakePolicy: any; concurrency: any },
 ) {
   const db = getSqlite();
   const agentData = parseJsonObject(checks.agentStatus?.data) ?? {};
   const budgetData = parseJsonObject(checks.budget?.data) ?? {};
   const projectId = asString(agentData.projectId) ?? asString(budgetData.projectId) ?? null;
   const runtimeType = asString(agentData.runtimeType) ?? "unknown";
-  const runtimeConfig = parseJsonObject(agentData.runtimeConfig) ?? {};
+  const runtimeConfig = resolveRuntimeConfigAtRuntime(
+    input.companyId,
+    parseJsonObject(agentData.runtimeConfig) ?? {},
+  );
+  const taskSessionKey = runtimeTaskKey(input.issueId);
+  const sessionHint = loadRuntimeSessionHint(db, {
+    agentId: input.agentId,
+    taskKey: taskSessionKey,
+  });
+  const runtimeConfigWithSession = applyRuntimeSessionHint(runtimeConfig, sessionHint);
 
   if (!checks.agentStatus?.allowed) {
     return blockedPreflight(input, checks.agentStatus?.reason ?? "Agent preflight failed", {
       projectId,
       runtimeType,
-      runtimeConfig,
+      runtimeConfig: runtimeConfigWithSession,
+      taskSessionKey,
+      sessionIdBefore: sessionHint.sessionId,
+      sessionDisplayIdBefore: sessionHint.sessionDisplayId,
     });
   }
   if (!checks.budget?.allowed) {
     return blockedPreflight(input, checks.budget?.reason ?? "Budget hard stop active", {
       projectId,
       runtimeType,
-      runtimeConfig,
+      runtimeConfig: runtimeConfigWithSession,
+      taskSessionKey,
+      sessionIdBefore: sessionHint.sessionId,
+      sessionDisplayIdBefore: sessionHint.sessionDisplayId,
+    });
+  }
+  if (!checks.wakePolicy?.allowed) {
+    return blockedPreflight(input, checks.wakePolicy?.reason ?? "Wake policy denied heartbeat", {
+      projectId,
+      runtimeType,
+      runtimeConfig: runtimeConfigWithSession,
+      taskSessionKey,
+      sessionIdBefore: sessionHint.sessionId,
+      sessionDisplayIdBefore: sessionHint.sessionDisplayId,
     });
   }
   if (!checks.concurrency?.allowed) {
     return blockedPreflight(input, checks.concurrency?.reason ?? "Agent concurrency limit active", {
       projectId,
       runtimeType,
-      runtimeConfig,
+      runtimeConfig: runtimeConfigWithSession,
+      taskSessionKey,
+      sessionIdBefore: sessionHint.sessionId,
+      sessionDisplayIdBefore: sessionHint.sessionDisplayId,
     });
   }
 
@@ -1313,7 +1433,10 @@ function runHeartbeatPreflight(
     return blockedPreflight(input, "Agent concurrency changed before heartbeat claim", {
       projectId,
       runtimeType,
-      runtimeConfig,
+      runtimeConfig: runtimeConfigWithSession,
+      taskSessionKey,
+      sessionIdBefore: sessionHint.sessionId,
+      sessionDisplayIdBefore: sessionHint.sessionDisplayId,
     });
   }
 
@@ -1324,13 +1447,19 @@ function runHeartbeatPreflight(
     issueId: input.issueId || null,
     projectId,
     runtimeType,
-    runtimeConfig,
-    timeoutMs: typeof runtimeConfig.timeoutMs === "number" ? runtimeConfig.timeoutMs : 30 * 60 * 1000,
+    runtimeConfig: runtimeConfigWithSession,
+    timeoutMs:
+      typeof runtimeConfigWithSession.timeoutMs === "number"
+        ? runtimeConfigWithSession.timeoutMs
+        : 30 * 60 * 1000,
+    taskSessionKey,
+    sessionIdBefore: sessionHint.sessionId,
+    sessionDisplayIdBefore: sessionHint.sessionDisplayId,
   };
 }
 
 function heartbeatPreflightCheck(
-  check: "agent_status" | "budget" | "concurrency",
+  check: "agent_status" | "budget" | "wake_policy" | "concurrency",
   allowed: boolean,
   reason: string | null,
   data: Record<string, unknown>,
@@ -1343,11 +1472,24 @@ function heartbeatPreflightCheck(
   };
 }
 
+function heartbeatRuntimeRetries(runtimeType: string, runtimeConfig: Record<string, unknown>) {
+  const configured = typeof runtimeConfig.retryCount === "number" ? Math.floor(runtimeConfig.retryCount) : null;
+  if (configured !== null) return Math.max(0, Math.min(configured, 3));
+  // External runtimes are not retried by default to avoid duplicate non-idempotent effects.
+  if (runtimeType === "process" || runtimeType === "claude_local" || runtimeType === "codex_local" || runtimeType === "gemini_local") {
+    return 0;
+  }
+  // Deterministic/internal runtimes can tolerate one retry for transient infra errors.
+  return runtimeType === "test_mock" ? 1 : 0;
+}
+
 function attachProductTools(agent: AgentLike): AgentLike {
+  const pluginTools = pluginRegistryService.runtimeToolMapSync();
   Object.defineProperty(agent, "tools", {
     value: {
       ...(agent.tools ?? {}),
       ...paperclipProductTools,
+      ...pluginTools,
     },
     configurable: true,
     enumerable: true,
@@ -1401,20 +1543,15 @@ function heartbeatWorktreeSpec(input: HeartbeatInput, preflight: any) {
 }
 
 function checkoutHeartbeatIssue(runId: string, input: HeartbeatInput, preflight: any) {
-  const db = getSqlite();
-  const now = nowEpoch();
-  const result = db.prepare(`
-    UPDATE issues SET agent_assignee_id = ?, status = 'in_progress',
-    started_at = COALESCE(started_at, ?), execution_lock_at = ?,
-    checkout_run_id = COALESCE(checkout_run_id, ?),
-    execution_run_id = COALESCE(execution_run_id, ?),
-    updated_at = ?
-    WHERE id = ? AND company_id = ? AND status IN ('backlog', 'todo')
-  `).run(input.agentId, now, now, runId, runId, now, preflight.issueId, input.companyId);
+  const result = issueService.checkout(input.companyId, preflight.issueId, input.agentId, runId, {
+    expectedStatuses: ["backlog", "todo", "in_progress"],
+    staleAfterSeconds: 15 * 60,
+    executionAgentKey: input.agentId,
+  }) as Record<string, any>;
   return {
     issueId: preflight.issueId,
-    acquired: result.changes > 0,
-    conflict: result.changes === 0 ? "Issue not available for checkout" : undefined,
+    acquired: result.success === true,
+    conflict: result.success === true ? undefined : (result.reason ?? "Issue not available for checkout"),
   };
 }
 
@@ -1422,6 +1559,11 @@ function postprocessBlockedHeartbeat(runId: string, input: HeartbeatInput, prefl
   const db = getSqlite();
   const now = nowEpoch();
   const error = preflight?.reason || checkout?.conflict || "Heartbeat did not run";
+  const taskSessionKey = preflight?.taskSessionKey ?? runtimeTaskKey(preflight?.issueId ?? input.issueId ?? null);
+  const sessionIdBefore = asString(preflight?.sessionIdBefore);
+  const sessionDisplayIdBefore = asString(preflight?.sessionDisplayIdBefore);
+  const sessionIdAfter = sessionIdBefore;
+  const sessionDisplayIdAfter = sessionDisplayIdBefore ?? sessionIdAfter;
 
   if (preflight?.issueId && checkout?.acquired) {
     db.prepare("UPDATE issues SET execution_lock_at = NULL, updated_at = ? WHERE id = ?").run(now, preflight.issueId);
@@ -1434,11 +1576,40 @@ function postprocessBlockedHeartbeat(runId: string, input: HeartbeatInput, prefl
     inputTokens: 0,
     outputTokens: 0,
     costCents: 0,
-    sessionId: null,
+    sessionId: sessionIdAfter,
+    error,
+    summary: error,
+    resultPayload: {
+      blocked: true,
+      reason: error,
+    },
+    now,
+  });
+  persistRuntimeSessionProjection({
+    db,
+    companyId: input.companyId,
+    agentId: input.agentId,
+    taskKey: taskSessionKey,
+    runtimeType: preflight?.runtimeType ?? "unknown",
+    runId,
+    runStatus: "failed",
+    sessionIdAfter,
+    sessionDisplayIdAfter,
+    inputTokens: 0,
+    outputTokens: 0,
+    costCents: 0,
     error,
     now,
   });
-  updateWakeupStatus(db, input.wakeupRequestId, "failed", runId, now);
+  projectHeartbeatRunSession({
+    db,
+    runId,
+    sessionIdBefore,
+    sessionIdAfter,
+    sessionDisplayIdAfter,
+    now,
+  });
+  updateWakeupStatus(db, input.wakeupRequestId, "failed", runId, now, error);
 
   return {
     status: "failed" as const,
@@ -1452,6 +1623,17 @@ function postprocessExecutedHeartbeat(runId: string, input: HeartbeatInput, pref
   const db = getSqlite();
   const now = nowEpoch();
   const status = execution.error ? "failed" : "succeeded";
+  const taskSessionKey = preflight?.taskSessionKey ?? runtimeTaskKey(preflight?.issueId ?? input.issueId ?? null);
+  const sessionIdBefore = asString(preflight?.sessionIdBefore);
+  const sessionDisplayIdBefore = asString(preflight?.sessionDisplayIdBefore);
+  const sessionIdAfter = asString(execution.sessionId) ?? sessionIdBefore;
+  const sessionDisplayIdAfter =
+    asString(execution.sessionDisplayId) ??
+    sessionDisplayIdBefore ??
+    sessionIdAfter;
+  const summary = typeof execution.output === "string" && execution.output.trim().length > 0
+    ? execution.output.slice(0, 500)
+    : execution.error ?? (status === "succeeded" ? "Heartbeat completed." : "Heartbeat failed.");
 
   rememberHeartbeatExecution({
     runId,
@@ -1461,13 +1643,14 @@ function postprocessExecutedHeartbeat(runId: string, input: HeartbeatInput, pref
   });
 
   if (execution.costCents > 0) {
+    const costEventId = randomUUID();
     db.prepare(`
       INSERT INTO cost_events (
         id, company_id, agent_id, issue_id, project_id, heartbeat_run_id,
         cost_cents, input_tokens, output_tokens, occurred_at, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      randomUUID(),
+      costEventId,
       input.companyId,
       input.agentId,
       preflight?.issueId || null,
@@ -1481,7 +1664,7 @@ function postprocessExecutedHeartbeat(runId: string, input: HeartbeatInput, pref
     );
     db.prepare("UPDATE agents SET current_month_spend = current_month_spend + ?, updated_at = ? WHERE id = ?").run(execution.costCents, now, input.agentId);
     db.prepare("UPDATE companies SET current_month_spend = current_month_spend + ?, updated_at = ? WHERE id = ?").run(execution.costCents, now, input.companyId);
-    evaluateBudgetInline(input.companyId, null);
+    budgetService.evaluate(input.companyId, { costEventId });
   }
 
   if (preflight?.issueId && checkout?.acquired) {
@@ -1494,24 +1677,94 @@ function postprocessExecutedHeartbeat(runId: string, input: HeartbeatInput, pref
     inputTokens: execution.inputTokens,
     outputTokens: execution.outputTokens,
     costCents: execution.costCents,
-    sessionId: execution.sessionId ?? null,
+    sessionId: sessionIdAfter,
+    error: execution.error ?? null,
+    summary,
+    resultPayload: {
+      output: typeof execution.output === "string" ? execution.output : null,
+      sessionId: sessionIdAfter,
+    },
+    now,
+  });
+  persistRuntimeSessionProjection({
+    db,
+    companyId: input.companyId,
+    agentId: input.agentId,
+    taskKey: taskSessionKey,
+    runtimeType: preflight?.runtimeType ?? "unknown",
+    runId,
+    runStatus: status,
+    sessionIdAfter,
+    sessionDisplayIdAfter,
+    sessionParams: parseJsonObject(execution.sessionParams),
+    inputTokens: Number(execution.inputTokens ?? 0),
+    cachedInputTokens: Number(execution.cachedInputTokens ?? 0),
+    outputTokens: Number(execution.outputTokens ?? 0),
+    costCents: Number(execution.costCents ?? 0),
+    error: asString(execution.error),
+    now,
+  });
+  projectHeartbeatRunSession({
+    db,
+    runId,
+    sessionIdBefore,
+    sessionIdAfter,
+    sessionDisplayIdAfter,
+    now,
+  });
+  updateWakeupStatus(
+    db,
+    input.wakeupRequestId,
+    status === "succeeded" ? "completed" : "failed",
+    runId,
+    now,
+    execution.error ?? null,
+  );
+
+  createHeartbeatSummaryComment({
+    runId,
+    companyId: input.companyId,
+    agentId: input.agentId,
+    issueId: preflight?.issueId ?? null,
+    status,
+    summary,
     error: execution.error ?? null,
     now,
   });
-  updateWakeupStatus(db, input.wakeupRequestId, status === "succeeded" ? "completed" : "failed", runId, now);
+  createHeartbeatResultWorkProduct({
+    runId,
+    companyId: input.companyId,
+    issueId: preflight?.issueId ?? null,
+    status,
+    summary,
+    output: typeof execution.output === "string" ? execution.output : null,
+    now,
+  });
 
   return {
     status: status as "succeeded" | "failed",
-    summary: execution.output?.slice(0, 500),
+    summary,
     costCents: execution.costCents,
     error: execution.error ?? null,
   };
 }
 
-function handleHeartbeatError(runId: string, input: HeartbeatInput, error: unknown) {
+function handleHeartbeatError(runId: string, input: HeartbeatInput, error: unknown, preflight?: any) {
   const db = getSqlite();
   const now = nowEpoch();
   const message = error instanceof Error ? error.message : String(error);
+  const taskSessionKey = preflight?.taskSessionKey ?? runtimeTaskKey(preflight?.issueId ?? input.issueId ?? null);
+  const sessionHint = preflight
+    ? {
+        sessionId: asString(preflight.sessionIdBefore),
+        sessionDisplayId: asString(preflight.sessionDisplayIdBefore),
+      }
+    : loadRuntimeSessionHint(db, {
+        agentId: input.agentId,
+        taskKey: taskSessionKey,
+      });
+  const sessionIdBefore = sessionHint.sessionId ?? null;
+  const sessionDisplayIdBefore = sessionHint.sessionDisplayId ?? null;
   if (input.issueId) {
     db.prepare("UPDATE issues SET execution_lock_at = NULL, updated_at = ? WHERE id = ? AND agent_assignee_id = ?").run(now, input.issueId, input.agentId);
   }
@@ -1520,11 +1773,39 @@ function handleHeartbeatError(runId: string, input: HeartbeatInput, error: unkno
     inputTokens: 0,
     outputTokens: 0,
     costCents: 0,
-    sessionId: null,
+    sessionId: sessionIdBefore,
+    error: message,
+    summary: message,
+    resultPayload: {
+      error: message,
+    },
+    now,
+  });
+  persistRuntimeSessionProjection({
+    db,
+    companyId: input.companyId,
+    agentId: input.agentId,
+    taskKey: taskSessionKey,
+    runtimeType: preflight?.runtimeType ?? "unknown",
+    runId,
+    runStatus: "failed",
+    sessionIdAfter: sessionIdBefore,
+    sessionDisplayIdAfter: sessionDisplayIdBefore ?? sessionIdBefore,
+    inputTokens: 0,
+    outputTokens: 0,
+    costCents: 0,
     error: message,
     now,
   });
-  updateWakeupStatus(db, input.wakeupRequestId, "failed", runId, now);
+  projectHeartbeatRunSession({
+    db,
+    runId,
+    sessionIdBefore,
+    sessionIdAfter: sessionIdBefore,
+    sessionDisplayIdAfter: sessionDisplayIdBefore ?? sessionIdBefore,
+    now,
+  });
+  updateWakeupStatus(db, input.wakeupRequestId, "failed", runId, now, message);
   db.prepare("UPDATE agents SET status = 'error', updated_at = ? WHERE id = ?").run(now, input.agentId);
   return { status: "failed" as const, costCents: 0, error: message };
 }
@@ -1550,9 +1831,13 @@ function ensureHeartbeatRun(db: any, runId: string, input: HeartbeatInput, proje
   );
   db.prepare(`
     UPDATE heartbeat_runs
-    SET status = 'running', project_id = COALESCE(project_id, ?), started_at = COALESCE(started_at, ?), updated_at = ?
+    SET status = 'running',
+        invocation_source = COALESCE(invocation_source, source, ?),
+        project_id = COALESCE(project_id, ?),
+        started_at = COALESCE(started_at, ?),
+        updated_at = ?
     WHERE id = ?
-  `).run(projectId, now, now, runId);
+  `).run(input.source, projectId, now, now, runId);
   updateWakeupStatus(db, input.wakeupRequestId, "claimed", runId, now);
 }
 
@@ -1566,13 +1851,19 @@ function finishHeartbeatRun(
     costCents: number;
     sessionId: string | null;
     error: string | null;
+    summary?: string | null;
+    resultPayload?: Record<string, unknown> | null;
     now: number;
   },
 ) {
   db.prepare(`
     UPDATE heartbeat_runs
     SET status = ?, input_tokens = ?, output_tokens = ?, cost_cents = ?, error = ?,
-        session_id = ?, finished_at = ?, updated_at = ?
+        session_id = ?,
+        session_id_after = COALESCE(session_id_after, ?),
+        usage_json = ?,
+        result_json = ?,
+        finished_at = ?, updated_at = ?
     WHERE id = ?
   `).run(
     result.status,
@@ -1581,6 +1872,18 @@ function finishHeartbeatRun(
     result.costCents,
     result.error,
     result.sessionId,
+    result.sessionId,
+    JSON.stringify({
+      inputTokens: result.inputTokens,
+      outputTokens: result.outputTokens,
+      costCents: result.costCents,
+    }),
+    JSON.stringify({
+      status: result.status,
+      summary: result.summary ?? null,
+      error: result.error,
+      ...(result.resultPayload ? { payload: result.resultPayload } : {}),
+    }),
     result.now,
     result.now,
     runId,
@@ -1590,40 +1893,87 @@ function finishHeartbeatRun(
 function updateWakeupStatus(
   db: any,
   wakeupRequestId: string | null | undefined,
-  status: "claimed" | "completed" | "failed",
+  status: "claimed" | "completed" | "failed" | "cancelled",
   runId: string,
   now: number,
+  error?: string | null,
 ) {
   if (!wakeupRequestId) return;
+  const terminal = status === "completed" || status === "failed" || status === "cancelled";
   db.prepare(`
     UPDATE wakeup_requests
-    SET status = ?, claimed_by_run_id = COALESCE(claimed_by_run_id, ?), updated_at = ?
+    SET status = ?,
+        claimed_by_run_id = COALESCE(claimed_by_run_id, ?),
+        run_id = COALESCE(run_id, ?),
+        updated_at = ?,
+        finished_at = CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END,
+        error = CASE WHEN ? IS NULL THEN error ELSE ? END
     WHERE id = ?
-  `).run(status, runId, now, wakeupRequestId);
+  `).run(
+    status,
+    runId,
+    runId,
+    now,
+    terminal ? 1 : 0,
+    now,
+    error ?? null,
+    error ?? null,
+    wakeupRequestId,
+  );
 }
 
-function buildHeartbeatPrompt(input: HeartbeatInput, preflight: any, _checkout: any): string {
-  const db = getSqlite();
+function buildHeartbeatPrompt(runId: string, input: HeartbeatInput, preflight: any, _checkout: any): string {
   const parts: string[] = [];
+  const context = assembleHeartbeatContext(runId, input, preflight);
 
-  const entryInstructions = agentInstructionService.getEntryInstructions(input.companyId, input.agentId);
+  const entryInstructions = agentInstructionService.getEntryInstructions(input.companyId, input.agentId, {
+    instanceDir: resolveConfig().instanceDir,
+  });
   if (entryInstructions?.content.trim()) {
     parts.push(`## Agent Instructions\n${entryInstructions.content.trim()}`);
   }
 
-  const company = db.prepare("SELECT name, description FROM companies WHERE id = ?").get(input.companyId) as any;
-  if (company) parts.push(`You work at ${company.name}. ${company.description || ""}`);
+  if (context.company) {
+    parts.push(`You work at ${context.company.name}. ${context.company.description || ""}`.trim());
+  }
 
-  if (preflight?.issueId) {
-    const issue = db.prepare("SELECT title, description, status, priority FROM issues WHERE id = ?").get(preflight.issueId) as any;
-    if (issue) {
-      parts.push(`\n## Current Task\nTitle: ${issue.title}\nPriority: ${issue.priority}\n${issue.description || ""}`);
-      const comments = db.prepare("SELECT author_type, body FROM comments WHERE issue_id = ? ORDER BY created_at DESC LIMIT 5").all(preflight.issueId) as any[];
-      if (comments.length) {
-        parts.push("\n## Recent Comments");
-        for (const comment of comments.reverse()) parts.push(`[${comment.author_type}]: ${comment.body}`);
+  if (context.goal) {
+    parts.push(`\n## Goal\n${context.goal.title}${context.goal.description ? `\n${context.goal.description}` : ""}`);
+  }
+
+  if (context.project) {
+    parts.push(
+      `\n## Project\n${context.project.name} (${context.project.status})` +
+        (context.project.description ? `\n${context.project.description}` : ""),
+    );
+  }
+
+  if (context.issue) {
+    parts.push(
+      `\n## Current Task\nIdentifier: ${context.issue.identifier}\nTitle: ${context.issue.title}\nStatus: ${context.issue.status}\nPriority: ${context.issue.priority}\n${context.issue.description || ""}`.trim(),
+    );
+    if (context.ancestors.length > 0) {
+      parts.push(`\n## Parent Context\n${context.ancestors.map((ancestor: any) => `- ${ancestor.identifier}: ${ancestor.title}`).join("\n")}`);
+    }
+    if (context.comments.length > 0) {
+      parts.push("\n## Recent Comments");
+      for (const comment of context.comments) {
+        parts.push(`[${comment.authorType} @ ${comment.createdAt}]: ${comment.body}`);
       }
     }
+  }
+
+  if (context.workspaces.length > 0) {
+    parts.push(
+      `\n## Workspaces\n${context.workspaces
+        .map((workspace: any) => `- ${workspace.kind}: ${workspace.path ?? workspace.branch ?? "configured"}`)
+        .join("\n")}`,
+    );
+  }
+
+  parts.push(`\n## Runtime Tooling\nAvailable product tools: ${context.tools.join(", ")}`);
+  if (context.budget?.allowed === false) {
+    parts.push(`\n## Budget Notice\n${context.budget.reason ?? "Budget hard stop is active."}`);
   }
 
   const recalledMemory = recallHeartbeatMemoryForPrompt(input, preflight);
@@ -1632,7 +1982,187 @@ function buildHeartbeatPrompt(input: HeartbeatInput, preflight: any, _checkout: 
   }
 
   if (!parts.length) parts.push(input.reason || "Heartbeat check-in. Review your current work and report status.");
-  return parts.join("\n");
+  return parts.join("\n\n");
+}
+
+function assembleHeartbeatContext(runId: string, input: HeartbeatInput, preflight: any) {
+  const db = getSqlite();
+  const company = db.prepare("SELECT id, name, description, status FROM companies WHERE id = ?").get(input.companyId) as any ?? null;
+  const issue = preflight?.issueId
+    ? db.prepare(
+        `SELECT id, identifier, title, description, status, priority, parent_id, project_id, goal_id, ancestors,
+                project_workspace_id, execution_workspace_id
+         FROM issues WHERE id = ? AND company_id = ?`,
+      ).get(preflight.issueId, input.companyId) as any ?? null
+    : null;
+  const projectId = issue?.project_id ?? preflight?.projectId ?? null;
+  const project = projectId
+    ? db.prepare("SELECT id, name, description, status, workspace_policy FROM projects WHERE id = ? AND company_id = ?")
+      .get(projectId, input.companyId) as any ?? null
+    : null;
+  const goalId = issue?.goal_id ?? null;
+  const goal = goalId
+    ? db.prepare("SELECT id, title, description, status FROM goals WHERE id = ? AND company_id = ?")
+      .get(goalId, input.companyId) as any ?? null
+    : null;
+
+  const ancestorIds = Array.isArray(parseJson(issue?.ancestors))
+    ? (parseJson(issue?.ancestors) as unknown[]).filter((value): value is string => typeof value === "string")
+    : [];
+  const ancestors = ancestorIds.length > 0
+    ? db.prepare(
+        `SELECT id, identifier, title
+         FROM issues
+         WHERE company_id = ? AND id IN (${ancestorIds.map(() => "?").join(",")})`,
+      ).all(input.companyId, ...ancestorIds) as any[]
+    : [];
+  const comments = issue?.id
+    ? db.prepare(
+        "SELECT author_type, body, created_at FROM comments WHERE issue_id = ? ORDER BY created_at DESC LIMIT 8",
+      ).all(issue.id) as any[]
+    : [];
+  const workspaceRows: any[] = [];
+  if (issue?.project_workspace_id) {
+    const projectWorkspace = db.prepare(
+      "SELECT id, local_cwd, default_ref FROM project_workspaces WHERE id = ? AND company_id = ?",
+    ).get(issue.project_workspace_id, input.companyId) as any;
+    if (projectWorkspace) workspaceRows.push({ kind: "project_workspace", path: projectWorkspace.local_cwd, branch: projectWorkspace.default_ref });
+  }
+  if (issue?.execution_workspace_id) {
+    const executionWorkspace = db.prepare(
+      "SELECT id, cwd, branch_name, base_ref FROM execution_workspaces WHERE id = ? AND company_id = ?",
+    ).get(issue.execution_workspace_id, input.companyId) as any;
+    if (executionWorkspace) workspaceRows.push({ kind: "execution_workspace", path: executionWorkspace.cwd, branch: executionWorkspace.branch_name ?? executionWorkspace.base_ref });
+  }
+
+  const budget = checkInvocationBudgetInline(input.companyId, input.agentId, projectId);
+  const snapshot = {
+    company,
+    goal,
+    project,
+    issue: issue
+      ? {
+          id: issue.id,
+          identifier: issue.identifier ?? issue.id,
+          title: issue.title,
+          description: issue.description ?? null,
+          status: issue.status,
+          priority: issue.priority,
+        }
+      : null,
+    ancestors: ancestors.map((ancestor) => ({
+      id: ancestor.id,
+      identifier: ancestor.identifier ?? ancestor.id,
+      title: ancestor.title,
+    })),
+    comments: comments
+      .slice()
+      .reverse()
+      .map((comment) => ({
+        authorType: comment.author_type ?? "system",
+        body: comment.body ?? "",
+        createdAt: new Date(Number(comment.created_at ?? nowEpoch()) * 1000).toISOString(),
+      })),
+    workspaces: workspaceRows,
+    budget,
+    tools: heartbeatAllowTools(),
+  };
+
+  try {
+    db.prepare("UPDATE heartbeat_runs SET context_snapshot = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(snapshot), nowEpoch(), runId);
+  } catch {
+    // Some older schemas do not expose context_snapshot yet.
+  }
+  return snapshot;
+}
+
+function createHeartbeatSummaryComment(args: {
+  runId: string;
+  companyId: string;
+  agentId: string;
+  issueId: string | null;
+  status: "succeeded" | "failed";
+  summary: string;
+  error: string | null;
+  now: number;
+}) {
+  if (!args.issueId) return;
+  const db = getSqlite();
+  const existing = db.prepare(
+    "SELECT id FROM comments WHERE company_id = ? AND issue_id = ? AND heartbeat_run_id = ? LIMIT 1",
+  ).get(args.companyId, args.issueId, args.runId);
+  if (existing) return;
+
+  const body = [
+    `Heartbeat run ${args.status}.`,
+    args.error ? `Error: ${args.error}` : null,
+    args.summary?.trim() ? `Summary: ${args.summary.trim()}` : null,
+  ].filter(Boolean).join("\n");
+  db.prepare(
+    `INSERT INTO comments (
+      id, company_id, issue_id, author_type, author_id, body, heartbeat_run_id,
+      mentioned_agents, mentioned_projects, created_at, updated_at
+    ) VALUES (?, ?, ?, 'agent', ?, ?, ?, '[]', '[]', ?, ?)`,
+  ).run(
+    randomUUID(),
+    args.companyId,
+    args.issueId,
+    args.agentId,
+    body,
+    args.runId,
+    args.now,
+    args.now,
+  );
+  db.prepare("UPDATE issues SET updated_at = ? WHERE id = ? AND company_id = ?")
+    .run(args.now, args.issueId, args.companyId);
+}
+
+function createHeartbeatResultWorkProduct(args: {
+  runId: string;
+  companyId: string;
+  issueId: string | null;
+  status: "succeeded" | "failed";
+  summary: string;
+  output: string | null;
+  now: number;
+}) {
+  if (!args.issueId || args.status !== "succeeded") return;
+  const output = (args.output ?? "").trim();
+  if (!output) return;
+
+  const db = getSqlite();
+  const existing = db.prepare(
+    "SELECT id FROM work_products WHERE company_id = ? AND issue_id = ? AND creator_run_id = ? LIMIT 1",
+  ).get(args.companyId, args.issueId, args.runId);
+  if (existing) return;
+
+  db.prepare(
+    `INSERT INTO work_products (
+      id, company_id, issue_id, type, provider, title, status,
+      review_state, health, is_primary, summary, metadata, creator_run_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    randomUUID(),
+    args.companyId,
+    args.issueId,
+    "run_summary",
+    "paperclip",
+    "Heartbeat Output",
+    "active",
+    "none",
+    "unknown",
+    0,
+    args.summary.slice(0, 500),
+    JSON.stringify({
+      runId: args.runId,
+      excerpt: output.slice(0, 2_000),
+      status: args.status,
+    }),
+    args.runId,
+    args.now,
+    args.now,
+  );
 }
 
 function blockedPreflight(
@@ -1642,6 +2172,9 @@ function blockedPreflight(
     projectId?: string | null;
     runtimeType: string;
     runtimeConfig: Record<string, unknown>;
+    taskSessionKey?: string;
+    sessionIdBefore?: string | null;
+    sessionDisplayIdBefore?: string | null;
   },
 ) {
   return {
@@ -1654,6 +2187,9 @@ function blockedPreflight(
     runtimeType: details.runtimeType,
     runtimeConfig: details.runtimeConfig,
     timeoutMs: 0,
+    taskSessionKey: details.taskSessionKey ?? runtimeTaskKey(input.issueId),
+    sessionIdBefore: details.sessionIdBefore ?? null,
+    sessionDisplayIdBefore: details.sessionDisplayIdBefore ?? null,
   };
 }
 
@@ -2056,106 +2592,13 @@ function routineRunResultFromRow(row: Record<string, any>, coalesced = false, sk
 }
 
 function evaluateBudgetInline(companyId: string, costEventId?: string | null) {
-  const db = getSqlite();
-  const policies = db.prepare("SELECT * FROM budget_policies WHERE company_id = ? AND active = 1").all(companyId) as any[];
-  const event = costEventId
-    ? db.prepare("SELECT id, company_id, agent_id, project_id, cost_cents FROM cost_events WHERE id = ? AND company_id = ?").get(costEventId, companyId) as any ?? null
-    : null;
-
-  const incidents: any[] = [];
-  const warnings: any[] = [];
-  const now = nowEpoch();
-
-  for (const policy of policies) {
-    const amount = Number(policy.amount ?? 0);
-    if (!Number.isFinite(amount) || amount <= 0) continue;
-
-    const start = budgetWindowStart(policy);
-    const currentSpend = getCurrentSpendForScope(companyId, policy.scope, policy.scope_id, start);
-    const scopeId = budgetScopeId(companyId, policy);
-    const warningPct = Number(policy.warning_pct ?? 80);
-    const warningThreshold = amount * (warningPct / 100);
-
-    if (Number(policy.notifications) !== 0 && warningThreshold > 0 && currentSpend >= warningThreshold) {
-      const eventCost = eventAppliesToPolicy(event, policy) ? Number(event?.cost_cents ?? 0) : 0;
-      const crossedWarning = event ? currentSpend - eventCost < warningThreshold : true;
-      if (crossedWarning && !budgetWarningAlreadyLogged(companyId, policy.id, start)) {
-        warnings.push(logBudgetWarning(companyId, policy, currentSpend, warningThreshold, now));
-      }
-    }
-
-    if (Number(policy.hard_stop) !== 1 || currentSpend < amount) continue;
-
-    const existingIncident = activeBudgetIncidentForPolicy(companyId, policy.id);
-    const incidentId = existingIncident?.id ?? createBudgetIncident(companyId, policy, currentSpend, now);
-    if (existingIncident) {
-      db.prepare("UPDATE budget_incidents SET observed_amount = MAX(observed_amount, ?), updated_at = ? WHERE id = ?")
-        .run(currentSpend, now, existingIncident.id);
-    }
-
-    const enforcement = pauseBudgetScope(companyId, policy, now);
-    incidents.push({
-      id: incidentId,
-      policyId: policy.id,
-      scope: policy.scope,
-      scopeId,
-      currentSpend,
-      threshold: amount,
-      hardStop: true,
-      created: !existingIncident,
-      paused: enforcement.paused,
-      cancelledRuns: enforcement.cancelledRuns,
-    });
-  }
-
-  return {
-    companyId,
-    costEventId: costEventId ?? null,
-    evaluatedAt: now,
-    evaluatedPolicies: policies.length,
-    breached: incidents.length > 0,
-    incidents,
-    warnings,
-  };
+  return budgetService.evaluate(companyId, {
+    costEventId: costEventId ?? undefined,
+  });
 }
 
 function checkInvocationBudgetInline(companyId: string, agentId: string, projectId?: string | null) {
-  const db = getSqlite();
-  const companyIncident = db.prepare(`
-    SELECT bi.id FROM budget_incidents bi
-    JOIN budget_policies bp ON bp.id = bi.budget_policy_id
-    WHERE bi.company_id = ? AND bi.status = 'active' AND bp.hard_stop = 1 AND bp.scope = 'company'
-    LIMIT 1
-  `).get(companyId) as { id: string } | undefined;
-  if (companyIncident) {
-    return { allowed: false, reason: "Company budget hard stop is active", incidentId: companyIncident.id };
-  }
-
-  const agentIncident = db.prepare(`
-    SELECT bi.id FROM budget_incidents bi
-    JOIN budget_policies bp ON bp.id = bi.budget_policy_id
-    WHERE bi.company_id = ? AND bi.status = 'active' AND bp.hard_stop = 1
-      AND bp.scope = 'agent' AND bp.scope_id = ?
-    LIMIT 1
-  `).get(companyId, agentId) as { id: string } | undefined;
-  if (agentIncident) {
-    return { allowed: false, reason: "Agent budget hard stop is active", incidentId: agentIncident.id };
-  }
-
-  if (projectId) {
-    const projectIncident = db.prepare(`
-      SELECT bi.id FROM budget_incidents bi
-      JOIN budget_policies bp ON bp.id = bi.budget_policy_id
-      WHERE bi.company_id = ? AND bi.status = 'active' AND bp.hard_stop = 1
-        AND bp.scope = 'project' AND bp.scope_id = ?
-      LIMIT 1
-    `).get(companyId, projectId) as { id: string } | undefined;
-    if (projectIncident) {
-      return { allowed: false, reason: "Project budget hard stop is active", incidentId: projectIncident.id };
-    }
-  }
-
-  return { allowed: true };
+  return budgetService.checkInvocationAllowed(companyId, agentId, projectId);
 }
 
 function createIssueInline(companyId: string, data: Record<string, any>, actor: ExecutionActor, runId: string) {
@@ -3402,12 +3845,12 @@ function ensureStageApproval(input: {
     input.companyId,
     `Approve ${identifier}: ${input.issue.title}`,
     `Execution policy approval for ${identifier}`,
-    JSON.stringify({
+    JSON.stringify(redactSensitiveFields({
       issueId: input.issue.id,
       stageId: input.stage.id,
       stageType: input.stage.type,
       participant: input.state.currentParticipant,
-    }),
+    })),
     input.actor?.actorId ?? input.actor?.agentId ?? input.actor?.userId ?? "system",
     input.actor?.actorType ?? "system",
     input.issue.id,
@@ -3901,6 +4344,28 @@ function parseRuntimeConfig(value: unknown): Record<string, any> {
   } catch {
     return {};
   }
+}
+
+function resolveRuntimeConfigAtRuntime(companyId: string, runtimeConfig: Record<string, any>): Record<string, any> {
+  const resolved = { ...runtimeConfig };
+  if (!isRecord(resolved.env)) return resolved;
+
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(resolved.env)) {
+    if (typeof value === "string") {
+      env[key] = value;
+      continue;
+    }
+    if (!isRecord(value)) continue;
+    const secretName = asString(value.secretName) ?? asString(value.secret) ?? asString(value.secretRef) ?? asString(value.name);
+    if (!secretName) continue;
+    const secretValue = secretService.resolve(companyId, secretName);
+    if (secretValue != null) {
+      env[key] = secretValue;
+    }
+  }
+  resolved.env = env;
+  return resolved;
 }
 
 function parseJsonObject(value: unknown): Record<string, any> | null {

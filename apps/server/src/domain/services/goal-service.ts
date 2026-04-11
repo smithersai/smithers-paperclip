@@ -13,6 +13,24 @@ function db() {
 }
 
 export const goalService = {
+  ensureGoalCompany(companyId: string, id: string, fieldName = "Goal") {
+    const row = db()
+      .prepare("SELECT company_id FROM goals WHERE id = ?")
+      .get(id) as { company_id: string } | undefined;
+    if (!row || row.company_id !== companyId) {
+      throw new Error(`${fieldName} not found in this company`);
+    }
+  },
+
+  ensureAgentCompany(companyId: string, id: string, fieldName = "Owner agent") {
+    const row = db()
+      .prepare("SELECT company_id FROM agents WHERE id = ?")
+      .get(id) as { company_id: string } | undefined;
+    if (!row || row.company_id !== companyId) {
+      throw new Error(`${fieldName} not found in this company`);
+    }
+  },
+
   /** List goals for a company. */
   list(companyId: string) {
     const rows = db()
@@ -44,6 +62,13 @@ export const goalService = {
     const id = randomUUID();
     const now = nowEpoch();
 
+    if (data.parentId) {
+      this.ensureGoalCompany(companyId, data.parentId, "Parent goal");
+    }
+    if (data.ownerAgentId) {
+      this.ensureAgentCompany(companyId, data.ownerAgentId);
+    }
+
     db()
       .prepare(
         `INSERT INTO goals (id, company_id, title, description, level, status, parent_id, owner_agent_id, created_at, updated_at)
@@ -67,6 +92,13 @@ export const goalService = {
 
   /** Update a goal for a company. */
   update(companyId: string, id: string, data: Record<string, any>) {
+    if (data.parentId) {
+      this.ensureGoalCompany(companyId, data.parentId, "Parent goal");
+    }
+    if (data.ownerAgentId) {
+      this.ensureAgentCompany(companyId, data.ownerAgentId);
+    }
+
     const { clause, params } = buildSetClause(data, [
       "title",
       "description",

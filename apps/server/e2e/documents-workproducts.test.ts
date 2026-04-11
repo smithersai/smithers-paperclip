@@ -17,6 +17,8 @@ describe("Documents and Work Products", () => {
   let docId: string;
   let firstRevisionId: string;
   let workProductId: string;
+  let secondaryWorkProductId: string;
+  let deletedWorkProductId: string;
 
   it("setup: create company + issue", async () => {
     const companyRes = await ctx.request.post("/api/companies", {
@@ -173,6 +175,26 @@ describe("Documents and Work Products", () => {
     expect(found.title).toBe("PR #42 - API schema changes");
   });
 
+  it("creating a second primary work product demotes the prior primary transactionally", async () => {
+    const res = await ctx.request.post(`/api/issues/${issueId}/work-products`, {
+      data: {
+        title: "Preview deployment",
+        type: "preview_url",
+        provider: "vercel",
+        url: "https://preview.example.com",
+        isPrimary: true,
+      },
+    });
+    expect(res.status).toBe(201);
+    secondaryWorkProductId = (await res.json()).id;
+
+    const listRes = await ctx.request.get(`/api/issues/${issueId}/work-products`);
+    expect(listRes.ok).toBeTruthy();
+    const products = await listRes.json();
+    const primaryIds = products.filter((product: any) => product.isPrimary).map((product: any) => product.id);
+    expect(primaryIds).toEqual([secondaryWorkProductId]);
+  });
+
   it("update work product", async () => {
     const res = await ctx.request.patch(
       `/api/work-products/${workProductId}`,
@@ -194,15 +216,17 @@ describe("Documents and Work Products", () => {
   it("delete work product", async () => {
     await ensureWorkProduct();
 
+    const target = secondaryWorkProductId || workProductId;
+    deletedWorkProductId = target;
     const res = await ctx.request.delete(
-      `/api/work-products/${workProductId}`
+      `/api/work-products/${target}`
     );
     expect(res.status).toBe(204);
   });
 
   it("deleted work product returns 404", async () => {
     const res = await ctx.request.patch(
-      `/api/work-products/${workProductId}`,
+      `/api/work-products/${deletedWorkProductId ?? workProductId}`,
       {
         data: { title: "should fail" },
       }

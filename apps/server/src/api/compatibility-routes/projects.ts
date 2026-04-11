@@ -5,6 +5,7 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
+import { executionWorkspaceService } from "../../domain/services/execution-workspace-service.js";
 import {
   toJson,
   enrichRow,
@@ -330,6 +331,39 @@ export function projectRoutes() {
 
     db.prepare("DELETE FROM project_workspaces WHERE id = ?").run(wid);
     return c.body(null, 204);
+  });
+
+  // POST /:id/workspaces/:wid/runtime-services/:action — control runtime services
+  app.post("/:id/workspaces/:wid/runtime-services/:action", (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const projectId = c.req.param("id") as string;
+    const wid = c.req.param("wid") as string;
+    const action = c.req.param("action") as "start" | "stop" | "restart";
+    if (action !== "start" && action !== "stop" && action !== "restart") {
+      return httpError(c, 400, "VALIDATION", "Action must be start, stop, or restart");
+    }
+
+    const workspace = getSqlite()
+      .prepare("SELECT * FROM project_workspaces WHERE id = ? AND project_id = ? AND company_id = ?")
+      .get(wid, projectId, companyId) as Record<string, any> | undefined;
+    if (!workspace) {
+      return httpError(c, 404, "NOT_FOUND", "Workspace not found");
+    }
+
+    try {
+      const result = executionWorkspaceService.controlProjectWorkspaceRuntimeServices(wid, action);
+      return c.json({
+        workspace: toJson(enrichRow(result.workspace, "projectWorkspace")),
+        operation: toJson(enrichRow(result.operation, "workspaceOperation")),
+      });
+    } catch (error) {
+      return httpError(
+        c,
+        400,
+        "VALIDATION",
+        error instanceof Error ? error.message : "Unable to control runtime services",
+      );
+    }
   });
 
   return app;

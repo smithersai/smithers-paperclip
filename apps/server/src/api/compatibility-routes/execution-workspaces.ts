@@ -1,116 +1,255 @@
 /**
- * Execution workspace routes.
+ * Execution workspace and workspace runtime routes.
  */
 
 import { Hono } from "hono";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, enrichRow, httpError, paginate, nowEpoch, requireCompanyAccess } from "../helpers.js";
+import { executionWorkspaceService } from "../../domain/services/execution-workspace-service.js";
+import {
+  toJson,
+  enrichRow,
+  httpError,
+  paginate,
+  requireCompanyAccess,
+} from "../helpers.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
+
+function asWorkspace(row: Record<string, any>) {
+  const json = toJson(enrichRow(row, "executionWorkspace"));
+  if (!json.projectId && json.projectWorkspaceId) {
+    const projectWorkspace = getSqlite()
+      .prepare("SELECT project_id FROM project_workspaces WHERE id = ?")
+      .get(json.projectWorkspaceId) as { project_id?: string } | undefined;
+    if (projectWorkspace?.project_id) {
+      json.projectId = projectWorkspace.project_id;
+    }
+  }
+  return json;
+}
+
+function asRuntimeService(row: Record<string, any>) {
+  const json = toJson(enrichRow(row, "runtimeService"));
+  if (!json.serviceName && json.name) json.serviceName = json.name;
+  if (!json.scopeType) {
+    json.scopeType = json.executionWorkspaceId
+      ? "execution_workspace"
+      : json.projectWorkspaceId
+        ? "project_workspace"
+        : "run";
+  }
+  if (json.scopeId == null) {
+    json.scopeId = json.executionWorkspaceId ?? json.projectWorkspaceId ?? json.runId ?? null;
+  }
+  if (!json.lifecycle) json.lifecycle = "ephemeral";
+  if (!json.provider) json.provider = "local_process";
+  return json;
+}
+
+function asWorkspaceOperation(row: Record<string, any>) {
+  const json = toJson(enrichRow(row, "workspaceOperation"));
+  if (!json.executionWorkspaceId && json.workspaceId) {
+    json.executionWorkspaceId = json.workspaceId;
+  }
+  if (!json.phase && json.operation) {
+    json.phase = json.operation;
+  }
+  if (!json.updatedAt && json.createdAt) {
+    json.updatedAt = json.createdAt;
+  }
+  return json;
+}
 
 export function executionWorkspaceRoutes() {
   const app = new Hono<AppEnv>();
 
-  // GET /companies/:companyId/execution-workspaces — list
   app.get(
     "/companies/:companyId/execution-workspaces",
     companyScopeMiddleware(),
     (c) => {
       const companyId = c.req.param("companyId") as string;
-      const db = getSqlite();
       const { limit, offset } = paginate(c);
-      const status = c.req.query("status");
-      const projectId = c.req.query("projectId");
-
-      let query = "SELECT * FROM execution_workspaces WHERE company_id = ?";
-      const params: any[] = [companyId];
-
-      if (status) {
-        query += " AND status = ?";
-        params.push(status);
-      }
-      if (projectId) {
-        query += " AND project_id = ?";
-        params.push(projectId);
-      }
-
-      query += " ORDER BY last_used_at DESC LIMIT ? OFFSET ?";
-      params.push(limit, offset);
-
-      const rows = db.prepare(query).all(...params);
-      return c.json(rows.map((r) => toJson(enrichRow(r, "executionWorkspace"))));
-    }
+      const rows = executionWorkspaceService.list(companyId, {
+        projectId: c.req.query("projectId"),
+        projectWorkspaceId: c.req.query("projectWorkspaceId"),
+        issueId: c.req.query("issueId"),
+        status: c.req.query("status"),
+        reuseEligible: c.req.query("reuseEligible") === "true",
+        limit,
+        offset,
+      });
+      return c.json(rows.map(asWorkspace));
+    },
   );
 
-  // GET /execution-workspaces/:id — get detail
   app.get("/execution-workspaces/:id", (c) => {
     const id = c.req.param("id") as string;
-    const db = getSqlite();
-
-    const row = db
-      .prepare("SELECT * FROM execution_workspaces WHERE id = ?")
-      .get(id) as any;
-    if (!row) {
+    const detail = executionWorkspaceService.getDetail(id) as any;
+    if (!detail) {
       return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
     }
-    const accessError = requireCompanyAccess(c, row.company_id);
+    const accessError = requireCompanyAccess(c, detail.company_id);
     if (accessError) return accessError;
 
-    // Include related operations
-    const operations = db
-      .prepare(
-        "SELECT * FROM workspace_operations WHERE execution_workspace_id = ? ORDER BY created_at DESC LIMIT 20"
-      )
-      .all(id);
-
-    // Include linked issues
-    const issues = db
-      .prepare(
-        "SELECT id, title, status, identifier FROM issues WHERE execution_workspace_id = ? ORDER BY created_at DESC"
-      )
-      .all(id);
-
-    // Include runtime services
-    const services = db
-      .prepare(
-        "SELECT * FROM runtime_services WHERE execution_workspace_id = ? ORDER BY created_at DESC"
-      )
-      .all(id);
-
-    const result = toJson(enrichRow(row, "executionWorkspace"));
-    result.operations = operations.map((r) => toJson(enrichRow(r, "workspaceOperation")));
-    result.issues = issues.map((r) => toJson(r));
-    result.services = services.map((r) => toJson(enrichRow(r, "runtimeService")));
-
-    return c.json(result);
+    const workspace = asWorkspace(detail);
+    workspace.runtimeServices = (detail.runtimeServices ?? []).map(asRuntimeService);
+    workspace.services = workspace.runtimeServices;
+    workspace.operations = (detail.operations ?? []).map(asWorkspaceOperation);
+    workspace.issues = (detail.issues ?? []).map((issue: Record<string, any>) => toJson(issue));
+    return c.json(workspace);
   });
 
-  // POST /execution-workspaces/:id/close — close workspace
-  app.post("/execution-workspaces/:id/close", (c) => {
+  app.patch("/execution-workspaces/:id", async (c) => {
     const id = c.req.param("id") as string;
-    const db = getSqlite();
-
-    const existing = db
-      .prepare("SELECT * FROM execution_workspaces WHERE id = ?")
-      .get(id) as any;
+    const existing = executionWorkspaceService.get(id);
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
     }
-    // Top-level workspace mutations previously skipped company authorization.
     const accessError = requireCompanyAccess(c, existing.company_id);
     if (accessError) return accessError;
 
-    if (existing.status === "archived") {
-      return httpError(c, 400, "INVALID_STATE", "Workspace is already closed");
+    const body = await c.req.json().catch(() => ({}));
+    try {
+      const updated = executionWorkspaceService.update(id, body);
+      if (!updated) {
+        return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
+      }
+      return c.json(asWorkspace(updated));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unable to update execution workspace";
+      const code = (error as any)?.code === "WORKSPACE_CLOSE_BLOCKED" ? "WORKSPACE_CLOSE_BLOCKED" : "VALIDATION";
+      const status = code === "WORKSPACE_CLOSE_BLOCKED" ? 409 : 400;
+      const payload: Record<string, unknown> = { error: { code, message } };
+      if ((error as any)?.details) payload.details = (error as any).details;
+      return c.json(payload, status as any);
     }
+  });
 
-    const now = nowEpoch();
-    db.prepare(
-      "UPDATE execution_workspaces SET status = 'archived', closed_at = ?, updated_at = ? WHERE id = ?"
-    ).run(now, now, id);
+  app.post("/execution-workspaces/:id/close", (c) => {
+    const id = c.req.param("id") as string;
+    const existing = executionWorkspaceService.get(id);
+    if (!existing) {
+      return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
+    }
+    const accessError = requireCompanyAccess(c, existing.company_id);
+    if (accessError) return accessError;
 
-    const row = db.prepare("SELECT * FROM execution_workspaces WHERE id = ?").get(id);
-    return c.json(toJson(enrichRow(row, "executionWorkspace")));
+    try {
+      const result = executionWorkspaceService.close(id, {
+        force: c.req.query("force") === "true",
+      });
+      return c.json({
+        workspace: result.workspace ? asWorkspace(result.workspace) : null,
+        readiness: result.readiness,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unable to close workspace";
+      if ((error as any)?.code === "WORKSPACE_CLOSE_BLOCKED") {
+        return c.json(
+          { error: { code: "WORKSPACE_CLOSE_BLOCKED", message }, details: (error as any)?.details ?? null },
+          409,
+        );
+      }
+      return httpError(c, 400, "VALIDATION", message);
+    }
+  });
+
+  app.get("/execution-workspaces/:id/close-readiness", (c) => {
+    const id = c.req.param("id") as string;
+    const existing = executionWorkspaceService.get(id);
+    if (!existing) {
+      return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
+    }
+    const accessError = requireCompanyAccess(c, existing.company_id);
+    if (accessError) return accessError;
+    try {
+      const readiness = executionWorkspaceService.getCloseReadiness(id);
+      return c.json({
+        ...readiness,
+        runtimeServices: readiness.runtimeServices.map(asRuntimeService),
+      });
+    } catch (error) {
+      return httpError(
+        c,
+        400,
+        "VALIDATION",
+        error instanceof Error ? error.message : "Unable to inspect close readiness",
+      );
+    }
+  });
+
+  app.get("/execution-workspaces/:id/workspace-operations", (c) => {
+    const id = c.req.param("id") as string;
+    const existing = executionWorkspaceService.get(id);
+    if (!existing) {
+      return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
+    }
+    const accessError = requireCompanyAccess(c, existing.company_id);
+    if (accessError) return accessError;
+    return c.json(executionWorkspaceService.listWorkspaceOperations(id).map(asWorkspaceOperation));
+  });
+
+  app.post("/execution-workspaces/:id/runtime-services/:action", (c) => {
+    const id = c.req.param("id") as string;
+    const action = c.req.param("action") as "start" | "stop" | "restart";
+    if (action !== "start" && action !== "stop" && action !== "restart") {
+      return httpError(c, 400, "VALIDATION", "Action must be start, stop, or restart");
+    }
+    const existing = executionWorkspaceService.get(id);
+    if (!existing) {
+      return httpError(c, 404, "NOT_FOUND", "Execution workspace not found");
+    }
+    const accessError = requireCompanyAccess(c, existing.company_id);
+    if (accessError) return accessError;
+
+    try {
+      const result = executionWorkspaceService.controlExecutionWorkspaceRuntimeServices(id, action);
+      return c.json({
+        workspace: result.workspace ? asWorkspace(result.workspace) : null,
+        operation: asWorkspaceOperation(result.operation),
+      });
+    } catch (error) {
+      return httpError(
+        c,
+        400,
+        "VALIDATION",
+        error instanceof Error ? error.message : "Unable to control runtime services",
+      );
+    }
+  });
+
+  // Top-level alias used by copied UI.
+  app.post("/projects/:id/workspaces/:workspaceId/runtime-services/:action", (c) => {
+    const action = c.req.param("action") as "start" | "stop" | "restart";
+    if (action !== "start" && action !== "stop" && action !== "restart") {
+      return httpError(c, 400, "VALIDATION", "Action must be start, stop, or restart");
+    }
+    const workspaceId = c.req.param("workspaceId") as string;
+    const workspace = getSqlite()
+      .prepare("SELECT * FROM project_workspaces WHERE id = ?")
+      .get(workspaceId) as Record<string, any> | undefined;
+    if (!workspace) {
+      return httpError(c, 404, "NOT_FOUND", "Workspace not found");
+    }
+    const accessError = requireCompanyAccess(c, workspace.company_id);
+    if (accessError) return accessError;
+
+    try {
+      const result = executionWorkspaceService.controlProjectWorkspaceRuntimeServices(workspaceId, action);
+      const responseWorkspace = toJson(enrichRow(result.workspace, "projectWorkspace"));
+      responseWorkspace.runtimeServices = (result.workspace.runtimeServices ?? []).map(asRuntimeService);
+      return c.json({
+        workspace: responseWorkspace,
+        operation: asWorkspaceOperation(result.operation),
+      });
+    } catch (error) {
+      return httpError(
+        c,
+        400,
+        "VALIDATION",
+        error instanceof Error ? error.message : "Unable to control runtime services",
+      );
+    }
   });
 
   return app;

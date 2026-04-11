@@ -9,6 +9,7 @@ import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js"
 import { requireBoard, type Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
+import { applyApprovalDecision, redactApprovalPayload } from "../approval-actions.js";
 
 export function approvalRoutes() {
   const app = new Hono<AppEnv>();
@@ -60,7 +61,7 @@ export function approvalRoutes() {
       body.type,
       body.title,
       body.description ?? null,
-      body.payload ? JSON.stringify(body.payload) : "{}",
+      JSON.stringify(redactApprovalPayload(body.payload)),
       actor.id ?? "system",
       actor.type,
       body.linkedIssueId ?? null,
@@ -99,26 +100,18 @@ export function approvalRoutes() {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
-    const db = getSqlite();
     const actor = c.get("actor") as Actor;
-
-    const existing = db
-      .prepare("SELECT * FROM approvals WHERE id = ? AND company_id = ?")
-      .get(id, companyId) as any;
-    if (!existing) {
-      return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    const result = await applyApprovalDecision({
+      approvalId: id,
+      companyId,
+      status: "approved",
+      note: body.note ?? body.decisionNote ?? null,
+      decidedBy: actor.id ?? null,
+    });
+    if (!result.ok) {
+      return httpError(c, result.code === "NOT_FOUND" ? 404 : 400, result.code, result.message);
     }
-    if (existing.status !== "pending" && existing.status !== "revision_requested") {
-      return httpError(c, 400, "INVALID_STATE", `Cannot approve when status is '${existing.status}'`);
-    }
-
-    const now = nowEpoch();
-    db.prepare(
-      "UPDATE approvals SET status = 'approved', decision_note = ?, decision_user_id = ?, decision_at = ?, updated_at = ? WHERE id = ?"
-    ).run(body.note ?? null, actor.id, now, now, id);
-
-    const row = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
-    return c.json(toJson(enrichRow(row, "approval")));
+    return c.json(toJson(enrichRow(result.approval, "approval")));
   });
 
   // POST /:id/reject
@@ -126,26 +119,18 @@ export function approvalRoutes() {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
-    const db = getSqlite();
     const actor = c.get("actor") as Actor;
-
-    const existing = db
-      .prepare("SELECT * FROM approvals WHERE id = ? AND company_id = ?")
-      .get(id, companyId) as any;
-    if (!existing) {
-      return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    const result = await applyApprovalDecision({
+      approvalId: id,
+      companyId,
+      status: "rejected",
+      note: body.note ?? body.decisionNote ?? null,
+      decidedBy: actor.id ?? null,
+    });
+    if (!result.ok) {
+      return httpError(c, result.code === "NOT_FOUND" ? 404 : 400, result.code, result.message);
     }
-    if (existing.status !== "pending" && existing.status !== "revision_requested") {
-      return httpError(c, 400, "INVALID_STATE", `Cannot reject when status is '${existing.status}'`);
-    }
-
-    const now = nowEpoch();
-    db.prepare(
-      "UPDATE approvals SET status = 'rejected', decision_note = ?, decision_user_id = ?, decision_at = ?, updated_at = ? WHERE id = ?"
-    ).run(body.note ?? null, actor.id, now, now, id);
-
-    const row = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
-    return c.json(toJson(enrichRow(row, "approval")));
+    return c.json(toJson(enrichRow(result.approval, "approval")));
   });
 
   // POST /:id/request-revision
@@ -153,26 +138,18 @@ export function approvalRoutes() {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
-    const db = getSqlite();
     const actor = c.get("actor") as Actor;
-
-    const existing = db
-      .prepare("SELECT * FROM approvals WHERE id = ? AND company_id = ?")
-      .get(id, companyId) as any;
-    if (!existing) {
-      return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    const result = await applyApprovalDecision({
+      approvalId: id,
+      companyId,
+      status: "revision_requested",
+      note: body.note ?? body.decisionNote ?? null,
+      decidedBy: actor.id ?? null,
+    });
+    if (!result.ok) {
+      return httpError(c, result.code === "NOT_FOUND" ? 404 : 400, result.code, result.message);
     }
-    if (existing.status !== "pending") {
-      return httpError(c, 400, "INVALID_STATE", `Cannot request revision when status is '${existing.status}'`);
-    }
-
-    const now = nowEpoch();
-    db.prepare(
-      "UPDATE approvals SET status = 'revision_requested', decision_note = ?, decision_user_id = ?, decision_at = ?, updated_at = ? WHERE id = ?"
-    ).run(body.note ?? null, actor.id, now, now, id);
-
-    const row = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
-    return c.json(toJson(enrichRow(row, "approval")));
+    return c.json(toJson(enrichRow(result.approval, "approval")));
   });
 
   // POST /:id/resubmit
@@ -180,36 +157,17 @@ export function approvalRoutes() {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
-    const db = getSqlite();
-
-    const existing = db
-      .prepare("SELECT * FROM approvals WHERE id = ? AND company_id = ?")
-      .get(id, companyId) as any;
-    if (!existing) {
-      return httpError(c, 404, "NOT_FOUND", "Approval not found");
+    const result = await applyApprovalDecision({
+      approvalId: id,
+      companyId,
+      status: "pending",
+      payload: Object.prototype.hasOwnProperty.call(body, "payload") ? body.payload : undefined,
+      description: Object.prototype.hasOwnProperty.call(body, "description") ? body.description : undefined,
+    });
+    if (!result.ok) {
+      return httpError(c, result.code === "NOT_FOUND" ? 404 : 400, result.code, result.message);
     }
-    if (existing.status !== "revision_requested" && existing.status !== "rejected") {
-      return httpError(c, 400, "INVALID_STATE", `Cannot resubmit when status is '${existing.status}'`);
-    }
-
-    const now = nowEpoch();
-    const updates: string[] = ["status = 'pending'", "decision_note = NULL", "decision_user_id = NULL", "decision_at = NULL", "updated_at = ?"];
-    const vals: any[] = [now];
-
-    if (body.payload) {
-      updates.push("payload = ?");
-      vals.push(JSON.stringify(body.payload));
-    }
-    if (body.description) {
-      updates.push("description = ?");
-      vals.push(body.description);
-    }
-
-    vals.push(id);
-    db.prepare(`UPDATE approvals SET ${updates.join(", ")} WHERE id = ?`).run(...vals);
-
-    const row = db.prepare("SELECT * FROM approvals WHERE id = ?").get(id);
-    return c.json(toJson(enrichRow(row, "approval")));
+    return c.json(toJson(enrichRow(result.approval, "approval")));
   });
 
   // GET /:id/comments — list approval comments

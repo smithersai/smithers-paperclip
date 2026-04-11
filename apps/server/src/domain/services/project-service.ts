@@ -20,6 +20,24 @@ function hydrateProject(row: Record<string, any>): Record<string, any> {
 }
 
 export const projectService = {
+  ensureAgentCompany(companyId: string, agentId: string, fieldName = "Lead agent") {
+    const row = db()
+      .prepare("SELECT company_id FROM agents WHERE id = ?")
+      .get(agentId) as { company_id: string } | undefined;
+    if (!row || row.company_id !== companyId) {
+      throw new Error(`${fieldName} not found in this company`);
+    }
+  },
+
+  ensureProjectCompany(companyId: string, projectId: string) {
+    const row = db()
+      .prepare("SELECT company_id FROM projects WHERE id = ?")
+      .get(projectId) as { company_id: string } | undefined;
+    if (!row || row.company_id !== companyId) {
+      throw new Error("Project not found in this company");
+    }
+  },
+
   /** List projects for a company. */
   list(companyId: string) {
     const rows = db()
@@ -67,6 +85,9 @@ export const projectService = {
     if (existing) {
       throw new Error(`Project with url_key "${urlKey}" already exists in this company`);
     }
+    if (data.leadAgentId) {
+      this.ensureAgentCompany(companyId, data.leadAgentId);
+    }
 
     db()
       .prepare(
@@ -96,6 +117,10 @@ export const projectService = {
 
   /** Update a project for a company. */
   update(companyId: string, id: string, data: Record<string, any>) {
+    if (data.leadAgentId) {
+      this.ensureAgentCompany(companyId, data.leadAgentId);
+    }
+
     // Serialize JSON fields
     if ("envBindings" in data && data.envBindings !== null && typeof data.envBindings === "object") {
       data.envBindings = JSON.stringify(data.envBindings);
@@ -148,6 +173,8 @@ export const projectService = {
       sharedKey?: string;
     },
   ) {
+    this.ensureProjectCompany(companyId, projectId);
+
     const id = randomUUID();
     const now = nowEpoch();
 
@@ -183,6 +210,8 @@ export const projectService = {
 
   /** Update a project execution workspace. */
   updateWorkspace(companyId: string, projectId: string, workspaceId: string, data: Record<string, any>) {
+    this.ensureProjectCompany(companyId, projectId);
+
     // Serialize JSON fields
     for (const key of ["refs", "runtimeConfig", "providerMeta"]) {
       if (key in data && data[key] !== null && typeof data[key] === "object") {
@@ -226,6 +255,8 @@ export const projectService = {
 
   /** Delete a project execution workspace. */
   deleteWorkspace(companyId: string, projectId: string, workspaceId: string) {
+    this.ensureProjectCompany(companyId, projectId);
+
     db()
       .prepare("DELETE FROM project_workspaces WHERE id = ? AND project_id = ? AND company_id = ?")
       .run(workspaceId, projectId, companyId);

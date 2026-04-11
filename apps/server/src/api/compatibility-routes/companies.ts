@@ -6,11 +6,13 @@ import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import { toJson, enrichRow, httpError, paginate, nowEpoch, canActorAccessCompany } from "../helpers.js";
+import { upsertUserCompanyMembership } from "../access-control.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 import { publishActivityLogged } from "../../events/live-events.js";
 import { portabilityService } from "../../domain/services/portability-service.js";
+import { companyPortabilityMarkdownService } from "../../domain/services/company-portability-markdown-service.js";
 
 export function companyRoutes() {
   const app = new Hono<AppEnv>();
@@ -18,6 +20,9 @@ export function companyRoutes() {
   // GET / — list all companies (filtered by actor access)
   app.get("/", (c) => {
     const actor = c.get("actor") as Actor;
+    if (!actor || actor.type === "none") {
+      return httpError(c, 401, "UNAUTHORIZED", "Authentication required");
+    }
     const db = getSqlite();
     const { limit, offset } = paginate(c);
 
@@ -95,6 +100,10 @@ export function companyRoutes() {
       now
     );
 
+    if (actor.id && !actor.id.startsWith("__")) {
+      upsertUserCompanyMembership(id, actor.id, "admin");
+    }
+
     const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id) as any;
     publishCompanyActivity(id, c.get("actor") as Actor, "company.created", row);
     return c.json(toJson(enrichRow(row, "company")), 201);
@@ -104,9 +113,17 @@ export function companyRoutes() {
   app.post("/import/preview", async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const actor = c.get("actor") as Actor;
-    const targetCompanyId = body?.targetCompanyId ?? body?.target?.companyId ?? null;
+    const targetCompanyId = body?.targetCompanyId
+      ?? body?.target?.companyId
+      ?? (body?.target?.mode === "existing_company" ? body?.target?.companyId : null)
+      ?? null;
     if (targetCompanyId && !canActorAccessCompany(actor, targetCompanyId)) {
       return httpError(c, 403, "FORBIDDEN", "Access denied");
+    }
+
+    if (body?.source) {
+      const preview = companyPortabilityMarkdownService.previewImport(body);
+      return c.json(preview, preview.errors.length > 0 ? 400 : 200);
     }
 
     const preview = portabilityService.previewImport(body);
@@ -117,13 +134,30 @@ export function companyRoutes() {
   app.post("/import", async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const actor = c.get("actor") as Actor;
-    const targetCompanyId = body?.targetCompanyId ?? body?.target?.companyId ?? null;
+    const targetCompanyId = body?.targetCompanyId
+      ?? body?.target?.companyId
+      ?? (body?.target?.mode === "existing_company" ? body?.target?.companyId : null)
+      ?? null;
 
     if (targetCompanyId && !canActorAccessCompany(actor, targetCompanyId)) {
       return httpError(c, 403, "FORBIDDEN", "Access denied");
     }
     if (!targetCompanyId && actor.type !== "board") {
       return httpError(c, 401, "UNAUTHORIZED", "Board access required");
+    }
+
+    if (body?.source) {
+      try {
+        const result = companyPortabilityMarkdownService.importBundle(body);
+        return c.json(result, result.company.action === "created" ? 201 : 200);
+      } catch (error) {
+        return httpError(
+          c,
+          400,
+          "VALIDATION",
+          error instanceof Error ? error.message : "Import failed",
+        );
+      }
     }
 
     const result = portabilityService.importApply({
@@ -152,6 +186,11 @@ export function companyRoutes() {
     const id = c.req.param("companyId") as string;
     const body = await c.req.json().catch(() => ({}));
     try {
+      if (body?.format === "markdown" || body?.format === "bundle") {
+        return c.json(
+          companyPortabilityMarkdownService.exportBundle(id, { include: body?.include }),
+        );
+      }
       const packageData = portabilityService.exportCompany(id, {
         include: body?.include,
       });
@@ -242,6 +281,27 @@ export function companyRoutes() {
     return c.json(toJson(enrichRow(row, "company")));
   });
 
+  // POST /:companyId/archive — archive company
+  app.post("/:companyId/archive", companyScopeMiddleware(), (c) => {
+    const db = getSqlite();
+    const id = c.req.param("companyId") as string;
+    const now = nowEpoch();
+
+    const existing = db.prepare("SELECT * FROM companies WHERE id = ?").get(id) as any;
+    if (!existing) {
+      return httpError(c, 404, "NOT_FOUND", "Company not found");
+    }
+
+    db.prepare("UPDATE companies SET status = 'archived', updated_at = ? WHERE id = ?").run(now, id);
+
+    const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id) as any;
+    publishCompanyActivity(id, c.get("actor") as Actor, "company.updated", row, {
+      fields: ["status"],
+      archived: true,
+    });
+    return c.json(toJson(enrichRow(row, "company")));
+  });
+
   // DELETE /:companyId — delete company (cascade handled by FK)
   app.delete("/:companyId", companyScopeMiddleware(), (c) => {
     const db = getSqlite();
@@ -327,22 +387,66 @@ export function companyRoutes() {
   app.patch("/:companyId/branding", companyScopeMiddleware(), async (c) => {
     const db = getSqlite();
     const id = c.req.param("companyId") as string;
-    const body = await c.req.json();
+    const body = await c.req.json().catch(() => ({}));
+    const payload =
+      body && typeof body === "object" && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const actor = c.get("actor") as Actor;
 
     const existing = db.prepare("SELECT id FROM companies WHERE id = ?").get(id);
     if (!existing) {
       return httpError(c, 404, "NOT_FOUND", "Company not found");
     }
 
+    const keys = Object.keys(payload);
+    const allowedKeys = new Set(["brandColor", "logoAssetId"]);
+    if (keys.length === 0) {
+      return httpError(c, 400, "VALIDATION", "No branding fields to update");
+    }
+    const invalidKeys = keys.filter((key) => !allowedKeys.has(key));
+    if (invalidKeys.length > 0) {
+      return httpError(
+        c,
+        400,
+        "VALIDATION",
+        `Only branding fields are allowed: brandColor, logoAssetId (received: ${invalidKeys.join(", ")})`,
+      );
+    }
+
+    if (actor.type !== "board") {
+      if (actor.type !== "agent" || !actor.agentId) {
+        return httpError(c, 403, "FORBIDDEN", "Only board members or the company CEO can update branding");
+      }
+      const agent = db
+        .prepare("SELECT role FROM agents WHERE id = ? AND company_id = ?")
+        .get(actor.agentId, id) as { role: string } | undefined;
+      if (!agent || String(agent.role || "").toLowerCase() !== "ceo") {
+        return httpError(c, 403, "FORBIDDEN", "Only board members or the company CEO can update branding");
+      }
+    }
+
     const sets: string[] = [];
     const vals: any[] = [];
-    if ("brandColor" in body) {
+    if ("brandColor" in payload) {
       sets.push("brand_color = ?");
-      vals.push(body.brandColor);
+      vals.push(payload.brandColor);
     }
-    if ("logoAssetId" in body) {
+    if ("logoAssetId" in payload) {
+      const logoAssetId = payload.logoAssetId;
+      if (logoAssetId !== null && logoAssetId !== undefined) {
+        if (typeof logoAssetId !== "string") {
+          return httpError(c, 400, "VALIDATION", "logoAssetId must be a string or null");
+        }
+        const asset = db
+          .prepare("SELECT id FROM assets WHERE id = ? AND company_id = ?")
+          .get(logoAssetId, id);
+        if (!asset) {
+          return httpError(c, 400, "VALIDATION", "logoAssetId must refer to an asset owned by this company");
+        }
+      }
       sets.push("logo_asset_id = ?");
-      vals.push(body.logoAssetId);
+      vals.push(logoAssetId ?? null);
     }
 
     if (sets.length === 0) {
@@ -356,8 +460,8 @@ export function companyRoutes() {
     db.prepare(`UPDATE companies SET ${sets.join(", ")} WHERE id = ?`).run(...vals);
 
     const row = db.prepare("SELECT * FROM companies WHERE id = ?").get(id) as any;
-    publishCompanyActivity(id, c.get("actor") as Actor, "company.updated", row, {
-      fields: Object.keys(body),
+    publishCompanyActivity(id, actor, "company.updated", row, {
+      fields: Object.keys(payload),
       branding: true,
     });
     return c.json(toJson(enrichRow(row, "company")));

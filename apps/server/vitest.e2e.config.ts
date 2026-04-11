@@ -5,7 +5,7 @@ export default defineConfig({
     external: ["bun:sqlite"],
   },
   test: {
-    include: ["e2e/**/*.test.ts"],
+    include: ["e2e/**/*.test.ts", "apps/server/e2e/**/*.test.ts"],
     testTimeout: 30_000,
     fileParallelism: false,
     server: {

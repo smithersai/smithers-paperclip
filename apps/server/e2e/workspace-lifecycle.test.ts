@@ -1,24 +1,7 @@
 import { describe, it, test, expect, beforeAll, afterAll } from "vitest";
 import { setupTestApp, type TestContext } from "./helpers.js";
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-
-const serverDir = fileURLToPath(new URL("../../server", import.meta.url));
-const testDbPath = fileURLToPath(new URL("../../server/.paperclip-test/paperclip.db", import.meta.url));
-const defaultDbPath = fileURLToPath(new URL("../../server/.paperclip/paperclip.db", import.meta.url));
-
-function activeDbPath() {
-  return existsSync(testDbPath) ? testDbPath : defaultDbPath;
-}
-
-function runDbJson<T>(script: string, env: Record<string, string> = {}): T {
-  const output = execFileSync("bun", ["-e", script], {
-    cwd: serverDir,
-    env: { ...process.env, DB_PATH: activeDbPath(), ...env },
-  });
-  return JSON.parse(output.toString("utf8")) as T;
-}
+import { getSqlite } from "../src/domain/db/client.js";
+import { randomUUID } from "node:crypto";
 
 function insertExecutionWorkspace(input: {
   companyId: string;
@@ -27,118 +10,94 @@ function insertExecutionWorkspace(input: {
   issueId: string;
   agentId: string;
 }) {
-  const script = `
-    import { Database } from "bun:sqlite";
-    import { randomUUID } from "node:crypto";
-    const db = new Database(process.env.DB_PATH);
-    db.exec("PRAGMA busy_timeout = 5000");
-    const now = Math.floor(Date.now() / 1000);
-    const id = randomUUID();
-    const columns = new Set(db.prepare("PRAGMA table_info(execution_workspaces)").all().map((row) => row.name));
-    const values = {
-      id,
-      company_id: process.env.COMPANY_ID,
-      project_id: process.env.PROJECT_ID,
-      project_workspace_id: process.env.PROJECT_WORKSPACE_ID,
-      source_issue_id: process.env.ISSUE_ID,
-      issue_id: process.env.ISSUE_ID,
-      agent_id: process.env.AGENT_ID,
-      run_id: "workspace-lifecycle-run",
-      mode: "isolated_workspace",
-      strategy_type: "git_worktree",
-      name: "Issue workspace",
-      status: "active",
-      provider: "git_worktree",
-      provider_type: "local",
-      branch: "agent/workspace-lifecycle",
-      branch_name: "agent/workspace-lifecycle",
-      local_path: "/tmp/paperclip-workspaces/workspace-lifecycle",
-      cwd: "/tmp/paperclip-workspaces/workspace-lifecycle",
-      config: JSON.stringify({ source: "e2e" }),
-      metadata: JSON.stringify({ issueId: process.env.ISSUE_ID }),
-      last_used_at: now,
-      opened_at: now,
-      created_at: now,
-      updated_at: now,
-    };
-    const keys = Object.keys(values).filter((key) => columns.has(key));
-    db.prepare(
-      "INSERT INTO execution_workspaces (" + keys.join(", ") + ") VALUES (" + keys.map(() => "?").join(", ") + ")"
-    ).run(...keys.map((key) => values[key]));
-    db.close();
-    console.log(JSON.stringify({ id }));
-  `;
-  return runDbJson<{ id: string }>(script, {
-    COMPANY_ID: input.companyId,
-    PROJECT_ID: input.projectId,
-    PROJECT_WORKSPACE_ID: input.projectWorkspaceId,
-    ISSUE_ID: input.issueId,
-    AGENT_ID: input.agentId,
-  }).id;
+  const db = getSqlite();
+  const now = Math.floor(Date.now() / 1000);
+  const id = randomUUID();
+  const columns = new Set(
+    (db.prepare("PRAGMA table_info(execution_workspaces)").all() as Array<{ name: string }>).map((row) => row.name),
+  );
+  const values: Record<string, unknown> = {
+    id,
+    company_id: input.companyId,
+    project_id: input.projectId,
+    project_workspace_id: input.projectWorkspaceId,
+    source_issue_id: input.issueId,
+    issue_id: input.issueId,
+    agent_id: input.agentId,
+    run_id: "workspace-lifecycle-run",
+    mode: "isolated_workspace",
+    strategy_type: "git_worktree",
+    name: "Issue workspace",
+    status: "active",
+    provider: "git_worktree",
+    provider_type: "local_fs",
+    branch: "agent/workspace-lifecycle",
+    branch_name: "agent/workspace-lifecycle",
+    local_path: "/tmp/paperclip-workspaces/workspace-lifecycle",
+    cwd: "/tmp/paperclip-workspaces/workspace-lifecycle",
+    config: JSON.stringify({ source: "e2e" }),
+    metadata: JSON.stringify({ issueId: input.issueId }),
+    last_used_at: now,
+    opened_at: now,
+    created_at: now,
+    updated_at: now,
+  };
+  const keys = Object.keys(values).filter((key) => columns.has(key));
+  db.prepare(
+    `INSERT INTO execution_workspaces (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`,
+  ).run(...keys.map((key) => values[key]));
+  return id;
 }
 
 function insertWorkspaceOperation(companyId: string, executionWorkspaceId: string) {
-  const script = `
-    import { Database } from "bun:sqlite";
-    import { randomUUID } from "node:crypto";
-    const db = new Database(process.env.DB_PATH);
-    db.exec("PRAGMA busy_timeout = 5000");
-    const now = Math.floor(Date.now() / 1000);
-    const id = randomUUID();
-    const columns = new Set(db.prepare("PRAGMA table_info(workspace_operations)").all().map((row) => row.name));
-    const values = {
-      id,
-      company_id: process.env.COMPANY_ID,
-      workspace_id: process.env.WORKSPACE_ID,
-      execution_workspace_id: process.env.WORKSPACE_ID,
-      operation: "workspace_provision",
-      phase: "workspace_provision",
-      command: "pnpm install",
-      cwd: "/tmp/paperclip-workspaces/workspace-lifecycle",
-      status: "succeeded",
-      exit_code: 0,
-      logs: JSON.stringify(["created workspace", "installed dependencies"]),
-      log_store: "inline",
-      log_ref: id,
-      log_bytes: 42,
-      stdout_excerpt: "installed dependencies",
-      stderr_excerpt: "",
-      metadata: JSON.stringify({ source: "e2e" }),
-      started_at: now,
-      finished_at: now,
-      created_at: now,
-      updated_at: now,
-    };
-    const keys = Object.keys(values).filter((key) => columns.has(key));
-    db.prepare(
-      "INSERT INTO workspace_operations (" + keys.join(", ") + ") VALUES (" + keys.map(() => "?").join(", ") + ")"
-    ).run(...keys.map((key) => values[key]));
-    db.close();
-    console.log(JSON.stringify({ id }));
-  `;
-  return runDbJson<{ id: string }>(script, {
-    COMPANY_ID: companyId,
-    WORKSPACE_ID: executionWorkspaceId,
-  }).id;
+  const db = getSqlite();
+  const now = Math.floor(Date.now() / 1000);
+  const id = randomUUID();
+  const columns = new Set(
+    (db.prepare("PRAGMA table_info(workspace_operations)").all() as Array<{ name: string }>).map((row) => row.name),
+  );
+  const values: Record<string, unknown> = {
+    id,
+    company_id: companyId,
+    workspace_id: executionWorkspaceId,
+    execution_workspace_id: executionWorkspaceId,
+    operation: "workspace_provision",
+    phase: "workspace_provision",
+    command: "pnpm install",
+    cwd: "/tmp/paperclip-workspaces/workspace-lifecycle",
+    status: "succeeded",
+    exit_code: 0,
+    logs: JSON.stringify(["created workspace", "installed dependencies"]),
+    log_store: "inline",
+    log_ref: id,
+    log_bytes: 42,
+    stdout_excerpt: "installed dependencies",
+    stderr_excerpt: "",
+    metadata: JSON.stringify({ source: "e2e" }),
+    started_at: now,
+    finished_at: now,
+    created_at: now,
+    updated_at: now,
+  };
+  const keys = Object.keys(values).filter((key) => columns.has(key));
+  db.prepare(
+    `INSERT INTO workspace_operations (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`,
+  ).run(...keys.map((key) => values[key]));
+  return id;
 }
 
 function deleteExecutionWorkspaceRows(executionWorkspaceId: string) {
-  const script = `
-    import { Database } from "bun:sqlite";
-    const db = new Database(process.env.DB_PATH);
-    db.exec("PRAGMA busy_timeout = 5000");
-    const operationColumns = new Set(db.prepare("PRAGMA table_info(workspace_operations)").all().map((row) => row.name));
-    if (operationColumns.has("execution_workspace_id")) {
-      db.prepare("DELETE FROM workspace_operations WHERE execution_workspace_id = ?").run(process.env.WORKSPACE_ID);
-    }
-    if (operationColumns.has("workspace_id")) {
-      db.prepare("DELETE FROM workspace_operations WHERE workspace_id = ?").run(process.env.WORKSPACE_ID);
-    }
-    db.prepare("DELETE FROM execution_workspaces WHERE id = ?").run(process.env.WORKSPACE_ID);
-    db.close();
-    console.log(JSON.stringify({ ok: true }));
-  `;
-  runDbJson<{ ok: boolean }>(script, { WORKSPACE_ID: executionWorkspaceId });
+  const db = getSqlite();
+  const operationColumns = new Set(
+    (db.prepare("PRAGMA table_info(workspace_operations)").all() as Array<{ name: string }>).map((row) => row.name),
+  );
+  if (operationColumns.has("execution_workspace_id")) {
+    db.prepare("DELETE FROM workspace_operations WHERE execution_workspace_id = ?").run(executionWorkspaceId);
+  }
+  if (operationColumns.has("workspace_id")) {
+    db.prepare("DELETE FROM workspace_operations WHERE workspace_id = ?").run(executionWorkspaceId);
+  }
+  db.prepare("DELETE FROM execution_workspaces WHERE id = ?").run(executionWorkspaceId);
 }
 
 describe("Workspace Lifecycle", () => {

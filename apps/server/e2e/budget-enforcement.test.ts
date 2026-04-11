@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { setupTestApp, type TestContext } from "./helpers.js";
+import { getSqlite } from "../src/domain/db/client.js";
 
 describe("Budget Enforcement at Runtime", () => {
   let ctx: TestContext;
@@ -189,6 +190,51 @@ describe("Budget Enforcement at Runtime", () => {
     expect(overview.activeIncidentCount ?? overview.activeIncidents?.length ?? 0).toBe(0);
     expect(overview.utilizationPercent).toBe(42);
     expect(overview.policies.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("resets company and agent monthly spend on first heartbeat invocation of a new month", async () => {
+    const companyRes = await ctx.request.post("/api/companies", {
+      data: { name: "Monthly Reset Co", monthlyBudget: 2500 },
+    });
+    expect(companyRes.status).toBe(201);
+    const monthlyCompanyId = (await companyRes.json()).id as string;
+
+    const agentRes = await ctx.request.post(`/api/companies/${monthlyCompanyId}/agents`, {
+      data: { name: "Monthly Reset Agent", runtimeType: "claude_local" },
+    });
+    expect(agentRes.status).toBe(201);
+    const monthlyAgentId = (await agentRes.json()).id as string;
+
+    const db = getSqlite();
+    const now = Math.floor(Date.now() / 1000);
+    db.prepare("UPDATE companies SET current_month_spend = ?, updated_at = ? WHERE id = ?")
+      .run(999, now, monthlyCompanyId);
+    db.prepare("UPDATE agents SET status = 'paused', current_month_spend = ?, updated_at = ? WHERE id = ? AND company_id = ?")
+      .run(777, now, monthlyAgentId, monthlyCompanyId);
+
+    const invokeRes = await ctx.request.post(`/api/companies/${monthlyCompanyId}/agents/${monthlyAgentId}/heartbeat/invoke`, {
+      data: { source: "on_demand", reason: "monthly reset validation" },
+    });
+    expect(invokeRes.status).toBe(201);
+    const run = await invokeRes.json() as { id: string };
+
+    await expect
+      .poll(async () => {
+        const runRes = await ctx.request.get(`/api/heartbeat-runs/${run.id}`);
+        const latest = await runRes.json();
+        return latest.status;
+      })
+      .toBe("failed");
+
+    const companyRow = db
+      .prepare("SELECT current_month_spend FROM companies WHERE id = ?")
+      .get(monthlyCompanyId) as { current_month_spend: number } | undefined;
+    const agentRow = db
+      .prepare("SELECT current_month_spend FROM agents WHERE id = ? AND company_id = ?")
+      .get(monthlyAgentId, monthlyCompanyId) as { current_month_spend: number } | undefined;
+
+    expect(Number(companyRow?.current_month_spend ?? -1)).toBe(0);
+    expect(Number(agentRow?.current_month_spend ?? -1)).toBe(0);
   });
 
   async function ensurePausedBudgetAgent() {

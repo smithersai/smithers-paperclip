@@ -1,13 +1,12 @@
 /**
- * UI client compatibility routes that were not covered by the first-pass
- * REST route groups.
+ * Paperclip parity routes not owned by company-scoped compatibility modules.
  *
- * These handlers prefer small, stable responses over full product behavior.
- * They keep the copied Paperclip UI from receiving 404s while deeper
- * workflow implementations are still being filled in.
+ * This module keeps canonical top-level and alias route contracts wired to
+ * domain services while route families are being converged onto dedicated
+ * modules.
  */
 
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import {
@@ -22,25 +21,29 @@ import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 import { portabilityService } from "../../domain/services/portability-service.js";
+import { companyPortabilityMarkdownService } from "../../domain/services/company-portability-markdown-service.js";
 import { issueService } from "../../domain/services/issue-service.js";
+import { routineService } from "../../domain/services/routine-service.js";
+import { budgetService } from "../../domain/services/budget-service.js";
+import { applyApprovalDecision, redactApprovalPayload } from "../approval-actions.js";
+import {
+  detectRuntimeModel,
+  listRuntimeModels,
+  normalizeRuntimeType,
+  runtimeCatalog,
+  runtimeConfigSchema,
+  runtimeDiagnostics,
+  runtimeProviderForType,
+  runtimeSkillSupport,
+  testRuntimeEnvironment,
+} from "../../agents/factory.js";
 
 type Db = ReturnType<typeof getSqlite>;
 type Row = Record<string, any>;
 
-const ADAPTERS = [
-  { type: "claude_local", label: "Claude Code" },
-  { type: "codex_local", label: "Codex" },
-  { type: "gemini_local", label: "Gemini CLI" },
-  { type: "opencode_local", label: "OpenCode" },
-  { type: "pi_local", label: "Pi" },
-  { type: "cursor", label: "Cursor" },
-  { type: "openclaw_gateway", label: "OpenClaw Gateway" },
-  { type: "process", label: "Process" },
-  { type: "http", label: "HTTP" },
-];
-
-export function uiMissingRoutes() {
+export function paperclipParityRoutes() {
   const app = new Hono<AppEnv>();
+  routineService.ensureRoutineSchedulingSchema();
 
   // Company-level extras
   app.get("/companies/stats", (c) => {
@@ -61,15 +64,42 @@ export function uiMissingRoutes() {
 
   app.post("/companies/import/preview", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    const targetCompanyId = body?.targetCompanyId ?? body?.target?.companyId ?? null;
+    const targetCompanyId = body?.targetCompanyId
+      ?? body?.target?.companyId
+      ?? (body?.target?.mode === "existing_company" ? body?.target?.companyId : null)
+      ?? null;
     if (targetCompanyId && !canAccess(c, targetCompanyId)) return forbidden(c);
+
+    if (body?.source) {
+      const preview = companyPortabilityMarkdownService.previewImport(body);
+      return ok(c, preview, preview.errors.length > 0 ? 400 : 200);
+    }
+
     return ok(c, portabilityService.previewImport(body));
   });
 
   app.post("/companies/import", async (c) => {
     const body = await c.req.json().catch(() => ({}));
-    const targetCompanyId = body?.targetCompanyId ?? body?.target?.companyId ?? null;
+    const targetCompanyId = body?.targetCompanyId
+      ?? body?.target?.companyId
+      ?? (body?.target?.mode === "existing_company" ? body?.target?.companyId : null)
+      ?? null;
     if (targetCompanyId && !canAccess(c, targetCompanyId)) return forbidden(c);
+
+    if (body?.source) {
+      try {
+        const result = companyPortabilityMarkdownService.importBundle(body);
+        return ok(c, result, result.company.action === "created" ? 201 : 200);
+      } catch (error) {
+        return httpError(
+          c,
+          400,
+          "VALIDATION",
+          error instanceof Error ? error.message : "Import failed",
+        );
+      }
+    }
+
     const actor = c.get("actor") as Actor | undefined;
     const result = portabilityService.importApply({
       ...body,
@@ -95,6 +125,14 @@ export function uiMissingRoutes() {
   app.post("/companies/:companyId/export", companyScopeMiddleware(), async (c) => {
     const body = await c.req.json().catch(() => ({}));
     try {
+      if (body?.format === "markdown" || body?.format === "bundle") {
+        return ok(
+          c,
+          companyPortabilityMarkdownService.exportBundle(c.req.param("companyId") as string, {
+            include: body?.include,
+          }),
+        );
+      }
       return ok(
         c,
         portabilityService.exportCompany(c.req.param("companyId") as string, {
@@ -115,7 +153,7 @@ export function uiMissingRoutes() {
     const body = await c.req.json().catch(() => ({}));
     return ok(
       c,
-      portabilityService.exportCompany(c.req.param("companyId") as string, {
+      companyPortabilityMarkdownService.exportBundle(c.req.param("companyId") as string, {
         include: body?.include,
       }),
     );
@@ -124,17 +162,10 @@ export function uiMissingRoutes() {
   app.post("/companies/:companyId/exports/preview", companyScopeMiddleware(), async (c) => {
     const companyId = c.req.param("companyId") as string;
     const body = await c.req.json().catch(() => ({}));
-    const bundle = portabilityService.exportCompany(companyId, {
+    const bundle = companyPortabilityMarkdownService.previewExport(companyId, {
       include: body?.include,
     });
-    return ok(c, {
-      ...bundle,
-      fileInventory: [],
-      counts: {
-        ...bundle.counts,
-        files: portabilityService.estimateFileCount(bundle),
-      },
-    });
+    return ok(c, bundle);
   });
 
   // Agent extras and top-level aliases
@@ -152,19 +183,42 @@ export function uiMissingRoutes() {
   app.get("/companies/:companyId/sidebar-badges", companyScopeMiddleware(), (c) => {
     const companyId = c.req.param("companyId") as string;
     const db = getSqlite();
-    return ok(c, {
-      inbox: count(
+    const actor = c.get("actor") as Actor | undefined;
+    const userId = actor?.id ?? "__local_board__";
+    const inbox = Number(
+      safeGet(
         db,
-        "issues",
-        "company_id = ? AND status NOT IN ('done', 'cancelled')",
-        [companyId],
-      ),
+        `SELECT COUNT(*) AS cnt
+         FROM issues i
+         LEFT JOIN issue_read_states irs ON irs.issue_id = i.id AND irs.user_id = ?
+         LEFT JOIN inbox_archives ia ON ia.issue_id = i.id AND ia.user_id = ?
+         WHERE i.company_id = ?
+           AND i.status NOT IN ('done', 'cancelled')
+           AND ia.id IS NULL
+           AND (irs.read_at IS NULL OR irs.read_at < i.updated_at)`,
+        [userId, userId, companyId],
+      )?.cnt ?? 0,
+    );
+    return ok(c, {
+      inbox,
       approvals: count(db, "approvals", "company_id = ? AND status = 'pending'", [companyId]),
       failedRuns: count(db, "heartbeat_runs", "company_id = ? AND status = 'failed'", [companyId]),
       joinRequests: count(
         db,
         "join_requests",
         "company_id = ? AND status IN ('pending', 'pending_approval')",
+        [companyId],
+      ),
+      activeRuns: count(
+        db,
+        "heartbeat_runs",
+        "company_id = ? AND status IN ('queued', 'running')",
+        [companyId],
+      ),
+      openIssues: count(
+        db,
+        "issues",
+        "company_id = ? AND status NOT IN ('done', 'cancelled')",
         [companyId],
       ),
     });
@@ -178,9 +232,47 @@ export function uiMissingRoutes() {
     const companyId = c.req.param("companyId") as string;
     const body = await c.req.json().catch(() => ({}));
     if (!body.name) return httpError(c, 400, "VALIDATION", "name is required");
+    const actor = c.get("actor") as Actor | undefined;
+    const company = safeGet(getSqlite(), "SELECT require_board_approval FROM companies WHERE id = ?", [companyId]);
+    const requireBoardApproval = Number(company?.require_board_approval ?? 0) === 1;
 
-    const agent = createAgent(companyId, body);
-    return ok(c, { agent, approval: null }, 201);
+    const agent = createAgent(companyId, {
+      ...body,
+      status: requireBoardApproval ? "pending_approval" : (body.status ?? "active"),
+    });
+
+    if (!requireBoardApproval) {
+      return ok(c, { agent, approval: null }, 201);
+    }
+
+    const now = nowEpoch();
+    const approvalId = randomUUID();
+    const payload = redactApprovalPayload({
+      ...body,
+      agentId: agent.id,
+      adapterType: body.adapterType ?? body.runtimeType ?? "claude_local",
+      adapterConfig: body.adapterConfig ?? body.runtimeConfig ?? {},
+      runtimeConfig: body.runtimeConfig ?? {},
+    });
+    getSqlite()
+      .prepare(
+        `INSERT INTO approvals (id, company_id, type, title, description, payload, requester_id, requester_type, status, linked_issue_id, created_at, updated_at)
+         VALUES (?, ?, 'hire_agent', ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+      )
+      .run(
+        approvalId,
+        companyId,
+        `Hire ${body.name}`,
+        body.description ?? `Hire ${body.name} as ${body.role ?? "general"}`,
+        JSON.stringify(payload),
+        actor?.id ?? "__local_board__",
+        actor?.type ?? "board",
+        now,
+        now,
+      );
+
+    const approval = safeGet(getSqlite(), "SELECT * FROM approvals WHERE id = ?", [approvalId]);
+    return ok(c, { agent, approval: rowToJson(enrichRow(approval, "approval")) }, 201);
   });
 
   app.get("/agents/:id", (c) => {
@@ -469,50 +561,42 @@ export function uiMissingRoutes() {
   });
 
   app.get("/companies/:companyId/adapters/:type/models", companyScopeMiddleware(), (c) =>
-    ok(c, adapterModels(c.req.param("type") as string)),
+    ok(c, listRuntimeModels(c.req.param("type") as string)),
   );
 
   app.get("/companies/:companyId/adapters/:type/detect-model", companyScopeMiddleware(), (c) => {
     const companyId = c.req.param("companyId") as string;
     const type = c.req.param("type") as string;
-    const row = safeGet(
+    const normalizedType = normalizeRuntimeType(type);
+    const rows = safeAll(
       getSqlite(),
-      "SELECT runtime_config FROM agents WHERE company_id = ? AND runtime_type = ? AND status != 'terminated' LIMIT 1",
-      [companyId, type],
+      "SELECT runtime_type, runtime_config FROM agents WHERE company_id = ? AND status != 'terminated' ORDER BY updated_at DESC",
+      [companyId],
     );
-    const config = parseJson(row?.runtime_config, {});
-
-    if (config?.model) {
-      return ok(c, { detected: true, model: config.model, source: "agent_config" });
-    }
-
-    return ok(c, { detected: false, model: null, source: null });
+    const runtimeConfigs = rows
+      .filter((row) => normalizeRuntimeType(String(row.runtime_type ?? "")) === normalizedType)
+      .map((row) => parseJson(row.runtime_config, {}))
+      .filter(isPlainRecord);
+    return ok(c, detectRuntimeModel(type, runtimeConfigs));
   });
 
-  app.post("/companies/:companyId/adapters/:type/test-environment", companyScopeMiddleware(), (c) => {
+  app.post("/companies/:companyId/adapters/:type/test-environment", companyScopeMiddleware(), async (c) => {
     const type = c.req.param("type") as string;
-    const registered = ADAPTERS.some((adapter) => adapter.type === type);
-
-    return ok(c, {
-      adapterType: type,
-      status: registered ? "pass" : "fail",
-      checks: [
-        registered
-          ? { name: "adapter_registered", status: "pass" }
-          : { name: "adapter_registered", status: "fail", message: "Unknown adapter type" },
-      ],
-      testedAt: new Date().toISOString(),
-    });
+    const body = await c.req.json().catch(() => ({} as Row));
+    const adapterConfig = isPlainRecord(body.adapterConfig)
+      ? body.adapterConfig
+      : isPlainRecord(body.runtimeConfig)
+        ? body.runtimeConfig
+        : {};
+    return ok(c, await testRuntimeEnvironment(type, adapterConfig, {
+      workingDirectory: typeof body.cwd === "string" ? body.cwd : undefined,
+      env: stringRecord(body.env),
+    }));
   });
 
-  app.get("/adapters", (c) =>
-    ok(c, ADAPTERS.map((adapter) => ({
-      ...adapter,
-      source: "builtin",
-      modelsCount: adapterModels(adapter.type).length,
-      loaded: true,
-      disabled: false,
-    }))),
+  app.get("/adapters", (c) => ok(c, runtimeCatalog()));
+  app.get("/adapters/:type/config-schema", (c) =>
+    ok(c, runtimeConfigSchema(c.req.param("type") as string)),
   );
 
   app.post("/adapters/install", async (c) => {
@@ -537,14 +621,14 @@ export function uiMissingRoutes() {
   });
   app.post("/adapters/:type/reload", (c) => {
     const type = c.req.param("type") as string;
-    if (!ADAPTERS.some((adapter) => adapter.type === type)) {
+    if (!isKnownAdapterType(type)) {
       return httpError(c, 404, "NOT_FOUND", "Adapter type not found");
     }
     return ok(c, { type, reloaded: true });
   });
   app.post("/adapters/:type/reinstall", (c) => {
     const type = c.req.param("type") as string;
-    if (!ADAPTERS.some((adapter) => adapter.type === type)) {
+    if (!isKnownAdapterType(type)) {
       return httpError(c, 404, "NOT_FOUND", "Adapter type not found");
     }
     return ok(c, { type, reinstalled: true });
@@ -624,7 +708,10 @@ export function uiMissingRoutes() {
     const offset = Math.max(Number(c.req.query("offset") ?? 0) || 0, 0);
     const limitBytes = Math.min(Number(c.req.query("limitBytes") ?? 256000) || 256000, 1_000_000);
     const rows = safeAll(getSqlite(), "SELECT * FROM run_logs WHERE run_id = ? ORDER BY created_at ASC", [runId]);
-    const content = rows.map((row) => `[${row.level ?? "info"}] ${row.message ?? ""}`).join("\n");
+    const content = rows
+      .map((row) => JSON.stringify(runLogChunk(row)))
+      .join("\n")
+      .concat(rows.length > 0 ? "\n" : "");
     const chunk = content.slice(offset, offset + limitBytes);
     const nextOffset = offset + chunk.length < content.length ? offset + chunk.length : undefined;
     return ok(c, {
@@ -687,10 +774,16 @@ export function uiMissingRoutes() {
     })));
   });
 
-  app.get("/issues/:issueId/live-runs", (c) => ok(c, liveRunsForIssue(c.req.param("issueId") as string)));
+  app.get("/issues/:issueId/live-runs", (c) => {
+    const issue = issueForRunLookup(c, c.req.param("issueId") as string);
+    if ("response" in issue) return issue.response;
+    return ok(c, liveRunsForIssue(issue.issue.id));
+  });
   app.get("/issues/:issueId/active-run", (c) => {
-    const runs = liveRunsForIssue(c.req.param("issueId") as string);
-    return ok(c, runs[0] ?? null);
+    const issue = issueForRunLookup(c, c.req.param("issueId") as string);
+    if ("response" in issue) return issue.response;
+    const active = activeRunForIssue(issue.issue);
+    return ok(c, active);
   });
 
   app.get("/companies/:companyId/live-runs", companyScopeMiddleware(), (c) => {
@@ -707,62 +800,83 @@ export function uiMissingRoutes() {
     return ok(c, rows.map((row) => liveRun(row)));
   });
 
-  // Plugin compatibility endpoints
-  app.get("/plugins/examples", (c) => ok(c, []));
-  app.get("/plugins/ui-contributions", (c) => {
-    const rows = safeAll(
-      getSqlite(),
-      `SELECT pus.*, p.plugin_key, p.status as plugin_status
-       FROM plugin_ui_slots pus
-       JOIN plugins p ON p.id = pus.plugin_id
-       WHERE p.status IN ('ready', 'installed')
-       ORDER BY pus.slot_type ASC, pus."order" ASC`,
-      [],
-    );
-    return ok(c, rows.map((row) => rowToJson(row)));
-  });
-  app.get("/plugins/:id/dashboard", (c) => ok(c, pluginDashboard(c.req.param("id") as string)));
-  app.get("/plugins/:id/logs", (c) => {
-    const rows = safeAll(
-      getSqlite(),
-      "SELECT * FROM plugin_job_runs WHERE plugin_id = ? ORDER BY created_at DESC LIMIT 50",
-      [c.req.param("id") as string],
-    );
-    return ok(c, rows.map((row) => rowToJson(row)));
-  });
-  app.post("/plugins/:id/upgrade", (c) => ok(c, { ok: true }));
-  app.post("/plugins/:id/config/test", (c) => ok(c, { valid: true }));
-  app.post("/plugins/:id/data/:key", (c) => ok(c, null));
-  app.post("/plugins/:id/actions/:key", (c) => ok(c, null));
-
   // Inbox dismissals
   app.get("/companies/:companyId/inbox-dismissals", companyScopeMiddleware(), (c) => {
     const companyId = c.req.param("companyId") as string;
+    const actor = c.get("actor") as Actor | undefined;
+    const userId = actor?.id ?? "__local_board__";
+    const keyPrefix = `${companyId}:`;
     const rows = safeAll(
       getSqlite(),
-      "SELECT * FROM inbox_dismissals WHERE company_id = ? ORDER BY dismissed_at DESC",
-      [companyId],
+      "SELECT * FROM inbox_dismissals WHERE company_id = ? AND user_id = ? ORDER BY dismissed_at DESC",
+      [companyId, userId],
     );
-    return ok(c, rows.map((row) => rowToJson(row)));
+    return ok(
+      c,
+      rows.map((row) => {
+        const json = rowToJson(row);
+        if (typeof json.itemKey === "string" && json.itemKey.startsWith(keyPrefix)) {
+          json.itemKey = json.itemKey.slice(keyPrefix.length);
+        }
+        return json;
+      }),
+    );
   });
   app.post("/companies/:companyId/inbox-dismissals", companyScopeMiddleware(), async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const companyId = c.req.param("companyId") as string;
     const actor = c.get("actor") as Actor | undefined;
     const db = getSqlite();
-    const id = randomUUID();
+    const userId = actor?.id ?? "__local_board__";
+    const rawItemKey = typeof body.itemKey === "string" ? body.itemKey.trim() : "";
+    if (!rawItemKey) {
+      return httpError(c, 400, "VALIDATION", "itemKey is required");
+    }
+    const scopedKey = rawItemKey.startsWith(`${companyId}:`) ? rawItemKey : `${companyId}:${rawItemKey}`;
     const now = nowEpoch();
+    const existing = safeGet(
+      db,
+      `SELECT id
+       FROM inbox_dismissals
+       WHERE company_id = ?
+         AND user_id = ?
+         AND item_key IN (?, ?)
+       ORDER BY CASE WHEN item_key = ? THEN 0 ELSE 1 END
+       LIMIT 1`,
+      [companyId, userId, scopedKey, rawItemKey, scopedKey],
+    );
+
+    if (existing?.id) {
+      db.prepare(
+        `UPDATE inbox_dismissals
+         SET item_key = ?, dismissed_at = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(scopedKey, now, now, existing.id);
+      const row = safeGet(db, "SELECT * FROM inbox_dismissals WHERE id = ?", [existing.id]);
+      const json = rowToJson(row);
+      if (typeof json.itemKey === "string" && json.itemKey.startsWith(`${companyId}:`)) {
+        json.itemKey = json.itemKey.slice(companyId.length + 1);
+      }
+      return ok(c, json);
+    }
+
+    const id = randomUUID();
     insertAvailable(db, "inbox_dismissals", {
       id,
       company_id: companyId,
-      user_id: actor?.id ?? "__local_board__",
-      item_key: body.itemKey ?? "unknown",
+      user_id: userId,
+      item_key: scopedKey,
       dismissed_at: now,
       created_at: now,
       updated_at: now,
     });
+
     const row = safeGet(db, "SELECT * FROM inbox_dismissals WHERE id = ?", [id]);
-    return ok(c, rowToJson(row), 201);
+    const json = rowToJson(row);
+    if (typeof json.itemKey === "string" && json.itemKey.startsWith(`${companyId}:`)) {
+      json.itemKey = json.itemKey.slice(companyId.length + 1);
+    }
+    return ok(c, json, 201);
   });
 
   // Secret provider discovery
@@ -927,20 +1041,28 @@ export function uiMissingRoutes() {
     const body = await c.req.json().catch(() => ({}));
     return ok(c, upsertBudgetPolicy(c.req.param("companyId") as string, body), 201);
   });
-  app.post("/companies/:companyId/budget-incidents/:id/resolve", companyScopeMiddleware(), (c) => {
+  app.post("/companies/:companyId/budget-incidents/:id/resolve", companyScopeMiddleware(), async (c) => {
     const id = c.req.param("id") as string;
     const companyId = c.req.param("companyId") as string;
-    const db = getSqlite();
-    // Incident resolution used the incident id only and could update another company.
-    db.prepare("UPDATE budget_incidents SET status = 'resolved', resolved_at = ?, updated_at = ? WHERE id = ? AND company_id = ?").run(
-      nowEpoch(),
-      nowEpoch(),
-      id,
-      companyId,
-    );
-    const row = safeGet(db, "SELECT * FROM budget_incidents WHERE id = ? AND company_id = ?", [id, companyId]);
-    if (!row) return httpError(c, 404, "NOT_FOUND", "Budget incident not found");
-    return ok(c, budgetIncident(row));
+    const body = await c.req.json().catch(() => ({})) as Row;
+    const actionRaw = body?.action ?? "keep_paused";
+    const action = actionRaw === "raise_budget_and_resume" ? "raise_and_resume" : actionRaw;
+    if (action !== "keep_paused" && action !== "raise_and_resume") {
+      return httpError(c, 400, "VALIDATION", "action must be keep_paused or raise_budget_and_resume");
+    }
+
+    const providedAmount = body?.amount ?? body?.newAmount ?? body?.budgetAmount;
+    let amount: number | undefined;
+    if (providedAmount !== undefined) {
+      amount = Number(providedAmount);
+      if (!Number.isFinite(amount) || amount < 0) {
+        return httpError(c, 400, "VALIDATION", "amount must be a non-negative number");
+      }
+    }
+
+    const resolved = budgetService.resolveIncident(companyId, id, action, { amount });
+    if (!resolved) return httpError(c, 404, "NOT_FOUND", "Budget incident not found");
+    return ok(c, budgetIncident(safeGet(getSqlite(), "SELECT * FROM budget_incidents WHERE id = ? AND company_id = ?", [id, companyId])!));
   });
 
   // Top-level issue aliases
@@ -1278,46 +1400,40 @@ export function uiMissingRoutes() {
 
   app.get("/routines/:id", (c) => routineResponse(c));
   app.patch("/routines/:id", async (c) => patchRoutine(c));
-  app.get("/routines/:id/runs", (c) => {
-    const routine = safeGet(getSqlite(), "SELECT company_id FROM routines WHERE id = ?", [c.req.param("id") as string]);
-    if (!routine) return httpError(c, 404, "NOT_FOUND", "Routine not found");
-    if (!canAccess(c, routine.company_id)) return forbidden(c);
-    const rows = safeAll(getSqlite(), "SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY created_at DESC LIMIT ?", [
-      c.req.param("id") as string,
-      Math.min(Number(c.req.query("limit") ?? 50) || 50, 200),
-    ]);
-    return ok(c, rows.map((row) => rowToJson(enrichRow(row, "record"))));
-  });
+  app.get("/routines/:id/runs", (c) => listRoutineRuns(c));
   app.post("/routines/:id/triggers", async (c) => createRoutineTrigger(c));
   app.post("/routines/:id/run", async (c) => createRoutineRun(c));
   app.patch("/routine-triggers/:id", async (c) => patchRoutineTrigger(c));
-  app.delete("/routine-triggers/:id", (c) => {
+  app.delete("/routine-triggers/:id", async (c) => {
     const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [c.req.param("id") as string]);
     if (!trigger) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
     if (!canAccess(c, trigger.company_id)) return forbidden(c);
-    // Top-level trigger deletion previously skipped company authorization.
-    getSqlite().prepare("DELETE FROM routine_triggers WHERE id = ?").run(trigger.id);
+    await routineService.removeGatewayCronForTrigger(trigger.id);
+    routineService.deleteTrigger(trigger.company_id, trigger.routine_id, trigger.id);
     return c.body(null, 204);
   });
   app.post("/routine-triggers/:id/rotate-secret", (c) => {
     const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [c.req.param("id") as string]);
     if (!trigger) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
     if (!canAccess(c, trigger.company_id)) return forbidden(c);
-    const webhookSecret = randomBytes(24).toString("hex");
-    if (hasColumn(getSqlite(), "routine_triggers", "signing_secret")) {
-      getSqlite().prepare("UPDATE routine_triggers SET signing_secret = ?, updated_at = ? WHERE id = ?").run(
-        webhookSecret,
-        nowEpoch(),
-        trigger.id,
+    try {
+      const rotated = routineService.rotateTriggerSecret(trigger.company_id, trigger.id);
+      if (!rotated) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+      return ok(c, {
+        trigger: normalizeRoutineTrigger(rotated.trigger),
+        secretMaterial: {
+          webhookUrl: `/api/webhooks/routines/${rotated.webhookPublicId}`,
+          webhookSecret: rotated.signingSecret,
+        },
+      });
+    } catch (error) {
+      return httpError(
+        c,
+        400,
+        "VALIDATION",
+        error instanceof Error ? error.message : "Unable to rotate routine trigger secret",
       );
     }
-    return ok(c, {
-      // The previous response returned the new signing secret; never echo stored secret material.
-      trigger: normalizeRoutineTrigger({ ...trigger, signing_secret: webhookSecret }),
-      secretMaterial: {
-        webhookUrl: `/api/webhooks/routines/${trigger.public_trigger_id ?? trigger.id}`,
-      },
-    });
   });
 
   // Execution workspaces
@@ -1568,6 +1684,41 @@ function firstString(...values: unknown[]): string | null {
   return null;
 }
 
+function isKnownAdapterType(type: string): boolean {
+  const normalized = normalizeRuntimeType(type);
+  return runtimeCatalog().some((entry) => normalizeRuntimeType(entry.type) === normalized);
+}
+
+function stringRecord(value: unknown): Record<string, string> | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === "string") out[key] = item;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function dedupeQuotaWindows(windows: Row[]): Row[] {
+  const map = new Map<string, Row>();
+  for (const window of windows) {
+    const label = String(window.label ?? "window");
+    const existing = map.get(label);
+    if (!existing) {
+      map.set(label, window);
+      continue;
+    }
+    if (existing.usedPercent == null && window.usedPercent != null) {
+      map.set(label, window);
+    }
+  }
+  return [...map.values()];
+}
+
+function formatCentsLabel(cents: number): string {
+  const normalized = Number.isFinite(cents) ? cents : 0;
+  return `$${(normalized / 100).toFixed(2)}`;
+}
+
 function accessibleCompanies(db: Db, actor?: Actor): Row[] {
   // Anonymous users were previously given every company in compatibility stats.
   if (!actor || actor.type === "none") return [];
@@ -1739,34 +1890,83 @@ function instructionFile(path: string, content: string): Row {
 function agentSkillSnapshot(agent: Row): Row {
   const metadata = parseJson(agent.metadata, {});
   const desiredSkills = Array.isArray(metadata.desiredSkills) ? metadata.desiredSkills : [];
+  const adapterType = agent.runtime_type ?? "claude_local";
+  const runtimeConfig = parseJson(agent.runtime_config, {});
+  const skillSupport = runtimeSkillSupport(
+    adapterType,
+    isPlainRecord(runtimeConfig) ? runtimeConfig : {},
+  );
   const skills = safeAll(getSqlite(), "SELECT * FROM company_skills WHERE company_id = ? ORDER BY name ASC", [
     agent.company_id,
   ]);
   return {
-    adapterType: agent.runtime_type ?? "claude_local",
-    supported: true,
-    mode: "persistent",
+    adapterType,
+    supported: skillSupport.supported,
+    mode: skillSupport.mode,
     desiredSkills,
     entries: skills.map((skill) => ({
       key: skill.key,
       runtimeName: skill.key,
       desired: desiredSkills.includes(skill.key),
-      managed: true,
-      state: desiredSkills.includes(skill.key) ? "configured" : "available",
-      origin: "company_managed",
-      originLabel: "Company skill",
+      managed: skillSupport.mode !== "unsupported",
+      state: desiredSkills.includes(skill.key) && skillSupport.mode !== "unsupported" ? "configured" : "available",
+      origin: skillSupport.mode === "unsupported" ? "external_unknown" : "company_managed",
+      originLabel: skillSupport.mode === "unsupported" ? "Runtime-managed" : "Company skill",
       locationLabel: skill.name,
-      readOnly: false,
+      readOnly: skillSupport.mode === "unsupported",
       sourcePath: null,
       targetPath: null,
       detail: skill.description ?? null,
     })),
-    warnings: [],
+    warnings: skillSupport.warnings,
   };
 }
 
 function runtimeState(agent: Row): Row {
   const db = getSqlite();
+  const adapterType = agent.runtime_type ?? "claude_local";
+  const runtimeConfig = parseJson(agent.runtime_config, {});
+  const diagnostics = runtimeDiagnostics(
+    adapterType,
+    isPlainRecord(runtimeConfig) ? runtimeConfig : {},
+  );
+  const skillSupport = runtimeSkillSupport(
+    adapterType,
+    isPlainRecord(runtimeConfig) ? runtimeConfig : {},
+  );
+  const taskSessionColumns = tableColumns(db, "agent_task_sessions");
+  const sessionParamsColumn = taskSessionColumns.has("session_params")
+    ? "session_params"
+    : taskSessionColumns.has("session_params_json")
+      ? "session_params_json"
+      : null;
+  const lastTaskSession = taskSessionColumns.size > 0
+    ? safeGet(
+        db,
+        `SELECT *, ${
+          sessionParamsColumn ? `${sessionParamsColumn} AS session_params_value` : "NULL AS session_params_value"
+        }
+         FROM agent_task_sessions
+         WHERE agent_id = ?
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+        [agent.id],
+      )
+    : null;
+  const taskSessionTotals = taskSessionColumns.size > 0
+    ? safeGet(
+        db,
+        `SELECT
+            COALESCE(SUM(total_input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(total_cached_input_tokens), 0) AS cached_input_tokens,
+            COALESCE(SUM(total_output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(total_cost), 0) AS cost_cents,
+            COUNT(*) AS sessions
+         FROM agent_task_sessions
+         WHERE agent_id = ?`,
+        [agent.id],
+      )
+    : null;
   const lastRun = safeGet(
     db,
     "SELECT * FROM heartbeat_runs WHERE agent_id = ? ORDER BY created_at DESC LIMIT 1",
@@ -1781,32 +1981,50 @@ function runtimeState(agent: Row): Row {
      FROM heartbeat_runs WHERE agent_id = ?`,
     [agent.id],
   );
+  const totalsSource = taskSessionTotals ?? totals;
+  const taskSessionCount = Number(taskSessionTotals?.sessions ?? 0);
+  const sessionParamsJson = parseJson(
+    lastTaskSession?.session_params_value ?? lastTaskSession?.session_params ?? lastTaskSession?.session_params_json,
+    null,
+  );
   return {
     agentId: agent.id,
     companyId: agent.company_id,
-    adapterType: agent.runtime_type ?? "claude_local",
-    sessionId: lastRun?.session_id ?? null,
-    sessionDisplayId: lastRun?.session_display_id ?? null,
-    sessionParamsJson: null,
-    stateJson: {},
-    lastRunId: lastRun?.id ?? null,
-    lastRunStatus: lastRun?.status ?? null,
-    totalInputTokens: Number(totals?.input_tokens ?? 0),
-    totalOutputTokens: Number(totals?.output_tokens ?? 0),
-    totalCachedInputTokens: Number(totals?.cached_input_tokens ?? 0),
-    totalCostCents: Number(totals?.cost_cents ?? 0),
-    lastError: lastRun?.error ?? null,
+    adapterType,
+    sessionId: lastTaskSession?.session_id ?? lastRun?.session_id_after ?? lastRun?.session_id ?? null,
+    sessionDisplayId: lastTaskSession?.session_display_id ?? lastRun?.session_display_id ?? null,
+    sessionParamsJson: isPlainRecord(sessionParamsJson) ? sessionParamsJson : null,
+    stateJson: {
+      diagnostics,
+      skills: {
+        supported: skillSupport.supported,
+        mode: skillSupport.mode,
+        warnings: skillSupport.warnings,
+      },
+      taskSessionCount,
+    },
+    lastRunId: lastTaskSession?.last_run_id ?? lastRun?.id ?? null,
+    lastRunStatus: lastTaskSession?.last_run_status ?? lastRun?.status ?? null,
+    totalInputTokens: Number(totalsSource?.input_tokens ?? 0),
+    totalOutputTokens: Number(totalsSource?.output_tokens ?? 0),
+    totalCachedInputTokens: Number(totalsSource?.cached_input_tokens ?? 0),
+    totalCostCents: Number(totalsSource?.cost_cents ?? 0),
+    lastError: lastTaskSession?.last_error ?? lastRun?.error ?? null,
     createdAt: agent.created_at ? iso(agent.created_at) : new Date().toISOString(),
-    updatedAt: agent.updated_at ? iso(agent.updated_at) : new Date().toISOString(),
+    updatedAt:
+      (lastTaskSession?.updated_at ? iso(lastTaskSession.updated_at) : null) ??
+      (agent.updated_at ? iso(agent.updated_at) : new Date().toISOString()),
   };
 }
 
 function taskSession(row: Row, adapterType: string): Row {
   const json = rowToJson(row);
+  const runtimeType = json.adapterType ?? json.runtimeType ?? adapterType;
+  const sessionParams = parseJson(json.sessionParamsJson ?? json.sessionParams, null);
   return {
     ...json,
-    adapterType,
-    sessionParamsJson: parseJson(json.sessionParams, {}),
+    adapterType: runtimeType,
+    sessionParamsJson: isPlainRecord(sessionParams) ? sessionParams : null,
   };
 }
 
@@ -1891,21 +2109,24 @@ function heartbeatEvent(row: Row): Row {
   };
 }
 
+function runLogChunk(row: Row): { ts: string; stream: "stdout" | "stderr" | "system"; chunk: string } {
+  const json = rowToJson(row);
+  const payload = parseJson(json.data, {});
+  const stream =
+    payload && typeof payload.stream === "string" && (payload.stream === "stdout" || payload.stream === "stderr" || payload.stream === "system")
+      ? payload.stream
+      : json.level === "error"
+        ? "stderr"
+        : "stdout";
+  const chunk = payload && typeof payload.chunk === "string" ? payload.chunk : String(json.message ?? "");
+  const ts = payload && typeof payload.ts === "string"
+    ? payload.ts
+    : (json.createdAt ?? new Date().toISOString());
+  return { ts, stream, chunk };
+}
+
 function adapterModels(type: string): Row[] {
-  if (type === "claude_local") {
-    return [
-      { id: "default", label: "Default" },
-      { id: "sonnet", label: "Sonnet" },
-      { id: "opus", label: "Opus" },
-    ];
-  }
-  if (type === "codex_local") {
-    return [
-      { id: "default", label: "Default" },
-      { id: "gpt-5", label: "GPT-5" },
-    ];
-  }
-  return [{ id: "default", label: "Default" }];
+  return listRuntimeModels(type);
 }
 
 function workspaceOperation(row: Row): Row {
@@ -1948,6 +2169,31 @@ function liveRunsForIssue(issueId: string): Row[] {
     [issueId, issueId, issueId],
   );
   return rows.map((row) => liveRun(row));
+}
+
+function issueForRunLookup(
+  c: Context<AppEnv>,
+  issueId: string,
+): { issue: Row } | { response: Response } {
+  const issue = safeGet(
+    getSqlite(),
+    "SELECT id, company_id, checkout_run_id, execution_run_id FROM issues WHERE id = ?",
+    [issueId],
+  );
+  if (!issue) return { response: httpError(c, 404, "NOT_FOUND", "Issue not found") as unknown as Response };
+  if (!canAccess(c, issue.company_id)) return { response: forbidden(c) as unknown as Response };
+  return { issue };
+}
+
+function activeRunForIssue(issue: Row): Row | null {
+  const runId = issue.execution_run_id ?? issue.checkout_run_id ?? null;
+  if (!runId) return null;
+  const row = safeGet(
+    getSqlite(),
+    "SELECT hr.*, a.name AS agent_name, a.runtime_type AS adapter_type FROM heartbeat_runs hr LEFT JOIN agents a ON a.id = hr.agent_id WHERE hr.id = ? AND hr.status IN ('queued', 'running')",
+    [runId],
+  );
+  return row ? liveRun(row) : null;
 }
 
 function liveRun(row: Row): Row {
@@ -2463,39 +2709,92 @@ function epoch(value?: string): number | null {
 }
 
 function costWindowSpend(companyId: string): Row[] {
-  return budgetPolicyRows(companyId)
-    .map((row) => normalizeQuotaPolicy(companyId, row))
-    .filter((policy) => !!policy.windowType)
-    .map((policy) => {
-      const bounds = windowBounds(String(policy.windowType));
-      const spendCents = sumCostWindow(companyId, policy, bounds);
-      const thresholdCents = Number(policy.thresholdCents ?? 0);
-      return {
-        windowType: policy.windowType,
-        windowStart: new Date(bounds.start * 1000).toISOString(),
-        windowEnd: new Date(bounds.end * 1000).toISOString(),
-        spendCents,
-        thresholdCents,
-        pctUsed: thresholdCents > 0 ? Math.round((spendCents / thresholdCents) * 10000) / 100 : 0,
-      };
-    });
+  const db = getSqlite();
+  const now = nowEpoch();
+  const windows = [
+    { label: "5h", hours: 5 },
+    { label: "24h", hours: 24 },
+    { label: "7d", hours: 24 * 7 },
+  ];
+
+  return windows.flatMap((window) =>
+    safeAll(
+      db,
+      `SELECT
+          provider,
+          biller,
+          COALESCE(SUM(cost_cents), 0) AS cost_cents,
+          COALESCE(SUM(input_tokens), 0) AS input_tokens,
+          COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+          COALESCE(SUM(output_tokens), 0) AS output_tokens
+       FROM cost_events
+       WHERE company_id = ? AND occurred_at >= ?
+       GROUP BY provider, biller`,
+      [companyId, now - window.hours * 60 * 60],
+    ).map((row) => ({
+      provider: row.provider ?? "unknown",
+      biller: row.biller ?? "api",
+      window: window.label,
+      windowHours: window.hours,
+      costCents: Number(row.cost_cents ?? 0),
+      inputTokens: Number(row.input_tokens ?? 0),
+      cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+      outputTokens: Number(row.output_tokens ?? 0),
+    })),
+  );
 }
 
 function quotaWindows(companyId: string): Row[] {
-  return budgetPolicyRows(companyId)
+  const db = getSqlite();
+  const byProvider = new Map<string, Row[]>();
+  const providerSet = new Set<string>();
+
+  for (const row of costWindowSpend(companyId)) {
+    const provider = String(row.provider ?? "unknown");
+    providerSet.add(provider);
+    const windows = byProvider.get(provider) ?? [];
+    windows.push({
+      label: String(row.window),
+      usedPercent: null,
+      resetsAt: null,
+      valueLabel: formatCentsLabel(Number(row.costCents ?? 0)),
+      detail: `Input ${Number(row.inputTokens ?? 0)} · Cached ${Number(row.cachedInputTokens ?? 0)} · Output ${Number(row.outputTokens ?? 0)}`,
+    });
+    byProvider.set(provider, windows);
+  }
+
+  const policyRows = budgetPolicyRows(companyId)
     .map((row) => normalizeQuotaPolicy(companyId, row))
-    .filter((policy) => policy.enabled)
-    .map((policy) => ({
-      id: policy.id,
-      scope: policy.scope,
-      scopeId: policy.scopeId,
-      kind: policy.kind,
-      windowType: policy.windowType,
-      thresholdCents: policy.thresholdCents,
-      action: policy.action,
-      enabled: policy.enabled,
-      createdAt: policy.createdAt,
-    }));
+    .filter((policy) => policy.enabled && policy.kind === "cost_cents" && !!policy.windowType);
+  for (const row of safeAll(db, "SELECT DISTINCT runtime_type FROM agents WHERE company_id = ? AND status != 'terminated'", [companyId])) {
+    providerSet.add(runtimeProviderForType(String(row.runtime_type ?? "unknown")));
+  }
+
+  const providers = [...providerSet].filter(Boolean).sort((left, right) => left.localeCompare(right));
+  return providers.map((provider) => {
+    const windows = [...(byProvider.get(provider) ?? [])];
+    for (const policy of policyRows) {
+      const bounds = windowBounds(String(policy.windowType));
+      const spendCents = sumCostWindow(companyId, policy, bounds, provider);
+      const thresholdCents = Number(policy.thresholdCents ?? 0);
+      windows.push({
+        label: String(policy.windowType),
+        usedPercent: thresholdCents > 0 ? Math.round((spendCents / thresholdCents) * 10_000) / 100 : null,
+        resetsAt: bounds.end > 0 ? new Date(bounds.end * 1000).toISOString() : null,
+        valueLabel:
+          thresholdCents > 0
+            ? `${formatCentsLabel(spendCents)} / ${formatCentsLabel(thresholdCents)}`
+            : formatCentsLabel(spendCents),
+        detail: `Policy ${policy.action}`,
+      });
+    }
+    return {
+      provider,
+      source: "smithers_projection",
+      ok: true,
+      windows: dedupeQuotaWindows(windows),
+    };
+  });
 }
 
 function budgetPolicyRows(companyId: string): Row[] {
@@ -2585,9 +2884,18 @@ function rollingWindowSeconds(windowType: string): number | null {
   return amount * 31 * 24 * 60 * 60;
 }
 
-function sumCostWindow(companyId: string, policy: Row, bounds: { start: number; end: number }): number {
+function sumCostWindow(
+  companyId: string,
+  policy: Row,
+  bounds: { start: number; end: number },
+  provider?: string | null,
+): number {
   const clauses = ["company_id = ?", "occurred_at >= ?", "occurred_at < ?"];
   const params: any[] = [companyId, bounds.start, bounds.end];
+  if (provider) {
+    clauses.push("provider = ?");
+    params.push(provider);
+  }
   const scope = String(policy.scope ?? "company");
   const scopeId = policy.scopeId;
   if (scope === "agent" && scopeId) {
@@ -3131,10 +3439,23 @@ async function decideApproval(c: any, status: string) {
   if (!approval) return httpError(c, 404, "NOT_FOUND", "Approval not found");
   if (!canAccess(c, approval.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
-  getSqlite()
-    .prepare("UPDATE approvals SET status = ?, decision_note = COALESCE(?, decision_note), decision_at = ?, updated_at = ? WHERE id = ?")
-    .run(status, body.decisionNote ?? body.note ?? null, nowEpoch(), nowEpoch(), approval.id);
-  return ok(c, rowToJson(enrichRow(getApproval(approval.id), "approval")));
+  const result = await applyApprovalDecision({
+    approvalId: approval.id,
+    companyId: approval.company_id,
+    status: (status === "pending" ? "pending" : status) as
+      | "approved"
+      | "rejected"
+      | "revision_requested"
+      | "pending",
+    note: body.decisionNote ?? body.note ?? null,
+    decidedBy: (c.get("actor") as Actor | undefined)?.id ?? null,
+    payload: Object.prototype.hasOwnProperty.call(body, "payload") ? redactApprovalPayload(body.payload) : undefined,
+    description: Object.prototype.hasOwnProperty.call(body, "description") ? body.description : undefined,
+  });
+  if (!result.ok) {
+    return httpError(c, result.code === "NOT_FOUND" ? 404 : 400, result.code, result.message);
+  }
+  return ok(c, rowToJson(enrichRow(result.approval, "approval")));
 }
 
 function entityById(c: any, table: string, notFound: string) {
@@ -3277,13 +3598,31 @@ function routineResponse(c: any) {
   const row = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id") as string]);
   if (!row) return httpError(c, 404, "NOT_FOUND", "Routine not found");
   if (!canAccess(c, row.company_id)) return forbidden(c);
-  const json = rowToJson(enrichRow(row, "record"));
-  json.triggers = safeAll(getSqlite(), "SELECT * FROM routine_triggers WHERE routine_id = ?", [row.id]).map(normalizeRoutineTrigger);
-  json.recentRuns = safeAll(getSqlite(), "SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY created_at DESC LIMIT 10", [row.id]).map((run) => rowToJson(enrichRow(run, "routineRun")));
+  const json = rowToJson(enrichRow(row, "routine"));
+  const triggers = safeAll(
+    getSqlite(),
+    "SELECT * FROM routine_triggers WHERE routine_id = ? ORDER BY created_at ASC",
+    [row.id],
+  );
+  json.triggers = triggers
+    .map(normalizeRoutineTrigger)
+    .filter((trigger): trigger is Row => trigger !== null);
+  const recentRuns = routineService.listRunsWithIssues(row.company_id, row.id, 10);
+  json.recentRuns = recentRuns.map((run) => rowToJson(enrichRow(run, "routineRun")));
   json.project = null;
   json.assignee = null;
   json.parentIssue = null;
+  json.activeIssue = null;
   return ok(c, json);
+}
+
+function listRoutineRuns(c: any) {
+  const routine = safeGet(getSqlite(), "SELECT id, company_id FROM routines WHERE id = ?", [c.req.param("id") as string]);
+  if (!routine) return httpError(c, 404, "NOT_FOUND", "Routine not found");
+  if (!canAccess(c, routine.company_id)) return forbidden(c);
+  const limit = Math.min(Number(c.req.query("limit") ?? 50) || 50, 200);
+  const rows = routineService.listRunsWithIssues(routine.company_id, routine.id, limit);
+  return ok(c, rows.map((row) => rowToJson(enrichRow(row, "routineRun"))));
 }
 
 async function patchRoutine(c: any) {
@@ -3291,20 +3630,8 @@ async function patchRoutine(c: any) {
   if (!row) return httpError(c, 404, "NOT_FOUND", "Routine not found");
   if (!canAccess(c, row.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
-  updateByMap("routines", row.id, body, {
-    title: "title",
-    description: "description",
-    assigneeId: "assignee_id",
-    priority: "priority",
-    status: "status",
-    concurrencyPolicy: "concurrency_policy",
-    catchUpPolicy: "catch_up_policy",
-    projectId: "project_id",
-    goalId: "goal_id",
-    parentIssueId: "parent_issue_id",
-  }, {
-    variables: "variables",
-  });
+  routineService.update(row.company_id, row.id, body);
+  await routineService.syncGatewayCronForRoutine(row.company_id, row.id);
   return routineResponse(c);
 }
 
@@ -3313,38 +3640,69 @@ async function createRoutineTrigger(c: any) {
   if (!routine) return httpError(c, 404, "NOT_FOUND", "Routine not found");
   if (!canAccess(c, routine.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
-  const id = randomUUID();
-  const now = nowEpoch();
-  getSqlite()
-    .prepare("INSERT INTO routine_triggers (id, routine_id, company_id, type, cron_expression, timezone, public_trigger_id, signing_mode, signing_secret, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .run(
-      id,
-      routine.id,
-      routine.company_id,
-      body.kind ?? body.type ?? "manual",
-      body.cronExpression ?? null,
-      body.timezone ?? "UTC",
-      randomUUID(),
-      body.signingMode ?? "none",
-      body.signingSecret ?? null,
-      now,
-      now,
-    );
-  const trigger = safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [id]);
-  return ok(c, { trigger: normalizeRoutineTrigger(trigger), secretMaterial: null }, 201);
+  const kind = body.kind ?? body.type;
+  if (!kind || !["schedule", "webhook", "api"].includes(kind)) {
+    return httpError(c, 400, "VALIDATION", "kind must be one of schedule, webhook, or api");
+  }
+  if (kind === "schedule" && !body.cronExpression) {
+    return httpError(c, 400, "VALIDATION", "cronExpression is required for schedule triggers");
+  }
+
+  const signingMode = body.signingMode ?? (kind === "webhook" ? "bearer" : "none");
+  const webhookSecret = kind === "webhook" && signingMode !== "none"
+    ? (body.signingSecret ?? randomBytes(24).toString("hex"))
+    : null;
+
+  const trigger = routineService.addTrigger(routine.company_id, routine.id, {
+    type: kind,
+    label: body.label ?? null,
+    enabled: body.enabled ?? true,
+    cronExpression: body.cronExpression ?? null,
+    timezone: body.timezone ?? "UTC",
+    publicTriggerId: body.publicTriggerId ?? body.publicId,
+    signingMode,
+    signingSecret: webhookSecret,
+    replayWindowSec: body.replayWindowSec ?? null,
+  });
+  if (kind === "schedule") {
+    await routineService.syncGatewayCronForTrigger(trigger.id);
+  }
+
+  const publicId = trigger.publicTriggerId ?? trigger.publicId ?? trigger.id;
+  return ok(c, {
+    trigger: normalizeRoutineTrigger(trigger),
+    secretMaterial: kind === "webhook" && signingMode !== "none"
+      ? {
+        webhookUrl: `/api/webhooks/routines/${publicId}`,
+        webhookSecret,
+      }
+      : null,
+  }, 201);
 }
 
 async function createRoutineRun(c: any) {
   const routine = safeGet(getSqlite(), "SELECT * FROM routines WHERE id = ?", [c.req.param("id") as string]);
   if (!routine) return httpError(c, 404, "NOT_FOUND", "Routine not found");
   if (!canAccess(c, routine.company_id)) return forbidden(c);
+  if (routine.status !== "active") {
+    return httpError(c, 400, "INVALID_STATE", "Routine must be active to run");
+  }
   const body = await c.req.json().catch(() => ({}));
-  const id = randomUUID();
-  const now = nowEpoch();
-  getSqlite()
-    .prepare("INSERT INTO routine_runs (id, routine_id, company_id, trigger_id, source, trigger_payload, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)")
-    .run(id, routine.id, routine.company_id, body.triggerId ?? null, "manual", JSON.stringify(body.payload ?? {}), now, now);
-  return ok(c, rowToJson(enrichRow(safeGet(getSqlite(), "SELECT * FROM routine_runs WHERE id = ?", [id]), "routineRun")), 201);
+  const source = body.source === "api" ? "api" : "manual";
+  const result = routineService.dispatchRoutine({
+    companyId: routine.company_id,
+    routineId: routine.id,
+    triggerId: body.triggerId ?? null,
+    source,
+    payload: body.payload ?? {},
+    idempotencyKey:
+      body.idempotencyKey
+      ?? c.req.header("Idempotency-Key")
+      ?? c.req.header("X-Idempotency-Key")
+      ?? null,
+    createdStatus: "pending",
+  });
+  return ok(c, rowToJson(enrichRow(result.run, "routineRun")), 201);
 }
 
 async function patchRoutineTrigger(c: any) {
@@ -3352,30 +3710,48 @@ async function patchRoutineTrigger(c: any) {
   if (!trigger) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
   if (!canAccess(c, trigger.company_id)) return forbidden(c);
   const body = await c.req.json().catch(() => ({}));
-  updateByMap("routine_triggers", trigger.id, body, {
-    kind: "type",
-    type: "type",
-    cronExpression: "cron_expression",
-    timezone: "timezone",
-    signingMode: "signing_mode",
-    signingSecret: "signing_secret",
-  });
-  return ok(c, normalizeRoutineTrigger(safeGet(getSqlite(), "SELECT * FROM routine_triggers WHERE id = ?", [trigger.id])));
+  const patch: Row = {};
+  for (const key of [
+    "label",
+    "kind",
+    "type",
+    "enabled",
+    "cronExpression",
+    "timezone",
+    "publicTriggerId",
+    "publicId",
+    "signingMode",
+    "signingSecret",
+    "secretId",
+    "replayWindowSec",
+    "lastRotatedAt",
+  ]) {
+    if (key in body) patch[key] = body[key];
+  }
+  if (Object.keys(patch).length === 0) {
+    return httpError(c, 400, "VALIDATION", "No valid fields to update");
+  }
+
+  const updated = routineService.updateTrigger(trigger.company_id, trigger.routine_id, trigger.id, patch);
+  if (!updated) return httpError(c, 404, "NOT_FOUND", "Trigger not found");
+  await routineService.syncGatewayCronForTrigger(trigger.id);
+  return ok(c, normalizeRoutineTrigger(updated));
 }
 
 function normalizeRoutineTrigger(row: Row | null): Row | null {
   if (!row) return null;
-  const json = rowToJson(enrichRow(row, "record"));
-  // Routine trigger responses used to expose signingSecret from SELECT * rows.
+  const json = rowToJson(enrichRow(row, "routineTrigger"));
   delete json.signingSecret;
   return {
     ...json,
     kind: json.kind ?? json.type,
+    type: json.type ?? json.kind,
     label: json.label ?? null,
-    enabled: json.enabled ?? true,
+    enabled: json.enabled === undefined || json.enabled === null ? true : !!json.enabled,
     nextRunAt: json.nextRunAt ?? null,
     lastFiredAt: json.lastFiredAt ?? null,
     publicId: json.publicId ?? json.publicTriggerId ?? null,
+    publicTriggerId: json.publicTriggerId ?? json.publicId ?? null,
     secretId: json.secretId ?? null,
     replayWindowSec: json.replayWindowSec ?? null,
     lastRotatedAt: json.lastRotatedAt ?? null,

@@ -9,6 +9,13 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, toCamelArray, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
+import { redactSensitiveFields } from "./redaction.js";
+import {
+  assertInProgressHasAssignee,
+  assertSingleAssignee,
+  detectBlockingCycle,
+  resolveGoalFallback,
+} from "./invariants.js";
 
 function db() {
   return getSqlite();
@@ -21,6 +28,105 @@ function hydrateIssue(row: Record<string, any>): Record<string, any> {
   issue.executionPolicy = parseJson(row.execution_policy);
   issue.executionState = parseJson(row.execution_state);
   return issue;
+}
+
+function companyEntityExists(
+  table: string,
+  id: string | null | undefined,
+  companyId: string,
+): boolean {
+  if (!id) return false;
+  const row = db()
+    .prepare(`SELECT id FROM ${table} WHERE id = ? AND company_id = ?`)
+    .get(id, companyId);
+  return Boolean(row);
+}
+
+function userIsCompanyMember(userId: string | null | undefined, companyId: string): boolean {
+  if (!userId) return false;
+  const membership = db()
+    .prepare("SELECT id FROM company_memberships WHERE user_id = ? AND company_id = ?")
+    .get(userId, companyId);
+  return Boolean(membership);
+}
+
+function projectGoalFallback(companyId: string, projectId: string | null | undefined): string | null {
+  if (!projectId) return null;
+  const row = db()
+    .prepare(
+      `SELECT g.id
+       FROM project_goals pg
+       JOIN goals g ON g.id = pg.goal_id
+       WHERE pg.project_id = ? AND pg.company_id = ?
+       ORDER BY CASE WHEN g.status = 'active' THEN 0 ELSE 1 END, g.updated_at DESC, g.created_at DESC
+       LIMIT 1`,
+    )
+    .get(projectId, companyId) as { id: string } | undefined;
+  return row?.id ?? null;
+}
+
+function companyGoalFallback(companyId: string): string | null {
+  const row = db()
+    .prepare(
+      `SELECT id
+       FROM goals
+       WHERE company_id = ? AND level = 'company' AND status IN ('active', 'planned')
+       ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, updated_at DESC, created_at DESC
+       LIMIT 1`,
+    )
+    .get(companyId) as { id: string } | undefined;
+  return row?.id ?? null;
+}
+
+function resolveIssueGoalId(
+  companyId: string,
+  explicitGoalId: string | null | undefined,
+  projectId: string | null | undefined,
+): string | null {
+  return resolveGoalFallback(
+    explicitGoalId ?? null,
+    projectGoalFallback(companyId, projectId),
+    companyGoalFallback(companyId),
+  );
+}
+
+function validateIssueCompanyBoundary(
+  companyId: string,
+  data: {
+    projectId?: string | null;
+    projectWorkspaceId?: string | null;
+    goalId?: string | null;
+    parentId?: string | null;
+    agentAssigneeId?: string | null;
+    humanAssigneeId?: string | null;
+  },
+) {
+  if (data.projectId && !companyEntityExists("projects", data.projectId, companyId)) {
+    throw new Error("Project not found in this company");
+  }
+  if (data.goalId && !companyEntityExists("goals", data.goalId, companyId)) {
+    throw new Error("Goal not found in this company");
+  }
+  if (data.projectWorkspaceId) {
+    const workspace = db()
+      .prepare("SELECT project_id FROM project_workspaces WHERE id = ? AND company_id = ?")
+      .get(data.projectWorkspaceId, companyId) as { project_id: string | null } | undefined;
+    if (!workspace) {
+      throw new Error("Project workspace not found in this company");
+    }
+    if (data.projectId && workspace.project_id !== data.projectId) {
+      throw new Error("Project workspace does not belong to the selected project");
+    }
+  }
+  if (data.parentId && !companyEntityExists("issues", data.parentId, companyId)) {
+    throw new Error("Parent issue not found in this company");
+  }
+  if (data.agentAssigneeId && !companyEntityExists("agents", data.agentAssigneeId, companyId)) {
+    throw new Error("Assignee agent not found in this company");
+  }
+  if (data.humanAssigneeId && !userIsCompanyMember(data.humanAssigneeId, companyId)) {
+    throw new Error("Assignee user must be a member of this company");
+  }
 }
 
 type ExecutionStageType = "review" | "approval";
@@ -606,12 +712,12 @@ function ensureStageApproval(input: {
       input.companyId,
       `Approve ${identifier}: ${input.issue.title}`,
       `Execution policy approval for ${identifier}`,
-      JSON.stringify({
+      JSON.stringify(redactSensitiveFields({
         issueId: input.issue.id,
         stageId: input.stage.id,
         stageType: input.stage.type,
         participant: input.state.currentParticipant,
-      }),
+      })),
       input.actor?.actorId ?? input.actor?.agentId ?? input.actor?.userId ?? "system",
       input.actor?.actorType ?? "system",
       input.issue.id,
@@ -758,11 +864,59 @@ export const issueService = {
       requestDepth?: number;
       billingCode?: string;
       executionPolicy?: unknown;
+      executionWorkspaceId?: string;
       executionWorkspacePreference?: string;
+      inheritExecutionWorkspaceFromIssueId?: string;
     },
   ) {
     const id = randomUUID();
     const now = nowEpoch();
+    const inheritanceSourceId = data.inheritExecutionWorkspaceFromIssueId ?? data.parentId ?? null;
+    const inheritedWorkspace = inheritanceSourceId
+      ? (db()
+          .prepare(
+            `SELECT
+              project_id,
+              project_workspace_id,
+              execution_workspace_id,
+              execution_workspace_preference
+             FROM issues
+             WHERE id = ? AND company_id = ?`,
+          )
+          .get(inheritanceSourceId, companyId) as
+          | {
+              project_id: string | null;
+              project_workspace_id: string | null;
+              execution_workspace_id: string | null;
+              execution_workspace_preference: string | null;
+            }
+          | undefined)
+      : undefined;
+
+    const projectId = data.projectId ?? inheritedWorkspace?.project_id ?? null;
+    const projectWorkspaceId =
+      data.projectWorkspaceId ?? inheritedWorkspace?.project_workspace_id ?? null;
+    const executionWorkspaceId =
+      data.executionWorkspaceId ?? inheritedWorkspace?.execution_workspace_id ?? null;
+    const executionWorkspacePreference =
+      data.executionWorkspacePreference ??
+      inheritedWorkspace?.execution_workspace_preference ??
+      null;
+
+    const agentAssigneeId = data.agentAssigneeId ?? null;
+    const humanAssigneeId = data.humanAssigneeId ?? null;
+
+    assertSingleAssignee(agentAssigneeId, humanAssigneeId);
+    validateIssueCompanyBoundary(companyId, {
+      projectId,
+      projectWorkspaceId,
+      goalId: data.goalId ?? null,
+      parentId: data.parentId ?? null,
+      agentAssigneeId,
+      humanAssigneeId,
+    });
+
+    const resolvedGoalId = resolveIssueGoalId(companyId, data.goalId ?? null, projectId);
 
     // Generate issue number using atomic increment on company
     const counterRow = db()
@@ -794,10 +948,9 @@ export const issueService = {
     let completedAt: number | null = null;
     let cancelledAt: number | null = null;
 
+    assertInProgressHasAssignee(status, agentAssigneeId, humanAssigneeId);
+
     if (status === "in_progress") {
-      if (!data.agentAssigneeId && !data.humanAssigneeId) {
-        throw new Error("in_progress status requires an assignee");
-      }
       startedAt = now;
     } else if (status === "done") {
       completedAt = now;
@@ -810,24 +963,24 @@ export const issueService = {
         `INSERT INTO issues (id, company_id, project_id, project_workspace_id, goal_id, parent_id, ancestors,
          title, description, status, priority, agent_assignee_id, human_assignee_id,
          creator_type, creator_id, issue_number, identifier, origin_kind, origin_id, origin_run_id,
-         request_depth, billing_code, execution_policy, execution_workspace_preference,
+         request_depth, billing_code, execution_policy, execution_workspace_id, execution_workspace_preference,
          started_at, completed_at, cancelled_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         companyId,
-        data.projectId ?? null,
-        data.projectWorkspaceId ?? null,
-        data.goalId ?? null,
+        projectId,
+        projectWorkspaceId,
+        resolvedGoalId,
         data.parentId ?? null,
         JSON.stringify(ancestors),
         data.title,
         data.description ?? null,
         status,
         data.priority ?? "medium",
-        data.agentAssigneeId ?? null,
-        data.humanAssigneeId ?? null,
+        agentAssigneeId,
+        humanAssigneeId,
         data.creatorType ?? null,
         data.creatorId ?? null,
         issueNumber,
@@ -838,7 +991,8 @@ export const issueService = {
         data.requestDepth ?? 0,
         data.billingCode ?? null,
         stringifyJson(normalizeExecutionPolicy(data.executionPolicy)),
-        data.executionWorkspacePreference ?? null,
+        executionWorkspaceId,
+        executionWorkspacePreference,
         startedAt,
         completedAt,
         cancelledAt,
@@ -859,14 +1013,34 @@ export const issueService = {
       .get(id, companyId) as Record<string, any> | undefined;
     if (!current) return null;
 
-    // Enforce: in_progress requires assignee
-    if (data.status === "in_progress") {
-      const assignee = data.agentAssigneeId ?? current.agent_assignee_id;
-      const humanAssignee = data.humanAssigneeId ?? current.human_assignee_id;
-      if (!assignee && !humanAssignee) {
-        throw new Error("in_progress status requires an assignee");
+    const nextProjectId = "projectId" in data ? data.projectId ?? null : current.project_id ?? null;
+    const nextProjectWorkspaceId =
+      "projectWorkspaceId" in data ? data.projectWorkspaceId ?? null : current.project_workspace_id ?? null;
+    const nextParentId = "parentId" in data ? data.parentId ?? null : current.parent_id ?? null;
+    const nextAgentAssignee = "agentAssigneeId" in data ? data.agentAssigneeId ?? null : current.agent_assignee_id ?? null;
+    const nextHumanAssignee =
+      "humanAssigneeId" in data ? data.humanAssigneeId ?? null : current.human_assignee_id ?? null;
+    let nextGoalId = "goalId" in data ? data.goalId ?? null : current.goal_id ?? null;
+
+    assertSingleAssignee(nextAgentAssignee, nextHumanAssignee);
+    validateIssueCompanyBoundary(companyId, {
+      projectId: nextProjectId,
+      projectWorkspaceId: nextProjectWorkspaceId,
+      goalId: nextGoalId,
+      parentId: nextParentId,
+      agentAssigneeId: nextAgentAssignee,
+      humanAssigneeId: nextHumanAssignee,
+    });
+
+    if (!nextGoalId) {
+      nextGoalId = resolveIssueGoalId(companyId, null, nextProjectId);
+      if (nextGoalId !== current.goal_id) {
+        data.goalId = nextGoalId;
       }
     }
+
+    const nextStatus = data.status ?? current.status;
+    assertInProgressHasAssignee(nextStatus, nextAgentAssignee, nextHumanAssignee);
 
     // Status transition timestamps
     if (data.status && data.status !== current.status) {
@@ -879,6 +1053,17 @@ export const issueService = {
       if (data.status === "cancelled" && !current.cancelled_at) {
         data.cancelledAt = now;
       }
+    }
+
+    const assigneeChanged =
+      nextAgentAssignee !== (current.agent_assignee_id ?? null) ||
+      nextHumanAssignee !== (current.human_assignee_id ?? null);
+    const leavingInProgress = current.status === "in_progress" && nextStatus !== "in_progress";
+    if (assigneeChanged || leavingInProgress) {
+      data.checkoutRunId = null;
+      data.executionRunId = null;
+      data.executionLockAt = null;
+      data.executionAgentKey = null;
     }
 
     // Serialize JSON fields
@@ -1413,6 +1598,20 @@ export const issueService = {
 
     // Use a transaction for atomicity
     const txn = db().transaction(() => {
+      const conflict = (
+        code: string,
+        reason: string,
+        snapshot: Record<string, any>,
+      ) => ({
+        success: false as const,
+        code,
+        reason,
+        currentStatus: snapshot.status,
+        currentAgent: snapshot.agent_assignee_id,
+        currentRun: snapshot.checkout_run_id,
+        currentExecutionRun: snapshot.execution_run_id,
+      });
+
       const agent = db()
         .prepare("SELECT id, status FROM agents WHERE id = ? AND company_id = ?")
         .get(agentId, companyId) as { id: string; status: string } | undefined;
@@ -1436,32 +1635,25 @@ export const issueService = {
       }
 
       if (!expectedStatuses.includes(issue.status)) {
-        return {
-          success: false,
-          code: "INVALID_STATE",
-          reason: `Issue status is "${issue.status}", expected one of: ${expectedStatuses.join(", ")}`,
-          currentStatus: issue.status,
-          currentAgent: issue.agent_assignee_id,
-          currentRun: issue.checkout_run_id,
-          currentExecutionRun: issue.execution_run_id,
-        };
+        return conflict(
+          "INVALID_STATE",
+          `Issue status is "${issue.status}", expected one of: ${expectedStatuses.join(", ")}`,
+          issue,
+        );
       }
 
       const sameRun = issue.checkout_run_id === runId;
       const assignedToAnotherAgent = issue.agent_assignee_id && issue.agent_assignee_id !== agentId;
       if (sameRun && assignedToAnotherAgent) {
-        return {
-          success: false,
-          code: "ASSIGNEE_CONFLICT",
-          reason: "Issue is already checked out by this run for a different agent",
-          currentAgent: issue.agent_assignee_id,
-          currentRun: issue.checkout_run_id,
-          currentExecutionRun: issue.execution_run_id,
-        };
+        return conflict(
+          "ASSIGNEE_CONFLICT",
+          "Issue is already checked out by this run for a different agent",
+          issue,
+        );
       }
 
       if (sameRun) {
-        db()
+        const result = db()
           .prepare(
             `UPDATE issues SET
              agent_assignee_id = ?,
@@ -1472,9 +1664,15 @@ export const issueService = {
              status = 'in_progress',
              started_at = COALESCE(started_at, ?),
              updated_at = ?
-             WHERE id = ? AND company_id = ?`,
+             WHERE id = ? AND company_id = ? AND checkout_run_id = ?`,
           )
-          .run(agentId, runId, options.executionAgentKey ?? agentId, now, now, now, id, companyId);
+          .run(agentId, runId, options.executionAgentKey ?? agentId, now, now, now, id, companyId, runId);
+        if (Number(result.changes ?? 0) === 0) {
+          const latest = db()
+            .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
+            .get(id, companyId) as Record<string, any> | undefined;
+          return conflict("ALREADY_CHECKED_OUT", "Issue lock changed during checkout", latest ?? issue);
+        }
         return { success: true, idempotent: true };
       }
 
@@ -1487,29 +1685,50 @@ export const issueService = {
           staleAfterSeconds,
         );
         if (!canAdopt) {
-          return {
-            success: false,
-            code: "ALREADY_CHECKED_OUT",
-            reason: "Issue is locked by another run",
-            currentStatus: issue.status,
-            currentAgent: issue.agent_assignee_id,
-            currentRun: issue.checkout_run_id,
-            currentExecutionRun: issue.execution_run_id,
-          };
+          return conflict("ALREADY_CHECKED_OUT", "Issue is locked by another run", issue);
         }
-      } else if (assignedToAnotherAgent) {
-        return {
-          success: false,
-          code: "ASSIGNEE_CONFLICT",
-          reason: "Issue is assigned to another agent",
-          currentStatus: issue.status,
-          currentAgent: issue.agent_assignee_id,
-          currentRun: issue.checkout_run_id,
-          currentExecutionRun: issue.execution_run_id,
-        };
+
+        const result = db()
+          .prepare(
+            `UPDATE issues SET
+             agent_assignee_id = ?,
+             human_assignee_id = NULL,
+             checkout_run_id = ?,
+             execution_run_id = ?,
+             execution_agent_key = ?,
+             execution_lock_at = ?,
+             status = 'in_progress',
+             started_at = COALESCE(started_at, ?),
+             updated_at = ?
+             WHERE id = ? AND company_id = ? AND checkout_run_id = ? AND COALESCE(execution_lock_at, 0) = ?`,
+          )
+          .run(
+            agentId,
+            runId,
+            runId,
+            options.executionAgentKey ?? agentId,
+            now,
+            now,
+            now,
+            id,
+            companyId,
+            issue.checkout_run_id,
+            Number(issue.execution_lock_at ?? 0),
+          );
+        if (Number(result.changes ?? 0) === 0) {
+          const latest = db()
+            .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
+            .get(id, companyId) as Record<string, any> | undefined;
+          return conflict("ALREADY_CHECKED_OUT", "Issue lock changed during checkout", latest ?? issue);
+        }
+        return { success: true };
       }
 
-      db()
+      if (assignedToAnotherAgent) {
+        return conflict("ASSIGNEE_CONFLICT", "Issue is assigned to another agent", issue);
+      }
+
+      const result = db()
         .prepare(
           `UPDATE issues SET
            agent_assignee_id = ?,
@@ -1521,9 +1740,15 @@ export const issueService = {
            status = 'in_progress',
            started_at = COALESCE(started_at, ?),
            updated_at = ?
-           WHERE id = ? AND company_id = ?`,
+           WHERE id = ? AND company_id = ? AND checkout_run_id IS NULL`,
         )
         .run(agentId, runId, runId, options.executionAgentKey ?? agentId, now, now, now, id, companyId);
+      if (Number(result.changes ?? 0) === 0) {
+        const latest = db()
+          .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
+          .get(id, companyId) as Record<string, any> | undefined;
+        return conflict("ALREADY_CHECKED_OUT", "Issue lock changed during checkout", latest ?? issue);
+      }
 
       return { success: true };
     });
@@ -1573,6 +1798,10 @@ export const issueService = {
       .prepare("SELECT id FROM issues WHERE id = ? AND company_id = ?")
       .get(issueId, companyId);
     if (!issue) throw new Error("Issue not found");
+    const label = db()
+      .prepare("SELECT id FROM labels WHERE id = ? AND company_id = ?")
+      .get(labelId, companyId);
+    if (!label) throw new Error("Label not found");
 
     // Idempotent: ignore if already exists
     const existing = db()
@@ -1592,10 +1821,118 @@ export const issueService = {
       .prepare("SELECT id FROM issues WHERE id = ? AND company_id = ?")
       .get(issueId, companyId);
     if (!issue) throw new Error("Issue not found");
+    const label = db()
+      .prepare("SELECT id FROM labels WHERE id = ? AND company_id = ?")
+      .get(labelId, companyId);
+    if (!label) throw new Error("Label not found");
 
     db()
       .prepare("DELETE FROM issue_labels WHERE issue_id = ? AND label_id = ?")
       .run(issueId, labelId);
+  },
+
+  /** List comments for an issue. */
+  listComments(companyId: string, issueId: string, limit = 100, offset = 0) {
+    if (!companyEntityExists("issues", issueId, companyId)) {
+      throw new Error("Issue not found");
+    }
+    const rows = db()
+      .prepare(
+        "SELECT * FROM comments WHERE issue_id = ? AND company_id = ? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+      )
+      .all(issueId, companyId, limit, offset) as Record<string, any>[];
+    return toCamelArray(rows).map((row) => ({
+      ...row,
+      mentionedAgents: parseJson(row.mentionedAgents) ?? [],
+      mentionedProjects: parseJson(row.mentionedProjects) ?? [],
+    }));
+  },
+
+  /** Add a comment to an issue. */
+  addComment(
+    companyId: string,
+    issueId: string,
+    data: {
+      authorType: string;
+      authorId: string;
+      body: string;
+      heartbeatRunId?: string | null;
+    },
+  ) {
+    if (!companyEntityExists("issues", issueId, companyId)) {
+      throw new Error("Issue not found");
+    }
+    if (!data.body?.trim()) {
+      throw new Error("Comment body is required");
+    }
+
+    const mentionedAgents: string[] = [];
+    const mentionedProjects: string[] = [];
+    const agentMentions = data.body.match(/@([a-zA-Z0-9_-]+)/g) ?? [];
+    for (const mention of agentMentions) {
+      const key = mention.slice(1);
+      const agent = db()
+        .prepare("SELECT id FROM agents WHERE company_id = ? AND (url_key = ? OR name = ?)")
+        .get(companyId, key, key) as { id: string } | undefined;
+      if (agent?.id) mentionedAgents.push(agent.id);
+    }
+    const projectMentions = data.body.match(/#([a-zA-Z0-9_-]+)/g) ?? [];
+    for (const mention of projectMentions) {
+      const key = mention.slice(1);
+      const project = db()
+        .prepare("SELECT id FROM projects WHERE company_id = ? AND (url_key = ? OR name = ?)")
+        .get(companyId, key, key) as { id: string } | undefined;
+      if (project?.id) mentionedProjects.push(project.id);
+    }
+
+    const id = randomUUID();
+    const now = nowEpoch();
+    db()
+      .prepare(
+        `INSERT INTO comments (id, company_id, issue_id, author_type, author_id, body, heartbeat_run_id, mentioned_agents, mentioned_projects, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        companyId,
+        issueId,
+        data.authorType,
+        data.authorId,
+        data.body,
+        data.heartbeatRunId ?? null,
+        JSON.stringify([...new Set(mentionedAgents)]),
+        JSON.stringify([...new Set(mentionedProjects)]),
+        now,
+        now,
+      );
+    db().prepare("UPDATE issues SET updated_at = ? WHERE id = ? AND company_id = ?").run(now, issueId, companyId);
+    db()
+      .prepare(
+        `INSERT INTO activity_events (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+         VALUES (?, ?, ?, ?, 'issue.comment_added', 'issue', ?, ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        companyId,
+        data.authorType,
+        data.authorId,
+        issueId,
+        JSON.stringify({
+          commentId: id,
+          heartbeatRunId: data.heartbeatRunId ?? null,
+          bodySnippet: data.body.replace(/\s+/g, " ").slice(0, 180),
+        }),
+        now,
+      );
+
+    const row = db()
+      .prepare("SELECT * FROM comments WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as Record<string, any> | undefined;
+    if (!row) return null;
+    const comment = toCamel(row);
+    comment.mentionedAgents = parseJson(row.mentioned_agents) ?? [];
+    comment.mentionedProjects = parseJson(row.mentioned_projects) ?? [];
+    return comment;
   },
 
   /** Create a relation between issues. */
@@ -1611,25 +1948,17 @@ export const issueService = {
 
     // For "blocks" relations, check for cycles
     if (type === "blocks") {
-      // Walk from targetId following "blocks" relations to see if we ever reach sourceId
-      const visited = new Set<string>();
-      const queue = [targetId];
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        if (current === sourceId) {
-          throw new Error("Adding this blocks relation would create a cycle");
-        }
-        if (visited.has(current)) continue;
-        visited.add(current);
-        const blocked = db()
-          .prepare(
-            "SELECT target_issue_id FROM issue_relations WHERE source_issue_id = ? AND relation_type = 'blocks' AND company_id = ?",
-          )
-          .all(current, companyId) as { target_issue_id: string }[];
-        for (const b of blocked) {
-          queue.push(b.target_issue_id);
-        }
-      }
+      const edges = db()
+        .prepare(
+          "SELECT source_issue_id, target_issue_id FROM issue_relations WHERE relation_type = 'blocks' AND company_id = ?",
+        )
+        .all(companyId) as Array<{ source_issue_id: string; target_issue_id: string }>;
+      const createsCycle = detectBlockingCycle(
+        sourceId,
+        targetId,
+        edges.map((edge) => ({ sourceIssueId: edge.source_issue_id, targetIssueId: edge.target_issue_id })),
+      );
+      if (createsCycle) throw new Error("Adding this blocks relation would create a cycle");
     }
 
     const id = randomUUID();
@@ -1638,9 +1967,9 @@ export const issueService = {
     // Idempotent: check for existing relation
     const existing = db()
       .prepare(
-        "SELECT id FROM issue_relations WHERE source_issue_id = ? AND target_issue_id = ? AND relation_type = ?",
+        "SELECT id FROM issue_relations WHERE company_id = ? AND source_issue_id = ? AND target_issue_id = ? AND relation_type = ?",
       )
-      .get(sourceId, targetId, type);
+      .get(companyId, sourceId, targetId, type);
     if (existing) return;
 
     db()

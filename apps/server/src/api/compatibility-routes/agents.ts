@@ -16,7 +16,8 @@ import {
   slugify,
   canActorAccessCompany,
 } from "../helpers.js";
-import { requireAuth, type Actor } from "../middleware/auth.js";
+import { requireAuth, requireBoard, type Actor, workflowAuthFromActor } from "../middleware/auth.js";
+import { requireCompanyPermission } from "../access-control.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 import {
@@ -25,7 +26,9 @@ import {
   publishRunQueued,
   publishRunStatus,
 } from "../../events/live-events.js";
-import { invokeWorkflowRun } from "../../workflows/gateway.js";
+import { heartbeatRunIdFromWakeupRequest, wakeupDrainRunId } from "../../workflows/ids.js";
+import { ensureHeartbeatRunQueued } from "../../workflows/run-finalizers.js";
+import { startWorkflowRun } from "../../workflows/run-service.js";
 import {
   AgentInstructionServiceError,
   agentInstructionService,
@@ -36,8 +39,37 @@ import {
   searchAgentMemory,
   setAgentMemoryFact,
 } from "../../agents/memory.js";
+import { createLocalAgentJwt } from "../local-agent-jwt.js";
 
 type HeartbeatSource = "timer" | "assignment" | "on_demand" | "automation";
+const tableColumnCache = new Map<string, Set<string>>();
+
+function tableColumns(table: string): Set<string> {
+  const cached = tableColumnCache.get(table);
+  if (cached) return cached;
+  const rows = getSqlite().prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  const columns = new Set(rows.map((row) => row.name));
+  tableColumnCache.set(table, columns);
+  return columns;
+}
+
+function parseStringScopes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((scope): scope is string => typeof scope === "string" && scope.trim().length > 0)
+    .map((scope) => scope.trim());
+}
+
+function deriveAgentScopes(agentPermissions: unknown): string[] {
+  if (typeof agentPermissions !== "string" || agentPermissions.trim().length === 0) return [];
+  try {
+    const parsed = JSON.parse(agentPermissions) as Record<string, unknown>;
+    const scopes = parseStringScopes(parsed.scopes);
+    return [...new Set(scopes)];
+  } catch {
+    return [];
+  }
+}
 
 export function agentRoutes(config: ServerConfig) {
   const app = new Hono<AppEnv>();
@@ -74,6 +106,12 @@ export function agentRoutes(config: ServerConfig) {
     const companyId = c.req.param("companyId") as string;
     const body = await c.req.json();
     const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+
+    if (actor.type !== "board") {
+      const permissionError = requireCompanyPermission(c, actor, companyId, "agents:create", db);
+      if (permissionError) return permissionError;
+    }
 
     if (!body.name) {
       return httpError(c, 400, "VALIDATION", "name is required");
@@ -414,6 +452,11 @@ export function agentRoutes(config: ServerConfig) {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+
+    if (actor.type !== "board") {
+      return httpError(c, 401, "UNAUTHORIZED", "Board access required");
+    }
 
     const agent = db
       .prepare("SELECT id FROM agents WHERE id = ? AND company_id = ?")
@@ -422,11 +465,17 @@ export function agentRoutes(config: ServerConfig) {
       return httpError(c, 404, "NOT_FOUND", "Agent not found");
     }
 
-    const rows = db
-      .prepare(
-        "SELECT id, agent_id, company_id, name, key_prefix, created_at, revoked_at FROM agent_api_keys WHERE agent_id = ? ORDER BY created_at DESC"
-      )
-      .all(id);
+    const rows = tableColumns("agent_api_keys").has("scopes")
+      ? db
+        .prepare(
+          "SELECT id, agent_id, company_id, name, key_prefix, scopes, created_at, revoked_at FROM agent_api_keys WHERE agent_id = ? ORDER BY created_at DESC",
+        )
+        .all(id)
+      : db
+        .prepare(
+          "SELECT id, agent_id, company_id, name, key_prefix, created_at, revoked_at FROM agent_api_keys WHERE agent_id = ? ORDER BY created_at DESC",
+        )
+        .all(id);
 
     return c.json(rows.map((r) => toJson(r)));
   });
@@ -437,15 +486,25 @@ export function agentRoutes(config: ServerConfig) {
     const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
     const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+
+    if (actor.type !== "board") {
+      return httpError(c, 401, "UNAUTHORIZED", "Board access required");
+    }
 
     const agent = db
-      .prepare("SELECT id, status FROM agents WHERE id = ? AND company_id = ?")
+      .prepare("SELECT id, status, permissions FROM agents WHERE id = ? AND company_id = ?")
       .get(id, companyId) as any;
     if (!agent) {
       return httpError(c, 404, "NOT_FOUND", "Agent not found");
     }
-    if (agent.status === "terminated") {
-      return httpError(c, 400, "INVALID_STATE", "Cannot create key for terminated agent");
+    if (agent.status === "terminated" || agent.status === "pending_approval") {
+      return httpError(
+        c,
+        400,
+        "INVALID_STATE",
+        "Cannot create key for pending-approval or terminated agent",
+      );
     }
 
     const keyId = randomUUID();
@@ -453,11 +512,23 @@ export function agentRoutes(config: ServerConfig) {
     const keyHash = createHash("sha256").update(rawKey).digest("hex");
     const keyPrefix = rawKey.slice(0, 12);
     const now = nowEpoch();
+    const requestedScopes = parseStringScopes(body.scopes);
+    const defaultScopes = deriveAgentScopes(agent.permissions);
+    const scopes = requestedScopes.length > 0
+      ? requestedScopes
+      : (defaultScopes.length > 0 ? defaultScopes : ["company:read"]);
 
-    db.prepare(
-      `INSERT INTO agent_api_keys (id, agent_id, company_id, name, key_hash, key_prefix, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(keyId, id, companyId, body.name ?? "default", keyHash, keyPrefix, now);
+    if (tableColumns("agent_api_keys").has("scopes")) {
+      db.prepare(
+        `INSERT INTO agent_api_keys (id, agent_id, company_id, name, key_hash, key_prefix, scopes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(keyId, id, companyId, body.name ?? "default", keyHash, keyPrefix, JSON.stringify(scopes), now);
+    } else {
+      db.prepare(
+        `INSERT INTO agent_api_keys (id, agent_id, company_id, name, key_hash, key_prefix, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(keyId, id, companyId, body.name ?? "default", keyHash, keyPrefix, now);
+    }
 
     return c.json(
       {
@@ -466,6 +537,7 @@ export function agentRoutes(config: ServerConfig) {
           companyId,
           name: body.name ?? "default",
           keyPrefix,
+          scopes,
           key: rawKey, // Only returned on creation
           createdAt: epochToIso(now),
         },
@@ -479,6 +551,11 @@ export function agentRoutes(config: ServerConfig) {
     const id = c.req.param("id") as string;
     const keyId = c.req.param("keyId") as string;
     const db = getSqlite();
+    const actor = c.get("actor") as Actor;
+
+    if (actor.type !== "board") {
+      return httpError(c, 401, "UNAUTHORIZED", "Board access required");
+    }
 
     const key = db
       .prepare(
@@ -492,6 +569,43 @@ export function agentRoutes(config: ServerConfig) {
     const now = nowEpoch();
     db.prepare("UPDATE agent_api_keys SET revoked_at = ? WHERE id = ?").run(now, keyId);
     return c.body(null, 204);
+  });
+
+  // POST /:id/local-jwt — issue a short-lived local agent JWT
+  app.post("/:id/local-jwt", requireBoard(), async (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const id = c.req.param("id") as string;
+    const body = await c.req.json().catch(() => ({}));
+    const db = getSqlite();
+
+    const agent = db
+      .prepare("SELECT id, status FROM agents WHERE id = ? AND company_id = ?")
+      .get(id, companyId) as { id: string; status: string } | undefined;
+    if (!agent) {
+      return httpError(c, 404, "NOT_FOUND", "Agent not found");
+    }
+    if (agent.status === "pending_approval" || agent.status === "terminated") {
+      return httpError(c, 400, "INVALID_STATE", "Agent is not eligible for local JWT auth");
+    }
+
+    const scopes = parseStringScopes(body.scopes);
+    const expiresInSec = Number.isFinite(Number(body.expiresInSec))
+      ? Number(body.expiresInSec)
+      : undefined;
+    const jwt = createLocalAgentJwt(db, {
+      agentId: id,
+      companyId,
+      scopes,
+      expiresInSec,
+    });
+
+    return c.json({
+      token: jwt.token,
+      expiresAt: epochToIso(jwt.expiresAt),
+      scopes: jwt.claims.scopes,
+      agentId: id,
+      companyId,
+    });
   });
 
   // GET /:id/config-revisions — list config revisions
@@ -542,56 +656,7 @@ export function agentRoutes(config: ServerConfig) {
 
   // POST /:id/wakeup — manual wakeup request
   app.post("/:id/wakeup", async (c) => {
-    const companyId = c.req.param("companyId") as string;
-    const id = c.req.param("id") as string;
-    const body = await c.req.json().catch(() => ({}));
-    const db = getSqlite();
-
-    const agent = db
-      .prepare("SELECT id, status FROM agents WHERE id = ? AND company_id = ?")
-      .get(id, companyId) as any;
-    if (!agent) {
-      return httpError(c, 404, "NOT_FOUND", "Agent not found");
-    }
-    if (agent.status !== "active") {
-      return httpError(c, 400, "INVALID_STATE", "Agent must be active to receive wakeup");
-    }
-
-    const actor = c.get("actor") as Actor;
-    const wakeupId = randomUUID();
-    const now = nowEpoch();
-
-    db.prepare(
-      `INSERT INTO wakeup_requests (id, company_id, agent_id, source, trigger_detail, reason, payload, requested_by_type, requested_by_id, status, created_at, updated_at)
-       VALUES (?, ?, ?, 'manual', ?, ?, ?, ?, ?, 'pending', ?, ?)`
-    ).run(
-      wakeupId,
-      companyId,
-      id,
-      body.triggerDetail ?? null,
-      body.reason ?? "Manual wakeup",
-      body.payload ? JSON.stringify(body.payload) : "{}",
-      actor.type,
-      actor.id,
-      now,
-      now
-    );
-
-    const row = db.prepare("SELECT * FROM wakeup_requests WHERE id = ?").get(wakeupId) as any;
-    publishRunQueued(companyId, {
-      agentId: id,
-      wakeupRequestId: wakeupId,
-      status: "queued",
-      source: "manual",
-      triggerDetail: body.triggerDetail ?? null,
-      reason: body.reason ?? "Manual wakeup",
-    });
-    publishAgentActivity(companyId, actor, "agent.wakeup_requested", agent, {
-      wakeupRequestId: wakeupId,
-      triggerDetail: body.triggerDetail ?? null,
-      reason: body.reason ?? "Manual wakeup",
-    });
-    return c.json(toJson(enrichRow(row, "agent")), 201);
+    return requestWakeup(c, config, c.req.param("companyId") as string);
   });
 
   return app;
@@ -650,6 +715,11 @@ export function agentTopLevelRoutes(config: ServerConfig) {
   // POST /agents/:id/heartbeat/invoke?companyId=... — UI compatibility route
   app.post("/agents/:id/heartbeat/invoke", (c) => {
     return invokeHeartbeat(c, config);
+  });
+
+  // POST /agents/:id/wakeup?companyId=... — UI compatibility route
+  app.post("/agents/:id/wakeup", (c) => {
+    return requestWakeup(c, config);
   });
 
   return app;
@@ -973,26 +1043,18 @@ async function invokeHeartbeat(
   });
 
   try {
-    await invokeWorkflowRun(config, {
-      workflow: "paperclip.unified",
+    await startWorkflowRun(config, {
+      workflow: "agent.heartbeat",
       runId,
+      auth: workflowAuthFromActor(actor),
       input: {
-        route: "agent.heartbeat",
-        trigger: {
-          kind: source === "timer" ? "timer" : source === "assignment" ? "assignment" : "manual",
-          source,
-          detail: body.triggerDetail ?? "manual",
-          idempotencyKey: body.wakeupRequestId ?? null,
-        },
-        payload: {
-          companyId: agent.company_id,
-          agentId: agent.id,
-          issueId,
-          source,
-          triggerDetail: body.triggerDetail ?? "manual",
-          reason: body.reason ?? "Manual heartbeat",
-          wakeupRequestId: body.wakeupRequestId ?? null,
-        },
+        companyId: agent.company_id,
+        agentId: agent.id,
+        issueId,
+        source,
+        triggerDetail: body.triggerDetail ?? "manual",
+        reason: body.reason ?? "Manual heartbeat",
+        wakeupRequestId: body.wakeupRequestId ?? null,
       },
     });
   } catch (error) {
@@ -1021,6 +1083,173 @@ async function invokeHeartbeat(
 
   const row = db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(runId);
   return c.json(toJson(enrichRow(row, "heartbeatRun")), 201);
+}
+
+async function requestWakeup(
+  c: Context<AppEnv>,
+  config: ServerConfig,
+  routeCompanyId?: string,
+) {
+  const id = c.req.param("id") as string;
+  if (!id) {
+    return httpError(c, 400, "VALIDATION", "Agent id is required");
+  }
+
+  const body = await c.req.json().catch(() => ({})) as Record<string, any>;
+  const requestedCompanyId =
+    routeCompanyId ||
+    c.req.query("companyId") ||
+    (typeof body.companyId === "string" ? body.companyId : undefined);
+  const db = getSqlite();
+  const agent = resolveAgent(db, id, requestedCompanyId);
+  if (!agent) {
+    return httpError(c, 404, "NOT_FOUND", "Agent not found");
+  }
+
+  const actor = c.get("actor") as Actor | undefined;
+  if (!canActorAccessCompany(actor, agent.company_id)) {
+    return httpError(c, 403, "FORBIDDEN", "Access to this company is denied");
+  }
+  if (agent.status !== "active") {
+    return httpError(c, 400, "INVALID_STATE", "Agent must be active to receive wakeup");
+  }
+
+  const source = normalizeHeartbeatSource(body.source);
+  if (!source) {
+    return httpError(c, 400, "VALIDATION", "Invalid wakeup source");
+  }
+
+  const triggerDetail = typeof body.triggerDetail === "string" ? body.triggerDetail : "manual";
+  const reason = typeof body.reason === "string" ? body.reason : "Manual wakeup";
+  const payload = body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
+    ? body.payload as Record<string, unknown>
+    : {};
+  const idempotencyKey = typeof body.idempotencyKey === "string" && body.idempotencyKey.trim()
+    ? body.idempotencyKey.trim()
+    : null;
+
+  if (idempotencyKey) {
+    const existingWakeup = db.prepare(
+      `SELECT id, claimed_by_run_id, run_id
+       FROM wakeup_requests
+       WHERE company_id = ? AND agent_id = ? AND idempotency_key = ?
+         AND status IN ('queued', 'pending', 'claimed', 'completed')
+       ORDER BY created_at DESC
+       LIMIT 1`,
+    ).get(agent.company_id, agent.id, idempotencyKey) as { id: string; claimed_by_run_id: string | null; run_id: string | null } | undefined;
+    if (existingWakeup) {
+      const existingRunId =
+        existingWakeup.claimed_by_run_id
+        ?? existingWakeup.run_id
+        ?? heartbeatRunIdFromWakeupRequest(existingWakeup.id);
+      const existingRun = db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(existingRunId);
+      if (existingRun) {
+        return c.json(toJson(enrichRow(existingRun, "heartbeatRun")), 201);
+      }
+    }
+  }
+
+  const wakeupId = randomUUID();
+  const runId = heartbeatRunIdFromWakeupRequest(wakeupId);
+  const now = nowEpoch();
+  const issueId = typeof payload.issueId === "string"
+    ? payload.issueId
+    : typeof body.issueId === "string"
+      ? body.issueId
+      : null;
+  const issue = issueId
+    ? db.prepare("SELECT id, project_id FROM issues WHERE id = ? AND company_id = ?").get(issueId, agent.company_id) as any
+    : null;
+  if (issueId && !issue) {
+    return httpError(c, 404, "NOT_FOUND", "Issue not found");
+  }
+  const projectId = issue?.project_id ?? (typeof payload.projectId === "string" ? payload.projectId : null);
+
+  db.prepare(
+    `INSERT INTO wakeup_requests (id, company_id, agent_id, source, trigger_detail, reason, payload, requested_by_type, requested_by_id, idempotency_key, status, run_id, requested_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
+  ).run(
+    wakeupId,
+    agent.company_id,
+    agent.id,
+    source,
+    triggerDetail,
+    reason,
+    JSON.stringify(payload),
+    actor?.type ?? "system",
+    actor?.id ?? "system",
+    idempotencyKey,
+    runId,
+    now,
+    now,
+    now,
+  );
+
+  ensureHeartbeatRunQueued(db, {
+    runId,
+    companyId: agent.company_id,
+    agentId: agent.id,
+    issueId,
+    projectId,
+    source,
+    triggerDetail,
+    reason,
+    wakeupRequestId: wakeupId,
+    now,
+  });
+
+  try {
+    await startWorkflowRun(config, {
+      workflow: "agent.wakeup-drain",
+      runId: wakeupDrainRunId(agent.company_id, agent.id),
+      auth: workflowAuthFromActor(actor),
+      input: {
+        companyId: agent.company_id,
+        agentId: agent.id,
+        wakeupRequestId: wakeupId,
+        limit: 1,
+      },
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    db.prepare(
+      "UPDATE wakeup_requests SET status = 'failed', error = ?, updated_at = ? WHERE id = ?",
+    ).run(message, now, wakeupId);
+    db.prepare(
+      "UPDATE heartbeat_runs SET status = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+    ).run(message, now, now, runId);
+    publishRunStatus(agent.company_id, {
+      runId,
+      agentId: agent.id,
+      issueId,
+      projectId,
+      status: "failed",
+      source,
+      triggerDetail,
+      error: message,
+      finishedAt: new Date(now * 1000).toISOString(),
+    });
+    return httpError(c, 502, "GATEWAY_ERROR", message);
+  }
+
+  const runRow = db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(runId) as any;
+  publishRunQueued(agent.company_id, {
+    runId,
+    agentId: agent.id,
+    issueId,
+    wakeupRequestId: wakeupId,
+    status: "queued",
+    source,
+    triggerDetail,
+    reason,
+  });
+  publishAgentActivity(agent.company_id, actor, "agent.wakeup_requested", agent, {
+    wakeupRequestId: wakeupId,
+    runId,
+    triggerDetail,
+    reason,
+  });
+  return c.json(toJson(enrichRow(runRow, "heartbeatRun")), 201);
 }
 
 function resolveAgent(db: any, id: string, companyId?: string | null) {

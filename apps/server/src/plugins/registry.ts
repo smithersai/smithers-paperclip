@@ -5,12 +5,15 @@
  * availability, and health metadata.
  */
 
+import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { dirname } from "node:path";
 import type {
   LoadedPlugin,
   LoadedPluginMetadata,
   PluginToolRegistration,
+  PluginUiSlotManifest,
+  PluginLauncherManifest,
 } from "./loader.js";
 import { loadPluginFromDirectory } from "./loader.js";
 
@@ -114,11 +117,19 @@ function tableColumns(db: Database, table: string): Set<string> {
   return new Set(rows.map((row) => row.name));
 }
 
+function hasTable(db: Database, table: string): boolean {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(table) as { name: string } | null;
+  return Boolean(row?.name);
+}
+
 function insertRow(db: Database, table: string, values: Record<string, unknown>) {
   const columns = Object.keys(values);
+  const columnNames = columns.map((column) => `"${column}"`).join(", ");
   const placeholders = columns.map(() => "?").join(", ");
   const statement = db.prepare(
-    `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${placeholders})`,
+    `INSERT INTO ${table} (${columnNames}) VALUES (${placeholders})`,
   );
   (statement.run as (...args: any[]) => unknown)(...columns.map((column) => values[column]));
 }
@@ -126,7 +137,7 @@ function insertRow(db: Database, table: string, values: Record<string, unknown>)
 function updateRowById(db: Database, table: string, id: string, values: Record<string, unknown>) {
   const columns = Object.keys(values);
   if (columns.length === 0) return;
-  const assignments = columns.map((column) => `${column} = ?`).join(", ");
+  const assignments = columns.map((column) => `"${column}" = ?`).join(", ");
   const statement = db.prepare(`UPDATE ${table} SET ${assignments} WHERE id = ?`);
   (statement.run as (...args: any[]) => unknown)(
     ...columns.map((column) => values[column]),
@@ -168,6 +179,28 @@ function metadataBundle(row: Record<string, unknown>): Record<string, unknown> {
   return config && typeof config === "object" ? config : {};
 }
 
+function parseManifestLaunchers(manifest: Record<string, unknown>): PluginLauncherManifest[] {
+  const raw = manifest.launchers;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((launcher) => launcher && typeof launcher === "object") as PluginLauncherManifest[];
+}
+
+function parseManifestUiSlots(manifest: Record<string, unknown>): PluginUiSlotManifest[] {
+  const ui = manifest.ui;
+  if (!ui || typeof ui !== "object") return [];
+  const raw = (ui as Record<string, unknown>).slots;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((slot) => slot && typeof slot === "object") as PluginUiSlotManifest[];
+}
+
+function parseManifestUiLaunchers(manifest: Record<string, unknown>): PluginLauncherManifest[] {
+  const ui = manifest.ui;
+  if (!ui || typeof ui !== "object") return [];
+  const raw = (ui as Record<string, unknown>).launchers;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((launcher) => launcher && typeof launcher === "object") as PluginLauncherManifest[];
+}
+
 export class PluginRegistryService {
   private installed = new Map<string, InstalledPluginRecord>();
   private pluginKeyToId = new Map<string, string>();
@@ -197,6 +230,7 @@ export class PluginRegistryService {
 
     this.assertNoToolConflicts(loaded);
     this.insertPluginRow(db, loaded.metadata);
+    this.syncPluginDeclarations(db, loaded.metadata.id, loaded.metadata);
     this.trackLoadedPlugin(loaded, "installed");
 
     const row = this.findPluginRow(db, loaded.metadata.id);
@@ -224,6 +258,7 @@ export class PluginRegistryService {
         registration.enabled = true;
         registration.lastError = null;
       }
+      this.syncPluginDeclarations(db, plugin.id, record.metadata);
     }
 
     this.updatePluginStatus(db, plugin.id, "ready", null);
@@ -325,6 +360,36 @@ export class PluginRegistryService {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  async runtimeToolMap(db: Database): Promise<Record<string, unknown>> {
+    const tools: Record<string, unknown> = {};
+    const rows = this.listPlugins(db).filter((plugin) => isEnabledStatus(plugin.status));
+
+    for (const plugin of rows) {
+      try {
+        await this.ensureTracked(db, plugin);
+      } catch {
+        continue;
+      }
+      const record = this.installed.get(plugin.id);
+      if (!record) continue;
+      for (const registration of record.registrations) {
+        if (!registration.enabled || !registration.smithersTool) continue;
+        tools[registration.name] = registration.smithersTool;
+      }
+    }
+
+    return tools;
+  }
+
+  runtimeToolMapSync(): Record<string, unknown> {
+    const tools: Record<string, unknown> = {};
+    for (const registration of this.toolIndex.values()) {
+      if (!registration.enabled || !registration.smithersTool) continue;
+      tools[registration.name] = registration.smithersTool;
+    }
+    return tools;
+  }
+
   private trackLoadedPlugin(loaded: LoadedPlugin, status: PluginStatus) {
     const enabled = isEnabledStatus(status);
     const heartbeat = nowEpoch();
@@ -364,14 +429,117 @@ export class PluginRegistryService {
       throw new PluginRegistryError("PLUGIN_NOT_LOADABLE", 500, "Plugin package path is missing");
     }
 
-    const loaded = await loadPluginFromDirectory(plugin.packagePath, { pluginId: plugin.id });
+    const loaded = await loadPluginFromDirectory(plugin.packagePath, {
+      pluginId: plugin.id,
+      packageName: plugin.packageName,
+    });
     this.assertNoToolConflicts(loaded);
     this.trackLoadedPlugin(loaded, plugin.status);
+    this.syncPluginDeclarations(db, plugin.id, loaded.metadata);
 
     const record = this.installed.get(plugin.id);
     if (record) {
       record.workerAlive = isEnabledStatus(plugin.status);
       record.lastError = plugin.lastError;
+    }
+  }
+
+  private syncPluginDeclarations(db: Database, pluginId: string, metadata: LoadedPluginMetadata) {
+    const now = nowEpoch();
+
+    this.syncPluginJobs(db, pluginId, metadata, now);
+    this.syncPluginWebhooks(db, pluginId, metadata, now);
+    this.syncPluginUiSlots(db, pluginId, metadata, now);
+  }
+
+  private syncPluginJobs(db: Database, pluginId: string, metadata: LoadedPluginMetadata, now: number) {
+    if (!hasTable(db, "plugin_jobs")) return;
+
+    const columns = tableColumns(db, "plugin_jobs");
+    db.prepare("DELETE FROM plugin_jobs WHERE plugin_id = ?").run(pluginId);
+
+    for (const job of metadata.manifest.jobs) {
+      const row: Record<string, unknown> = {
+        id: randomUUID(),
+        plugin_id: pluginId,
+        status: "active",
+        updated_at: now,
+      };
+
+      if (columns.has("job_key")) row.job_key = job.jobKey;
+      if (columns.has("name")) row.name = job.jobKey;
+      if (columns.has("display_name")) row.display_name = job.displayName;
+      if (columns.has("description")) row.description = job.description ?? null;
+      if (columns.has("schedule")) row.schedule = job.schedule ?? "* * * * *";
+      if (columns.has("last_run_at")) row.last_run_at = null;
+      if (columns.has("next_run_at")) row.next_run_at = now;
+      if (columns.has("created_at")) row.created_at = now;
+
+      const filtered = Object.fromEntries(
+        Object.entries(row).filter(([column]) => columns.has(column)),
+      );
+      insertRow(db, "plugin_jobs", filtered);
+    }
+  }
+
+  private syncPluginWebhooks(db: Database, pluginId: string, metadata: LoadedPluginMetadata, now: number) {
+    if (!hasTable(db, "plugin_webhooks")) return;
+
+    const columns = tableColumns(db, "plugin_webhooks");
+    db.prepare("DELETE FROM plugin_webhooks WHERE plugin_id = ?").run(pluginId);
+
+    for (const webhook of metadata.manifest.webhooks) {
+      const row: Record<string, unknown> = {
+        id: randomUUID(),
+        plugin_id: pluginId,
+        status: "active",
+        updated_at: now,
+      };
+
+      if (columns.has("endpoint_key")) row.endpoint_key = webhook.endpointKey;
+      if (columns.has("name")) row.name = webhook.endpointKey;
+      if (columns.has("display_name")) row.display_name = webhook.displayName;
+      if (columns.has("description")) row.description = webhook.description ?? null;
+      if (columns.has("created_at")) row.created_at = now;
+
+      const filtered = Object.fromEntries(
+        Object.entries(row).filter(([column]) => columns.has(column)),
+      );
+      insertRow(db, "plugin_webhooks", filtered);
+    }
+  }
+
+  private syncPluginUiSlots(db: Database, pluginId: string, metadata: LoadedPluginMetadata, now: number) {
+    if (!hasTable(db, "plugin_ui_slots")) return;
+
+    const columns = tableColumns(db, "plugin_ui_slots");
+    db.prepare("DELETE FROM plugin_ui_slots WHERE plugin_id = ?").run(pluginId);
+
+    const allSlots = [...metadata.manifest.ui.slots];
+    for (const slot of allSlots) {
+      const row: Record<string, unknown> = {
+        id: randomUUID(),
+        plugin_id: pluginId,
+        created_at: now,
+      };
+
+      if (columns.has("slot_type")) row.slot_type = slot.type;
+      if (columns.has("slot_id")) row.slot_id = slot.id;
+      if (columns.has("display_name")) row.display_name = slot.displayName;
+      if (columns.has("export_name")) row.export_name = slot.exportName;
+      if (columns.has("entity_types")) row.entity_types = JSON.stringify(slot.entityTypes ?? []);
+      if (columns.has("route_path")) row.route_path = slot.routePath ?? null;
+      if (columns.has("order")) row.order = slot.order ?? null;
+
+      // legacy schema support
+      if (columns.has("title")) row.title = slot.displayName;
+      if (columns.has("route")) row.route = slot.routePath ?? null;
+      if (columns.has("sort_order")) row.sort_order = slot.order ?? 0;
+
+      const filtered = Object.fromEntries(
+        Object.entries(row).filter(([column]) => columns.has(column)),
+      );
+      insertRow(db, "plugin_ui_slots", filtered);
     }
   }
 
@@ -395,6 +563,7 @@ export class PluginRegistryService {
     if (columns.has("manifest_json")) values.manifest_json = JSON.stringify(metadata.manifest);
     if (columns.has("package_path")) values.package_path = metadata.packagePath;
     if (columns.has("worker_entrypoint")) values.worker_entrypoint = metadata.entrypointPath;
+    if (columns.has("ui_bundle_path")) values.ui_bundle_path = metadata.uiEntrypointPath;
     if (columns.has("display_name")) values.display_name = metadata.manifest.displayName ?? metadata.pluginKey;
     if (columns.has("description")) values.description = metadata.manifest.description ?? null;
     if (columns.has("author")) values.author = metadata.manifest.author ?? null;
@@ -402,6 +571,7 @@ export class PluginRegistryService {
       values.config_schema = JSON.stringify({
         manifest: metadata.manifest,
         packagePath: metadata.packagePath,
+        uiEntrypointPath: metadata.uiEntrypointPath,
       });
     }
     if (columns.has("installed_at")) values.installed_at = now;
@@ -469,7 +639,7 @@ export class PluginRegistryService {
     const pluginKey =
       (typeof row.plugin_key === "string" && row.plugin_key) ||
       (typeof row.global_id === "string" && row.global_id) ||
-      (typeof manifest.name === "string" ? manifest.name : String(row.id));
+      (typeof manifest.id === "string" ? manifest.id : typeof manifest.name === "string" ? manifest.name : String(row.id));
     const version =
       (typeof row.version === "string" && row.version) ||
       (typeof row.package_version === "string" && row.package_version) ||
@@ -486,7 +656,15 @@ export class PluginRegistryService {
       apiVersion: safeNumber(row.api_version, safeNumber(manifest.apiVersion, 1)),
       categories: parseJson<string[]>(row.categories, []),
       capabilities: parseJson<string[]>(row.capabilities, parseJson<string[]>(manifest.capabilities, [])),
-      manifestJson: manifest,
+      manifestJson: {
+        ...manifest,
+        launchers: parseManifestLaunchers(manifest),
+        ui: {
+          ...(manifest.ui && typeof manifest.ui === "object" ? manifest.ui : {}),
+          slots: parseManifestUiSlots(manifest),
+          launchers: parseManifestUiLaunchers(manifest),
+        },
+      },
       status: statusFromRow(row.status),
       installOrder: row.install_order === null || row.install_order === undefined
         ? null

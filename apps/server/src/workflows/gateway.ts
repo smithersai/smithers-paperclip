@@ -1,15 +1,11 @@
 import { Gateway } from "smithers-orchestrator";
-import { randomBytes } from "node:crypto";
 import type { ServerConfig } from "../config.js";
+import { routineService } from "../domain/services/routine-service.js";
 import { registerWorkflows } from "./index.js";
+import { routineSchedulerTick } from "./routine-dispatch.workflow.js";
+import { gatewayPortForConfig, INTERNAL_GATEWAY_TOKEN } from "./gateway-config.js";
 
-export const INTERNAL_GATEWAY_TOKEN =
-  process.env.SMITHERS_GATEWAY_TOKEN ?? randomBytes(32).toString("base64url");
-
-export function gatewayPortForConfig(config: Pick<ServerConfig, "port">): number {
-  const explicitPort = process.env.SMITHERS_GATEWAY_PORT;
-  return explicitPort ? parseInt(explicitPort, 10) : config.port + 1;
-}
+export { gatewayPortForConfig, INTERNAL_GATEWAY_TOKEN };
 
 export function createWorkflowGateway(): Gateway {
   const gateway = new Gateway({
@@ -25,7 +21,17 @@ export function createWorkflowGateway(): Gateway {
     },
   });
   registerWorkflows(gateway);
+  seedRoutineSchedules(gateway);
   return gateway;
+}
+
+function seedRoutineSchedules(gateway: Gateway) {
+  try {
+    routineService.registerActiveScheduleTriggers(gateway, routineSchedulerTick);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[paperclip-smithers] routine startup cron registration skipped: ${message}`);
+  }
 }
 
 export async function invokeWorkflowRun(
@@ -34,6 +40,7 @@ export async function invokeWorkflowRun(
     workflow: string;
     runId: string;
     input: Record<string, unknown>;
+    auth?: Record<string, unknown>;
   },
 ): Promise<unknown> {
   const response = await fetch(`http://127.0.0.1:${gatewayPortForConfig(config)}/rpc`, {
@@ -46,7 +53,12 @@ export async function invokeWorkflowRun(
     body: JSON.stringify({
       id: params.runId,
       method: "runs.create",
-      params,
+      params: {
+        workflow: params.workflow,
+        runId: params.runId,
+        input: params.input,
+        auth: params.auth,
+      },
     }),
   });
 

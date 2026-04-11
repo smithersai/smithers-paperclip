@@ -11,7 +11,7 @@
   },
   "scripts": {
     "dev": "bun --watch src/index.ts",
-    "build": "bun build src/index.ts --outdir dist --target bun",
+    "build": "pnpm run typecheck && bun build src/index.ts --outdir dist --target bun",
     "start": "bun dist/index.js",
     "test": "vitest run",
     "test:e2e": "bunx --bun vitest run --config vitest.e2e.config.ts",

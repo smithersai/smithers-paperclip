@@ -12,16 +12,18 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
 import { resolve } from "node:path";
-import { Gateway } from "smithers-orchestrator";
 
 import { resolveConfig } from "./config.js";
 import { resolveInstancePath } from "./instance.js";
 import { initDatabase, closeDatabase } from "./domain/db/client.js";
-import { migrateDatabase } from "./domain/db/migrate.js";
+import { assertDatabaseSchemaCompatibility, migrateDatabase } from "./domain/db/migrate.js";
 import { createApiApp } from "./api/app.js";
 import { initSecrets } from "./secrets/index.js";
-import { createWorkflowGateway, gatewayPortForConfig, INTERNAL_GATEWAY_TOKEN } from "./workflows/gateway.js";
-import { paperclipUnified } from "./workflows/index.js";
+import { getRuntimeEnvValue } from "./runtime-env.js";
+import { initStorage } from "./storage/index.js";
+import { createConfiguredStorageProvider } from "./storage/provider.js";
+import { createWorkflowGateway, gatewayPortForConfig } from "./workflows/gateway.js";
+import { resolvePluginUiAsset } from "./plugins/ui-assets.js";
 import {
   closeLiveEventsSocket,
   handleLiveEventsUpgrade,
@@ -51,20 +53,46 @@ export async function main(options: { registerSignalHandlers?: boolean } = {}): 
   const config = resolveConfig();
   const instancePath = resolveInstancePath(config);
   const dbPath = resolve(instancePath, "paperclip.db");
+  const migrationsAutoApply = parseBooleanEnv(
+    "MIGRATIONS_AUTO_APPLY",
+    getRuntimeEnvValue("MIGRATIONS_AUTO_APPLY", {
+      instanceDir: config.instanceDir,
+    }),
+    true,
+  );
 
   console.log(`[paperclip-smithers] starting...`);
   console.log(`  instance: ${instancePath}`);
   console.log(`  database: ${dbPath}`);
+  console.log(`  database_mode: ${config.databaseMode}`);
   console.log(`  port:     ${config.port}`);
   console.log(`  mode:     ${config.deploymentMode}`);
+  console.log(`  exposure: ${config.exposure}`);
+  console.log(`  migrations_auto_apply: ${migrationsAutoApply}`);
 
   // Initialize database
   const db = initDatabase({ path: dbPath });
-  await migrateDatabase(db);
+  if (migrationsAutoApply) {
+    await migrateDatabase(db);
+  } else {
+    assertDatabaseSchemaCompatibility(db);
+  }
   console.log(`[paperclip-smithers] database ready`);
 
   // Initialize secrets
-  initSecrets(instancePath);
+  initSecrets(instancePath, {
+    provider: config.secretProvider,
+    externalKeyMaterial: getRuntimeEnvValue("EXTERNAL_SECRET_KEY", {
+      instanceDir: config.instanceDir,
+    }),
+  });
+
+  // Initialize storage provider
+  const storage = createConfiguredStorageProvider(config, instancePath);
+  initStorage(storage.provider, storage.health);
+  if (storage.health.status !== "ok") {
+    console.warn(`[paperclip-smithers] storage warning: ${storage.health.message ?? "degraded"}`);
+  }
 
   // Initialize Smithers Gateway
   const gateway = createWorkflowGateway();
@@ -85,6 +113,26 @@ export async function main(options: { registerSignalHandlers?: boolean } = {}): 
     allowHeaders: ["Content-Type", "Authorization", "X-Company-Id"],
   }));
   app.use("*", logger());
+
+  // Static liveness endpoint for container checks.
+  app.get("/health", (c) => c.json({ status: "ok" }));
+
+  // Serve plugin UI bundle assets as same-origin trusted code for host module loading.
+  app.get("/_plugins/:pluginId/ui/*", async (c) => {
+    const pluginId = c.req.param("pluginId");
+    const assetPath = c.req.param("*") ?? "";
+    const resolved = await resolvePluginUiAsset(pluginId, assetPath);
+    if (!resolved.ok) {
+      return c.json({ error: { code: resolved.code, message: resolved.message } }, resolved.status as any);
+    }
+
+    return new Response(Bun.file(resolved.filePath), {
+      headers: {
+        "Content-Type": resolved.contentType,
+        "Cache-Control": "public, max-age=60",
+      },
+    });
+  });
 
   // Mount API routes
   const apiApp = createApiApp(db, config);
@@ -144,17 +192,40 @@ async function startMcpMode() {
   const config = resolveConfig();
   const instancePath = resolveInstancePath(config);
   const dbPath = resolve(instancePath, "paperclip.db");
+  const migrationsAutoApply = parseBooleanEnv(
+    "MIGRATIONS_AUTO_APPLY",
+    getRuntimeEnvValue("MIGRATIONS_AUTO_APPLY", {
+      instanceDir: config.instanceDir,
+    }),
+    true,
+  );
 
   console.error(`[paperclip-smithers] starting MCP server...`);
   console.error(`  instance: ${instancePath}`);
   console.error(`  database: ${dbPath}`);
+  console.error(`  database_mode: ${config.databaseMode}`);
   console.error(`  mode:     ${config.deploymentMode}`);
+  console.error(`  migrations_auto_apply: ${migrationsAutoApply}`);
 
   const db = initDatabase({ path: dbPath });
-  await migrateDatabase(db);
-  initSecrets(instancePath);
+  if (migrationsAutoApply) {
+    await migrateDatabase(db);
+  } else {
+    assertDatabaseSchemaCompatibility(db);
+  }
+  initSecrets(instancePath, {
+    provider: config.secretProvider,
+    externalKeyMaterial: getRuntimeEnvValue("EXTERNAL_SECRET_KEY", {
+      instanceDir: config.instanceDir,
+    }),
+  });
+  const storage = createConfiguredStorageProvider(config, instancePath);
+  initStorage(storage.provider, storage.health);
+  if (storage.health.status !== "ok") {
+    console.error(`[paperclip-smithers] storage warning: ${storage.health.message ?? "degraded"}`);
+  }
 
-  const gateway = createMcpWorkflowGateway();
+  const gateway = createWorkflowGateway();
   attachGatewayLiveEventBridge(gateway);
   const gatewayPort = gatewayPortForConfig(config);
   await gateway.listen({ port: gatewayPort });
@@ -180,26 +251,20 @@ async function startMcpMode() {
   process.stdin.on("end", shutdown);
 }
 
-function createMcpWorkflowGateway(): Gateway {
-  const gateway = new Gateway({
-    auth: {
-      mode: "token",
-      tokens: {
-        [INTERNAL_GATEWAY_TOKEN]: {
-          role: "operator",
-          scopes: ["*"],
-          userId: "paperclip-server",
-        },
-      },
-    },
-  });
-  gateway.register("paperclip.unified", paperclipUnified);
-  return gateway;
-}
-
 if (import.meta.main) {
   main({ registerSignalHandlers: true }).catch((err) => {
     console.error("[paperclip-smithers] fatal:", err);
     process.exit(1);
   });
+}
+
+const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
+const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
+
+function parseBooleanEnv(varName: string, value: string | undefined, defaultValue: boolean): boolean {
+  if (value === undefined) return defaultValue;
+  const normalized = value.trim().toLowerCase();
+  if (TRUE_VALUES.has(normalized)) return true;
+  if (FALSE_VALUES.has(normalized)) return false;
+  throw new Error(`${varName} must be a boolean value`);
 }

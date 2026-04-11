@@ -2,10 +2,11 @@ import { createSmithers } from "smithers-orchestrator";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { z } from "zod";
+import { DEFAULT_INSTANCE_DIR } from "../instance.js";
 
 const smithersDbPath =
   process.env.SMITHERS_DB_PATH ??
-  `${process.env.INSTANCE_DIR ?? ".paperclip"}/smithers.db`;
+  `${process.env.INSTANCE_DIR ?? DEFAULT_INSTANCE_DIR}/smithers.db`;
 mkdirSync(dirname(smithersDbPath), { recursive: true });
 
 // All workflow input/output schemas in one registry
@@ -30,6 +31,7 @@ export const {
       "company.export",
       "company.importPreview",
       "company.importApply",
+      "workspace.realize",
     ]),
     triggerKind: z.enum([
       "timer",
@@ -60,9 +62,12 @@ export const {
     runtimeType: z.string(),
     runtimeConfig: z.record(z.string(), z.unknown()),
     timeoutMs: z.number(),
+    taskSessionKey: z.string().optional(),
+    sessionIdBefore: z.string().nullable().optional(),
+    sessionDisplayIdBefore: z.string().nullable().optional(),
   }),
   heartbeatPreflightCheck: z.object({
-    check: z.enum(["agent_status", "budget", "concurrency"]),
+    check: z.enum(["agent_status", "budget", "wake_policy", "concurrency"]),
     allowed: z.boolean(),
     reason: z.string().nullable(),
     data: z.string(),
@@ -131,6 +136,15 @@ export const {
     lastIssueIdentifier: z.string(),
     summary: z.string().optional(),
   }),
+  wakeupDrain: z.object({
+    scanned: z.number(),
+    claimed: z.number(),
+    launched: z.number(),
+    skipped: z.number(),
+    failed: z.number(),
+    runIds: z.array(z.string()),
+    summary: z.string().optional(),
+  }),
 
   // Budget evaluation outputs
   budgetResult: z.object({
@@ -158,6 +172,10 @@ export const {
     companyId: z.string().nullable(),
     summary: z.string(),
     data: z.string(),
+  }),
+  workspaceRealize: z.object({
+    workspaceId: z.string().nullable(),
+    workspace: z.record(z.string(), z.unknown()).nullable(),
   }),
 }, {
   dbPath: smithersDbPath,

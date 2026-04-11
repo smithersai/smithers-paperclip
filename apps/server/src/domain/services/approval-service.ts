@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, parseJson, nowEpoch } from "./helpers.js";
+import { redactSensitiveFields } from "./redaction.js";
 
 function db() {
   return getSqlite();
@@ -80,7 +81,7 @@ export const approvalService = {
         data.type,
         data.title,
         data.description ?? null,
-        data.payload ? JSON.stringify(data.payload) : "{}",
+        JSON.stringify(redactSensitiveFields(data.payload ?? {})),
         data.requesterId,
         data.requesterType,
         data.linkedIssueId ?? null,

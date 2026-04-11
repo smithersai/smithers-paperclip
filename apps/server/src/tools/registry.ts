@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { defineTool } from "smithers-orchestrator";
 import { z } from "zod";
 import { getSqlite } from "../domain/db/client.js";
+import { issueService } from "../domain/services/issue-service.js";
 
 const issueStatusSchema = z.enum([
   "backlog",
@@ -97,6 +98,55 @@ export const paperclipProductTools = {
       ensureCompanyAccess(scope.companyId, run);
       const issue = updateIssueStatusFromTool(scope.companyId, scope.issueId, args.status, run, ctx);
       return { status: "succeeded", issue };
+    },
+  }),
+
+  "paperclip.checkoutIssue": defineTool({
+    name: "paperclip.checkoutIssue",
+    description: "Atomically checkout the current issue for the running agent and acquire the execution lock.",
+    schema: z.object({
+      companyId: z.string().optional(),
+      issueId: z.string().optional(),
+      runId: z.string().optional(),
+      expectedStatuses: z.array(issueStatusSchema).optional(),
+      staleAfterSeconds: z.number().int().positive().optional(),
+    }),
+    sideEffect: true,
+    idempotent: true,
+    execute(args: any, ctx: ProductToolContext) {
+      const run = resolveProductToolRunContext(ctx);
+      const scope = resolveIssueScope(args.companyId, args.issueId, run);
+      ensureCompanyAccess(scope.companyId, run);
+      const runId = typeof args.runId === "string" && args.runId.trim().length > 0
+        ? args.runId
+        : ctx.runId;
+      if (!runId) {
+        throw new Error("runId is required outside an active heartbeat run");
+      }
+      if (!run.agentId) {
+        throw new Error("Agent context is required to checkout an issue");
+      }
+
+      const result = issueService.checkout(scope.companyId, scope.issueId, run.agentId, runId, {
+        expectedStatuses: Array.isArray(args.expectedStatuses) ? args.expectedStatuses : undefined,
+        staleAfterSeconds:
+          typeof args.staleAfterSeconds === "number" && Number.isFinite(args.staleAfterSeconds)
+            ? args.staleAfterSeconds
+            : undefined,
+        executionAgentKey: run.agentId,
+      }) as Record<string, any>;
+      if (!result.success) {
+        throw new Error(result.reason ?? "Issue checkout failed");
+      }
+      return {
+        status: "succeeded",
+        checkout: {
+          issueId: scope.issueId,
+          runId,
+          idempotent: result.idempotent === true,
+        },
+        issue: getIssueById(scope.companyId, scope.issueId),
+      };
     },
   }),
 

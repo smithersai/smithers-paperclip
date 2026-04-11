@@ -8,6 +8,9 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, toCamelArray, nowEpoch, buildSetClause } from "./helpers.js";
+import { runIdempotent } from "./idempotency.js";
+import { budgetIncidentDedupeKey } from "./invariants.js";
+import { redactSensitiveFields } from "./redaction.js";
 
 type PolicyRow = Record<string, any> & {
   id: string;
@@ -55,6 +58,8 @@ type WarningResult = {
   threshold: number;
   warningPct: number;
 };
+
+type ResolveAction = "keep_paused" | "raise_and_resume" | "raise_budget_and_resume";
 
 function db() {
   return getSqlite();
@@ -118,6 +123,35 @@ function getCurrentSpendForScope(
   return Number(row?.total ?? 0);
 }
 
+function reconcileCurrentMonthSpend(companyId: string, now: number) {
+  const start = monthStart();
+
+  const companySpend = db()
+    .prepare(
+      "SELECT COALESCE(SUM(cost_cents), 0) AS total FROM cost_events WHERE company_id = ? AND occurred_at >= ?",
+    )
+    .get(companyId, start) as { total: number };
+
+  db()
+    .prepare("UPDATE companies SET current_month_spend = ?, updated_at = ? WHERE id = ?")
+    .run(Number(companySpend?.total ?? 0), now, companyId);
+
+  db()
+    .prepare(
+      `UPDATE agents
+       SET current_month_spend = COALESCE((
+         SELECT SUM(cost_cents)
+         FROM cost_events ce
+         WHERE ce.company_id = agents.company_id
+           AND ce.agent_id = agents.id
+           AND ce.occurred_at >= ?
+       ), 0),
+       updated_at = ?
+       WHERE company_id = ?`,
+    )
+    .run(start, now, companyId);
+}
+
 function eventAppliesToPolicy(event: CostEventRow | null, policy: PolicyRow): boolean {
   if (!event) return false;
   if (policy.scope === "company") return event.company_id === policy.company_id;
@@ -126,12 +160,86 @@ function eventAppliesToPolicy(event: CostEventRow | null, policy: PolicyRow): bo
   return false;
 }
 
-function activeIncidentForPolicy(companyId: string, policyId: string): { id: string } | undefined {
+function activeIncidentForPolicy(
+  companyId: string,
+  policyId: string,
+): { id: string; linked_approval_id: string | null } | undefined {
   return db()
     .prepare(
-      "SELECT id FROM budget_incidents WHERE budget_policy_id = ? AND status = 'active' AND company_id = ?",
+      "SELECT id, linked_approval_id FROM budget_incidents WHERE budget_policy_id = ? AND status = 'active' AND company_id = ?",
     )
-    .get(policyId, companyId) as { id: string } | undefined;
+    .get(policyId, companyId) as { id: string; linked_approval_id: string | null } | undefined;
+}
+
+function createBudgetOverrideApproval(params: {
+  companyId: string;
+  policy: PolicyRow;
+  incidentId: string;
+  observed: number;
+  threshold: number;
+  scopeId: string;
+  now: number;
+}) {
+  const id = randomUUID();
+  const payload = redactSensitiveFields({
+    incidentId: params.incidentId,
+    policyId: params.policy.id,
+    scopeType: params.policy.scope,
+    scopeId: params.scopeId,
+    scopeName:
+      params.policy.scope === "company"
+        ? "Company"
+        : params.policy.scope === "agent"
+          ? "Agent"
+          : "Project",
+    metric: "billed_cents",
+    windowKind: params.policy.window,
+    observedAmount: params.observed,
+    budgetAmount: params.threshold,
+    guidance: "Raise budget and resume paused scope when approved.",
+  });
+
+  db()
+    .prepare(
+      `INSERT INTO approvals (id, company_id, type, title, description, payload, requester_id, requester_type,
+       status, linked_issue_id, created_at, updated_at)
+       VALUES (?, ?, 'budget_override_required', ?, ?, ?, 'budget-service', 'system', 'pending', NULL, ?, ?)`,
+    )
+    .run(
+      id,
+      params.companyId,
+      `Budget override required (${params.policy.scope})`,
+      `Budget hard stop reached for ${params.policy.scope} scope.`,
+      JSON.stringify(payload),
+      params.now,
+      params.now,
+    );
+
+  return id;
+}
+
+function ensureIncidentApproval(params: {
+  companyId: string;
+  policy: PolicyRow;
+  incidentId: string;
+  observed: number;
+  threshold: number;
+  scopeId: string;
+  now: number;
+}) {
+  const row = db()
+    .prepare("SELECT linked_approval_id FROM budget_incidents WHERE id = ? AND company_id = ?")
+    .get(params.incidentId, params.companyId) as { linked_approval_id: string | null } | undefined;
+
+  if (row?.linked_approval_id) {
+    return row.linked_approval_id;
+  }
+
+  const approvalId = createBudgetOverrideApproval(params);
+  db()
+    .prepare("UPDATE budget_incidents SET linked_approval_id = ?, updated_at = ? WHERE id = ? AND company_id = ?")
+    .run(approvalId, params.now, params.incidentId, params.companyId);
+  return approvalId;
 }
 
 function createIncident(companyId: string, policy: PolicyRow, observed: number, now: number): string {
@@ -297,6 +405,11 @@ function resumeScope(companyId: string, scope: string, scopeId: string, incident
 }
 
 export const budgetService = {
+  /** Reconcile company/agent month spend counters to the current UTC month window. */
+  ensureCurrentMonthSpendWindow(companyId: string) {
+    reconcileCurrentMonthSpend(companyId, nowEpoch());
+  },
+
   /** List budget policies for a company. */
   list(companyId: string) {
     const rows = db()
@@ -395,6 +508,9 @@ export const budgetService = {
 
   /** Evaluate active budget policies for a company. */
   evaluate(companyId: string, options: EvaluationOptions = {}) {
+    const now = nowEpoch();
+    reconcileCurrentMonthSpend(companyId, now);
+
     const policies = db()
       .prepare("SELECT * FROM budget_policies WHERE company_id = ? AND active = 1")
       .all(companyId) as PolicyRow[];
@@ -407,7 +523,6 @@ export const budgetService = {
 
     const incidents: IncidentResult[] = [];
     const warnings: WarningResult[] = [];
-    const now = nowEpoch();
 
     for (const policy of policies) {
       const amount = Number(policy.amount ?? 0);
@@ -433,11 +548,24 @@ export const budgetService = {
 
       if (!isHardStop(policy) || currentSpend < amount) continue;
 
-      const existingIncident = activeIncidentForPolicy(companyId, policy.id);
-      const incidentId = existingIncident?.id ?? createIncident(companyId, policy, currentSpend, now);
-      if (existingIncident) {
-        updateObservedAmount(existingIncident.id, currentSpend, now);
+      const incidentResult = runIdempotent({
+        key: budgetIncidentDedupeKey(companyId, policy.id, start),
+        findExisting: () => activeIncidentForPolicy(companyId, policy.id) ?? null,
+        create: () => ({ id: createIncident(companyId, policy, currentSpend, now), linked_approval_id: null }),
+      });
+      const incidentId = incidentResult.value.id;
+      if (!incidentResult.created) {
+        updateObservedAmount(incidentId, currentSpend, now);
       }
+      ensureIncidentApproval({
+        companyId,
+        policy,
+        incidentId,
+        observed: currentSpend,
+        threshold: amount,
+        scopeId,
+        now,
+      });
 
       const enforcement = pauseScope(companyId, policy, now);
       incidents.push({
@@ -448,7 +576,7 @@ export const budgetService = {
         currentSpend,
         threshold: amount,
         hardStop: true,
-        created: !existingIncident,
+        created: incidentResult.created,
         paused: enforcement.paused,
         cancelledRuns: enforcement.cancelledRuns,
       });
@@ -467,6 +595,8 @@ export const budgetService = {
 
   /** Build a budget overview for a company. */
   overview(companyId: string) {
+    reconcileCurrentMonthSpend(companyId, nowEpoch());
+
     const company = db()
       .prepare("SELECT current_month_spend, monthly_budget FROM companies WHERE id = ?")
       .get(companyId) as { current_month_spend: number; monthly_budget: number | null } | undefined;
@@ -542,7 +672,7 @@ export const budgetService = {
   resolveIncident(
     companyId: string,
     id: string,
-    action: "keep_paused" | "raise_and_resume",
+    action: ResolveAction,
     options: { amount?: number } = {},
   ) {
     const now = nowEpoch();
@@ -556,11 +686,12 @@ export const budgetService = {
       .get(id, companyId) as Record<string, any> | undefined;
     if (!row) return null;
 
+    const normalizedAction = action === "raise_budget_and_resume" ? "raise_and_resume" : action;
     const scope = row.scope as string;
     const scopeId = scope === "company" ? companyId : String(row.scope_id);
-    const status = action === "keep_paused" ? "resolved_paused" : "resolved_resumed";
+    const status = normalizedAction === "keep_paused" ? "resolved_paused" : "resolved_resumed";
 
-    if (action === "raise_and_resume") {
+    if (normalizedAction === "raise_and_resume") {
       const currentPolicyAmount = Number(row.policy_amount ?? row.threshold ?? 0);
       const observedAmount = Number(row.observed_amount ?? 0);
       const nextAmount = options.amount ?? Math.max(currentPolicyAmount + 1, observedAmount + 1);
@@ -575,8 +706,26 @@ export const budgetService = {
       )
       .run(status, now, now, id, companyId);
 
-    if (action === "raise_and_resume") {
+    if (normalizedAction === "raise_and_resume") {
       resumeScope(companyId, scope, scopeId, id, now);
+    }
+
+    const linkedApprovalId = String(row.linked_approval_id ?? "");
+    if (linkedApprovalId) {
+      db()
+        .prepare(
+          "UPDATE approvals SET status = ?, decision_note = COALESCE(decision_note, ?), decision_at = COALESCE(decision_at, ?), updated_at = ? WHERE id = ? AND company_id = ? AND status IN ('pending', 'revision_requested')",
+        )
+        .run(
+          normalizedAction === "raise_and_resume" ? "approved" : "rejected",
+          normalizedAction === "raise_and_resume"
+            ? "Budget incident resolved by raising budget."
+            : "Budget incident kept paused.",
+          now,
+          now,
+          linkedApprovalId,
+          companyId,
+        );
     }
 
     const updated = db()
@@ -591,6 +740,8 @@ export const budgetService = {
     agentId: string,
     projectId?: string | null,
   ): { allowed: boolean; reason?: string; incidentId?: string } {
+    reconcileCurrentMonthSpend(companyId, nowEpoch());
+
     const companyIncident = db()
       .prepare(
         `SELECT bi.id FROM budget_incidents bi

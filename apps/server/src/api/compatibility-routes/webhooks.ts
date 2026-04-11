@@ -48,9 +48,9 @@ export function webhookRoutes() {
     // Validate signing if configured
     const signingMode = trigger.signing_mode ?? "none";
     if (signingMode && signingMode !== "none") {
-      const isValid = validateWebhookSignature(c, signingMode, trigger.signing_secret ?? trigger.secret_id, rawBody);
-      if (!isValid) {
-        return httpError(c, 403, "INVALID_SIGNATURE", "Webhook signature validation failed");
+      const validation = validateWebhookSignature(c, signingMode, trigger.signing_secret ?? trigger.secret_id, rawBody);
+      if (!validation.valid) {
+        return httpError(c, 403, "INVALID_SIGNATURE", validation.reason);
       }
     }
 
@@ -59,7 +59,7 @@ export function webhookRoutes() {
     try {
       const contentType = c.req.header("Content-Type") ?? "";
       if (contentType.includes("application/json")) {
-        payload = rawBody ? JSON.parse(rawBody) : {};
+        payload = parseWebhookPayload(rawBody);
       } else if (rawBody) {
         payload = { body: rawBody };
       }
@@ -88,19 +88,27 @@ export function webhookRoutes() {
   return app;
 }
 
+type SignatureValidation = {
+  valid: boolean;
+  reason: string;
+};
+
 /** Validate webhook signature based on signing mode. */
 function validateWebhookSignature(
   c: any,
   mode: string,
   secret: string | null,
   rawBody: string
-): boolean {
-  if (!secret) return false;
+): SignatureValidation {
+  if (!secret) return { valid: false, reason: "Webhook secret is not configured" };
 
   if (mode === "bearer") {
     const authHeader = c.req.header("Authorization") ?? "";
     const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    return safeCompare(token, secret);
+    if (!token) return { valid: false, reason: "Missing bearer token" };
+    return safeCompare(token, secret)
+      ? { valid: true, reason: "" }
+      : { valid: false, reason: "Bearer token signature mismatch" };
   }
 
   if (mode === "hmac_sha256") {
@@ -109,21 +117,65 @@ function validateWebhookSignature(
       c.req.header("X-Smithers-Signature-256") ??
       c.req.header("X-Hub-Signature-256") ??
       "";
-    return validateHmac(signature, secret, rawBody);
+    if (!signature) return { valid: false, reason: "Missing HMAC signature header" };
+    return validateHmac(signature, secret, rawBody)
+      ? { valid: true, reason: "" }
+      : { valid: false, reason: "HMAC SHA-256 signature mismatch" };
   }
 
   if (mode === "github_hmac") {
     const signature = c.req.header("X-Hub-Signature-256") ?? "";
-    return validateHmac(signature, secret, rawBody);
+    if (!signature) return { valid: false, reason: "Missing GitHub signature header" };
+    return validateHmac(signature, secret, rawBody)
+      ? { valid: true, reason: "" }
+      : { valid: false, reason: "GitHub HMAC signature mismatch" };
   }
 
-  return false;
+  return { valid: false, reason: `Unsupported webhook signing mode: ${mode}` };
 }
 
 function validateHmac(signature: string, secret: string, rawBody: string): boolean {
-  const expectedHex = createHmac("sha256", secret).update(rawBody).digest("hex");
+  const candidates = hmacBodyCandidates(rawBody);
   const normalized = signature.startsWith("sha256=") ? signature.slice("sha256=".length) : signature;
-  return safeCompare(normalized, expectedHex);
+  for (const candidate of candidates) {
+    const expectedHex = createHmac("sha256", secret).update(candidate).digest("hex");
+    if (safeCompare(normalized, expectedHex)) return true;
+  }
+  return false;
+}
+
+function hmacBodyCandidates(rawBody: string): string[] {
+  const candidates = [rawBody];
+  if (!rawBody) return candidates;
+  try {
+    const parsed = JSON.parse(rawBody);
+    if (typeof parsed === "string") {
+      candidates.push(parsed);
+    }
+  } catch {
+    // rawBody is not JSON and does not need additional candidates.
+  }
+  return candidates;
+}
+
+function parseWebhookPayload(rawBody: string): Record<string, any> {
+  if (!rawBody) return {};
+  const parsed = JSON.parse(rawBody);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed as Record<string, any>;
+  }
+  if (typeof parsed === "string") {
+    try {
+      const nested = JSON.parse(parsed);
+      if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+        return nested as Record<string, any>;
+      }
+    } catch {
+      // Keep parsed string fallback below.
+    }
+    return { body: parsed };
+  }
+  return { body: parsed };
 }
 
 function safeCompare(actual: string, expected: string): boolean {

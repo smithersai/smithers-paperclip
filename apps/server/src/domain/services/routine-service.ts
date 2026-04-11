@@ -5,11 +5,12 @@
  * concurrency/catch-up policies, and routine run history.
  */
 
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { SmithersWorkflow } from "smithers-orchestrator";
 import { resolveConfig } from "../../config.js";
 import { getSqlite } from "../db/client.js";
 import { toCamel, parseJson, nowEpoch, buildSetClause } from "./helpers.js";
+import { stripSensitiveFields } from "./redaction.js";
 
 function db() {
   return getSqlite();
@@ -76,9 +77,7 @@ function hydrateRun(row: Record<string, any>): Record<string, any> {
 
 function redactTriggerSecret(trigger: Record<string, any>): Record<string, any> {
   // Trigger service responses used to include signingSecret, which can leak webhook verification secrets.
-  const out = { ...trigger };
-  delete out.signingSecret;
-  return out;
+  return stripSensitiveFields(trigger, ["signingSecret", "signing_secret"]);
 }
 
 function tableColumns(table: string): Set<string> {
@@ -97,6 +96,7 @@ function ensureRoutineSchedulingSchema() {
   if (schemaEnsured.has(database)) return;
 
   const triggerColumns = tableColumns("routine_triggers");
+  addColumnIfMissing("routine_triggers", triggerColumns, "label", "TEXT");
   addColumnIfMissing("routine_triggers", triggerColumns, "type", "TEXT");
   addColumnIfMissing("routine_triggers", triggerColumns, "kind", "TEXT");
   addColumnIfMissing("routine_triggers", triggerColumns, "cron_expression", "TEXT");
@@ -135,6 +135,10 @@ function ensureRoutineSchedulingSchema() {
 
 function triggerKind(trigger: Record<string, any>): string {
   return trigger.type ?? trigger.kind;
+}
+
+function triggerWebhookPublicId(trigger: Record<string, any>): string | null {
+  return trigger.public_id ?? trigger.public_trigger_id ?? null;
 }
 
 function scheduleCronId(triggerId: string): string {
@@ -592,42 +596,65 @@ export const routineService = {
     companyId: string,
     routineId: string,
     data: {
-      type: string;
+      type?: string;
+      kind?: string;
+      label?: string;
+      enabled?: boolean;
       cronExpression?: string;
       timezone?: string;
       publicTriggerId?: string;
+      publicId?: string;
       signingMode?: string;
       signingSecret?: string;
+      replayWindowSec?: number;
+      secretId?: string;
+      lastRotatedAt?: number;
     },
   ) {
     ensureRoutineSchedulingSchema();
+    const type = data.type ?? data.kind;
+    if (!type) {
+      throw new Error("Trigger type is required");
+    }
+
     const id = randomUUID();
     const now = nowEpoch();
     const publicTriggerId =
-      data.publicTriggerId ?? (data.type === "webhook" ? randomUUID() : null);
+      data.publicTriggerId ?? data.publicId ?? (type === "webhook" ? randomUUID() : null);
+    const signingMode = data.signingMode ?? "none";
     const nextRunAt =
-      data.type === "schedule" ? computeNextRunAt(data.cronExpression, data.timezone ?? "UTC", now) : null;
+      type === "schedule" ? computeNextRunAt(data.cronExpression, data.timezone ?? "UTC", now) : null;
+    const signingSecret =
+      data.signingSecret ??
+      (type === "webhook" && signingMode !== "none" ? randomBytes(24).toString("hex") : null);
+    const lastRotatedAt = signingSecret ? data.lastRotatedAt ?? now : null;
 
     db()
       .prepare(
         `INSERT INTO routine_triggers (
-          id, routine_id, company_id, type, kind, enabled, cron_expression, timezone, next_run_at,
-          public_trigger_id, public_id, signing_mode, signing_secret, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, routine_id, company_id, type, kind, label, enabled, cron_expression, timezone, next_run_at,
+          public_trigger_id, public_id, signing_mode, signing_secret, secret_id, replay_window_sec, last_rotated_at,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         routineId,
         companyId,
-        data.type,
-        data.type,
+        type,
+        type,
+        data.label ?? null,
+        data.enabled ?? true ? 1 : 0,
         data.cronExpression ?? null,
         data.timezone ?? "UTC",
         nextRunAt,
         publicTriggerId,
         publicTriggerId,
-        data.signingMode ?? "none",
-        data.signingSecret ?? null,
+        signingMode,
+        signingSecret,
+        data.secretId ?? null,
+        data.replayWindowSec ?? null,
+        lastRotatedAt,
         now,
         now,
       );
@@ -641,6 +668,8 @@ export const routineService = {
     ensureRoutineSchedulingSchema();
     if ("type" in data && !("kind" in data)) data.kind = data.type;
     if ("kind" in data && !("type" in data)) data.type = data.kind;
+    if ("publicTriggerId" in data && !("publicId" in data)) data.publicId = data.publicTriggerId;
+    if ("publicId" in data && !("publicTriggerId" in data)) data.publicTriggerId = data.publicId;
 
     const existing = db()
       .prepare("SELECT * FROM routine_triggers WHERE id = ? AND routine_id = ? AND company_id = ?")
@@ -650,11 +679,22 @@ export const routineService = {
     const nextType = data.type ?? existing.type ?? existing.kind;
     const nextCron = data.cronExpression ?? existing.cron_expression;
     const nextTimezone = data.timezone ?? existing.timezone ?? "UTC";
-    if (nextType === "schedule" && ("cronExpression" in data || "timezone" in data || "type" in data || "kind" in data)) {
-      data.nextRunAt = computeNextRunAt(nextCron, nextTimezone, nowEpoch());
+    const nextEnabled = data.enabled ?? existing.enabled ?? 1;
+    if (
+      nextType === "schedule" &&
+      ("cronExpression" in data || "timezone" in data || "type" in data || "kind" in data || "enabled" in data)
+    ) {
+      data.nextRunAt = nextEnabled ? computeNextRunAt(nextCron, nextTimezone, nowEpoch()) : null;
+    }
+    if (nextType !== "schedule" && ("type" in data || "kind" in data)) {
+      data.nextRunAt = null;
+    }
+    if ("signingSecret" in data && !("lastRotatedAt" in data)) {
+      data.lastRotatedAt = data.signingSecret ? nowEpoch() : null;
     }
 
     const { clause, params } = buildSetClause(data, [
+      "label",
       "type",
       "kind",
       "enabled",
@@ -665,6 +705,9 @@ export const routineService = {
       "publicId",
       "signingMode",
       "signingSecret",
+      "secretId",
+      "replayWindowSec",
+      "lastRotatedAt",
     ]);
     if (!clause) {
       const row = db()
@@ -692,6 +735,42 @@ export const routineService = {
     db()
       .prepare("DELETE FROM routine_triggers WHERE id = ? AND routine_id = ? AND company_id = ?")
       .run(triggerId, routineId, companyId);
+  },
+
+  /** Rotate webhook signing secret for a trigger. */
+  rotateTriggerSecret(companyId: string, triggerId: string, signingSecret?: string) {
+    ensureRoutineSchedulingSchema();
+    const trigger = db()
+      .prepare("SELECT * FROM routine_triggers WHERE id = ? AND company_id = ?")
+      .get(triggerId, companyId) as Record<string, any> | undefined;
+    if (!trigger) return null;
+    if (triggerKind(trigger) !== "webhook") {
+      throw new Error("Secret rotation is only supported for webhook triggers");
+    }
+
+    const nextSecret = signingSecret ?? randomBytes(24).toString("hex");
+    const nextMode = trigger.signing_mode && trigger.signing_mode !== "none"
+      ? trigger.signing_mode
+      : "bearer";
+    const now = nowEpoch();
+    db()
+      .prepare(
+        `UPDATE routine_triggers
+         SET signing_secret = ?, signing_mode = ?, last_rotated_at = ?, updated_at = ?
+         WHERE id = ? AND company_id = ?`,
+      )
+      .run(nextSecret, nextMode, now, now, triggerId, companyId);
+
+    const updated = db()
+      .prepare("SELECT * FROM routine_triggers WHERE id = ? AND company_id = ?")
+      .get(triggerId, companyId) as Record<string, any> | undefined;
+    if (!updated) return null;
+
+    return {
+      trigger: redactTriggerSecret(toCamel(updated)),
+      signingSecret: nextSecret,
+      webhookPublicId: triggerWebhookPublicId(updated) ?? triggerId,
+    };
   },
 
   /** Fetch a routine run by id. */
@@ -1075,7 +1154,7 @@ export const routineService = {
             .prepare("UPDATE routine_triggers SET next_run_at = ?, updated_at = ? WHERE id = ?")
             .run(nextRunAt, now, trigger.id);
         }
-        gateway.register(`routine.${trigger.id}`, workflow, { schedule: trigger.cron_expression });
+        gateway.register(scheduleCronId(trigger.id), workflow, { schedule: trigger.cron_expression });
       } catch (error) {
         warnGatewaySync(error);
       }
@@ -1114,7 +1193,7 @@ async syncGatewayCronForTrigger(triggerId: string) {
 
     try {
       await gatewayRpc("cron.add", {
-        workflow: "paperclip.unified",
+        workflow: "routine.scheduler-tick",
         pattern: trigger.cron_expression,
         cronId,
         enabled: true,

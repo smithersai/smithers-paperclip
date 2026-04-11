@@ -9,6 +9,12 @@ import { Hono } from "hono";
 import type { AppDatabase } from "../domain/db/client.js";
 import type { ServerConfig } from "../config.js";
 import { authMiddleware, requireAuth, requireBoard } from "./middleware/auth.js";
+import {
+  agentMutationScopeGuard,
+  privateHostnameGuard,
+  trustedOriginBoardMutationGuard,
+} from "./middleware/request-guards.js";
+import { rateLimitSensitiveRoutes } from "./middleware/rate-limit.js";
 import { requestLogger } from "./middleware/request-logger.js";
 import type { AppEnv } from "./types.js";
 
@@ -43,16 +49,22 @@ import { skillRoutes } from "./compatibility-routes/skills.js";
 import { feedbackRoutes } from "./compatibility-routes/feedback.js";
 import { executionWorkspaceRoutes } from "./compatibility-routes/execution-workspaces.js";
 import { wsEventsRoutes } from "./compatibility-routes/ws-events.js";
-import { uiMissingRoutes } from "./compatibility-routes/ui-missing.js";
+import { paperclipParityRoutes } from "./compatibility-routes/paperclip-parity.js";
 import { metricsRoutes } from "./compatibility-routes/metrics.js";
 
 export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
   app.use("*", requestLogger());
+  app.use("*", rateLimitSensitiveRoutes(config));
+
+  // Authenticated/private deployments only accept private hostnames.
+  app.use("*", privateHostnameGuard(config));
 
   // ── Auth middleware (runs on all routes) ──────────────────────────
   app.use("*", authMiddleware(config));
+  app.use("*", trustedOriginBoardMutationGuard(config));
+  app.use("*", agentMutationScopeGuard());
 
   // Unhandled async errors used to bubble default responses with internal messages.
   app.onError((error, c) => {
@@ -72,6 +84,7 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
 
   // ── Public routes ─────────────────────────────────────────────────
   app.route("/health", healthRoutes(config));
+  app.route("/status", healthRoutes(config));
   app.route("/metrics", metricsRoutes());
 
   // ── Authenticated routes ──────────────────────────────────────────
@@ -81,13 +94,20 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   // Instance settings
   app.route("/instance", settingsRoutes());
 
-  // Specific top-level agent workflow routes must be registered before the
-  // broad UI compatibility bundle, which also owns /agents/:id/* fallbacks.
+  // Specific top-level agent workflow routes must be registered before parity
+  // aliases that also own /agents/:id/* routes.
   app.route("/", agentTopLevelRoutes(config));
 
-  // UI compatibility routes that need to be registered before older
-  // parameterized route groups such as /companies/:id and /plugins/:id.
-  app.route("/", uiMissingRoutes());
+  // Auth/access compatibility routes are mounted early so dedicated handlers
+  // win over generic aliases.
+  app.route("/", accessRoutes());
+
+  // Workspace routes are mounted before parity aliases so concrete runtime
+  // lifecycle and close-readiness handlers are always selected.
+  app.route("/", executionWorkspaceRoutes());
+
+  // Paperclip parity aliases that are still top-level.
+  app.route("/", paperclipParityRoutes());
 
   // Company CRUD (top-level)
   app.route("/companies", companyRoutes());
@@ -99,7 +119,7 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   app.route("/companies/:companyId/issues", issueRoutes());
   app.route("/companies/:companyId/issues/:issueId/comments", commentRoutes());
   app.route("/companies/:companyId/issues/:issueId/documents", documentRoutes());
-  app.route("/companies/:companyId/issues/:issueId/attachments", attachmentRoutes());
+  app.route("/companies/:companyId/issues/:issueId/attachments", attachmentRoutes(config));
   app.route("/companies/:companyId/approvals", approvalRoutes());
   app.route("/companies/:companyId/routines", routineRoutes());
   app.route("/companies/:companyId/costs", costRoutes());
@@ -116,9 +136,7 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   app.route("/", workProductRoutes());
   app.route("/", webhookRoutes());
   app.route("/", feedbackRoutes());
-  app.route("/", executionWorkspaceRoutes());
   app.route("/", skillRoutes());
-  app.route("/", accessRoutes());
   app.route("/", inboxActionRoutes());
   app.route("/", labelTopLevelRoutes());
 

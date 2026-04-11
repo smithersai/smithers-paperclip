@@ -128,6 +128,15 @@ export const companyService = {
 
   /** Update company branding fields. */
   updateBranding(id: string, data: { brandColor?: string; logoAssetId?: string }) {
+    if (data.logoAssetId) {
+      const asset = db()
+        .prepare("SELECT company_id FROM assets WHERE id = ?")
+        .get(data.logoAssetId) as { company_id: string } | undefined;
+      if (!asset || asset.company_id !== id) {
+        throw new Error("Logo asset must belong to the same company");
+      }
+    }
+
     const { clause, params } = buildSetClause(data, ["brandColor", "logoAssetId"]);
     if (!clause) return this.getById(id);
     const now = nowEpoch();

@@ -58,6 +58,8 @@ export async function main() {
     const { apiPort } = await reservePortPair();
     const config: ServerConfig = {
       deploymentMode: "local_trusted",
+      exposure: "private",
+      databaseMode: "sqlite-compat",
       port: apiPort,
       host: "127.0.0.1",
       instanceDir: workspace,

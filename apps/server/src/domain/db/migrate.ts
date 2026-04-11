@@ -6,12 +6,746 @@
 
 import type { Database } from "bun:sqlite";
 
+const REQUIRED_BASE_TABLES = [
+  "instance_settings",
+  "companies",
+  "users",
+  "agents",
+  "issues",
+  "comments",
+  "company_secrets",
+  "secret_versions",
+  "heartbeat_runs",
+  "activity_events",
+] as const;
+
 /** Push all tables to the database. Idempotent — safe to call on startup. */
 export async function migrateDatabase(db: Database) {
   const tables = getCreateTableStatements();
   for (const stmt of tables) {
     db.exec(stmt);
   }
+  ensureAuthAccessSchema(db);
+  ensureHeartbeatProjectionSchema(db);
+  ensureWorkspaceSchema(db);
+  ensureFeedbackSchema(db);
+  ensureInboxSchema(db);
+  ensurePaperclipCompatibilitySchema(db);
+}
+
+export function databaseSchemaCompatibility(db: Database) {
+  const rows = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+    .all() as { name: string }[];
+  const present = new Set(rows.map((row) => row.name));
+  const missing = REQUIRED_BASE_TABLES.filter((table) => !present.has(table));
+  return {
+    compatible: missing.length === 0,
+    missingTables: missing,
+  };
+}
+
+export function assertDatabaseSchemaCompatibility(db: Database) {
+  const result = databaseSchemaCompatibility(db);
+  if (!result.compatible) {
+    throw new Error(
+      `Database schema is missing required tables: ${result.missingTables.join(", ")}. Run with MIGRATIONS_AUTO_APPLY=true or apply migrations before startup.`,
+    );
+  }
+}
+
+function columns(db: Database, table: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  return new Set(rows.map((row) => row.name));
+}
+
+function addColumnIfMissing(db: Database, table: string, column: string, definition: string) {
+  const tableColumns = columns(db, table);
+  if (tableColumns.has(column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+function ensureAuthAccessSchema(db: Database) {
+  addColumnIfMissing(db, "agent_api_keys", "scopes", "TEXT");
+
+  addColumnIfMissing(db, "company_memberships", "principal_type", "TEXT");
+  addColumnIfMissing(db, "company_memberships", "principal_id", "TEXT");
+  addColumnIfMissing(db, "company_memberships", "status", "TEXT DEFAULT 'active'");
+  addColumnIfMissing(db, "company_memberships", "membership_role", "TEXT");
+  addColumnIfMissing(db, "company_memberships", "updated_at", "INTEGER");
+
+  addColumnIfMissing(db, "permission_grants", "granted_by_user_id", "TEXT");
+  addColumnIfMissing(db, "permission_grants", "updated_at", "INTEGER");
+
+  addColumnIfMissing(db, "join_requests", "invite_id", "TEXT");
+  addColumnIfMissing(db, "join_requests", "request_type", "TEXT");
+  addColumnIfMissing(db, "join_requests", "request_ip", "TEXT");
+  addColumnIfMissing(db, "join_requests", "request_email_snapshot", "TEXT");
+  addColumnIfMissing(db, "join_requests", "adapter_type", "TEXT");
+  addColumnIfMissing(db, "join_requests", "capabilities", "TEXT");
+  addColumnIfMissing(db, "join_requests", "agent_defaults_payload", "TEXT");
+  addColumnIfMissing(db, "join_requests", "claim_secret_consumed_at", "INTEGER");
+  addColumnIfMissing(db, "join_requests", "created_agent_id", "TEXT");
+  addColumnIfMissing(db, "join_requests", "approved_by_user_id", "TEXT");
+  addColumnIfMissing(db, "join_requests", "approved_at", "INTEGER");
+  addColumnIfMissing(db, "join_requests", "rejected_by_user_id", "TEXT");
+  addColumnIfMissing(db, "join_requests", "rejected_at", "INTEGER");
+  addColumnIfMissing(db, "join_requests", "updated_at", "INTEGER");
+
+  addColumnIfMissing(db, "cli_auth_challenges", "command", "TEXT");
+  addColumnIfMissing(db, "cli_auth_challenges", "client_name", "TEXT");
+  addColumnIfMissing(db, "cli_auth_challenges", "requested_access", "TEXT DEFAULT 'board'");
+  addColumnIfMissing(db, "cli_auth_challenges", "requested_company_id", "TEXT");
+  addColumnIfMissing(db, "cli_auth_challenges", "approved_at", "INTEGER");
+  addColumnIfMissing(db, "cli_auth_challenges", "cancelled_at", "INTEGER");
+  addColumnIfMissing(db, "cli_auth_challenges", "updated_at", "INTEGER");
+
+  // Plugin jobs schema drift.
+  addColumnIfMissing(db, "plugin_jobs", "next_run_at", "INTEGER");
+
+  // Wakeup queue schema drift between early and later phases.
+  addColumnIfMissing(db, "wakeup_requests", "coalesced_count", "INTEGER DEFAULT 0");
+  addColumnIfMissing(db, "wakeup_requests", "requested_at", "INTEGER");
+  addColumnIfMissing(db, "wakeup_requests", "claimed_at", "INTEGER");
+  addColumnIfMissing(db, "wakeup_requests", "finished_at", "INTEGER");
+  addColumnIfMissing(db, "wakeup_requests", "run_id", "TEXT");
+  addColumnIfMissing(db, "wakeup_requests", "error", "TEXT");
+
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS board_claim_challenges (
+      id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      code_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'available',
+      claimed_by_user_id TEXT REFERENCES users(id),
+      created_at INTEGER DEFAULT (unixepoch()),
+      expires_at INTEGER NOT NULL,
+      claimed_at INTEGER
+    )`,
+  );
+
+  // Backfill principal/auth metadata from legacy columns.
+  db.exec(
+    "UPDATE company_memberships SET principal_type = COALESCE(principal_type, 'user'), principal_id = COALESCE(principal_id, user_id), status = COALESCE(status, 'active'), membership_role = COALESCE(membership_role, role), updated_at = COALESCE(updated_at, created_at, unixepoch())",
+  );
+  db.exec(
+    "UPDATE permission_grants SET updated_at = COALESCE(updated_at, created_at, unixepoch())",
+  );
+  db.exec(
+    "UPDATE join_requests SET request_type = COALESCE(request_type, CASE WHEN user_id IS NULL THEN 'agent' ELSE 'human' END), request_ip = COALESCE(request_ip, 'unknown'), updated_at = COALESCE(updated_at, created_at, unixepoch())",
+  );
+  db.exec(
+    "UPDATE cli_auth_challenges SET updated_at = COALESCE(updated_at, created_at, unixepoch())",
+  );
+  db.exec(
+    "UPDATE wakeup_requests SET requested_at = COALESCE(requested_at, created_at, unixepoch()), claimed_at = COALESCE(claimed_at, CASE WHEN status = 'claimed' THEN updated_at ELSE NULL END), run_id = COALESCE(run_id, claimed_by_run_id), coalesced_count = COALESCE(coalesced_count, 0)",
+  );
+
+  db.exec("CREATE INDEX IF NOT EXISTS idx_company_memberships_principal ON company_memberships(principal_type, principal_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_permission_grants_principal ON permission_grants(company_id, principal_type, principal_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_join_requests_status ON join_requests(company_id, status)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_board_claim_token ON board_claim_challenges(token_hash)");
+}
+
+function ensureHeartbeatProjectionSchema(db: Database) {
+  // Heartbeat projections evolved after the initial compatibility schema.
+  addColumnIfMissing(db, "heartbeat_runs", "invocation_source", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "exit_code", "INTEGER");
+  addColumnIfMissing(db, "heartbeat_runs", "signal", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "usage_json", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "result_json", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "session_id_before", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "session_id_after", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "log_store", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "log_ref", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "log_bytes", "INTEGER");
+  addColumnIfMissing(db, "heartbeat_runs", "log_sha256", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "log_compressed", "INTEGER DEFAULT 0");
+  addColumnIfMissing(db, "heartbeat_runs", "stdout_excerpt", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "stderr_excerpt", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "error_code", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "external_run_id", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "process_pid", "INTEGER");
+  addColumnIfMissing(db, "heartbeat_runs", "process_started_at", "INTEGER");
+  addColumnIfMissing(db, "heartbeat_runs", "retry_of_run_id", "TEXT");
+  addColumnIfMissing(db, "heartbeat_runs", "process_loss_retry_count", "INTEGER DEFAULT 0");
+  addColumnIfMissing(db, "heartbeat_runs", "context_snapshot", "TEXT");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS heartbeat_run_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id TEXT NOT NULL,
+      run_id TEXT NOT NULL REFERENCES heartbeat_runs(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      event_type TEXT NOT NULL,
+      stream TEXT,
+      level TEXT,
+      color TEXT,
+      message TEXT,
+      payload TEXT,
+      created_at INTEGER DEFAULT (unixepoch())
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_heartbeat_run_events_run ON heartbeat_run_events(run_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_heartbeat_run_events_run_seq ON heartbeat_run_events(run_id, seq)");
+
+  db.exec("UPDATE heartbeat_runs SET invocation_source = COALESCE(invocation_source, source, 'on_demand')");
+  db.exec(
+    "UPDATE heartbeat_runs SET session_id_after = COALESCE(session_id_after, session_id), log_store = COALESCE(log_store, 'inline'), log_ref = COALESCE(log_ref, id)",
+  );
+}
+
+function ensureWorkspaceSchema(db: Database) {
+  addColumnIfMissing(db, "projects", "execution_workspace_policy", "TEXT");
+  addColumnIfMissing(db, "projects", "primary_workspace_id", "TEXT");
+
+  addColumnIfMissing(db, "project_workspaces", "name", "TEXT");
+  addColumnIfMissing(db, "project_workspaces", "cwd", "TEXT");
+  addColumnIfMissing(db, "project_workspaces", "repo_ref", "TEXT");
+  addColumnIfMissing(db, "project_workspaces", "remote_provider", "TEXT");
+  addColumnIfMissing(db, "project_workspaces", "remote_workspace_ref", "TEXT");
+  addColumnIfMissing(db, "project_workspaces", "shared_workspace_key", "TEXT");
+  addColumnIfMissing(db, "project_workspaces", "metadata", "TEXT DEFAULT '{}'");
+
+  addColumnIfMissing(db, "runtime_services", "project_id", "TEXT");
+  addColumnIfMissing(db, "runtime_services", "scope_type", "TEXT");
+  addColumnIfMissing(db, "runtime_services", "scope_id", "TEXT");
+  addColumnIfMissing(db, "runtime_services", "service_name", "TEXT");
+  addColumnIfMissing(db, "runtime_services", "lifecycle", "TEXT DEFAULT 'ephemeral'");
+  addColumnIfMissing(db, "runtime_services", "reuse_key", "TEXT");
+  addColumnIfMissing(db, "runtime_services", "cwd", "TEXT");
+  addColumnIfMissing(db, "runtime_services", "provider", "TEXT DEFAULT 'local_process'");
+  addColumnIfMissing(db, "runtime_services", "provider_ref", "TEXT");
+  addColumnIfMissing(db, "runtime_services", "owner_agent_id", "TEXT");
+  addColumnIfMissing(db, "runtime_services", "started_by_run_id", "TEXT");
+  addColumnIfMissing(db, "runtime_services", "last_used_at", "INTEGER");
+  addColumnIfMissing(db, "runtime_services", "stop_policy", "TEXT");
+
+  addColumnIfMissing(db, "issues", "execution_workspace_settings", "TEXT");
+
+  addColumnIfMissing(db, "work_products", "project_id", "TEXT");
+  addColumnIfMissing(db, "work_products", "execution_workspace_id", "TEXT");
+  addColumnIfMissing(db, "work_products", "runtime_service_id", "TEXT");
+  addColumnIfMissing(db, "work_products", "health_status", "TEXT");
+  addColumnIfMissing(db, "work_products", "created_by_run_id", "TEXT");
+
+  addColumnIfMissing(db, "execution_workspaces", "project_id", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "source_issue_id", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "mode", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "strategy_type", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "name", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "cwd", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "repo_url", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "base_ref", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "branch_name", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "provider_type", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "provider_ref", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "derived_from_execution_workspace_id", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "last_used_at", "INTEGER");
+  addColumnIfMissing(db, "execution_workspaces", "opened_at", "INTEGER");
+  addColumnIfMissing(db, "execution_workspaces", "closed_at", "INTEGER");
+  addColumnIfMissing(db, "execution_workspaces", "cleanup_eligible_at", "INTEGER");
+  addColumnIfMissing(db, "execution_workspaces", "cleanup_reason", "TEXT");
+  addColumnIfMissing(db, "execution_workspaces", "metadata", "TEXT DEFAULT '{}'");
+
+  addColumnIfMissing(db, "workspace_operations", "execution_workspace_id", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "heartbeat_run_id", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "phase", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "command", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "cwd", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "exit_code", "INTEGER");
+  addColumnIfMissing(db, "workspace_operations", "log_store", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "log_ref", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "log_bytes", "INTEGER");
+  addColumnIfMissing(db, "workspace_operations", "log_sha256", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "log_compressed", "INTEGER DEFAULT 0");
+  addColumnIfMissing(db, "workspace_operations", "stdout_excerpt", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "stderr_excerpt", "TEXT");
+  addColumnIfMissing(db, "workspace_operations", "metadata", "TEXT DEFAULT '{}'");
+  addColumnIfMissing(db, "workspace_operations", "updated_at", "INTEGER");
+
+  db.exec(
+    "UPDATE projects SET execution_workspace_policy = COALESCE(execution_workspace_policy, workspace_policy)",
+  );
+  db.exec(
+    "UPDATE project_workspaces SET cwd = COALESCE(cwd, local_cwd), metadata = COALESCE(metadata, provider_meta), shared_workspace_key = COALESCE(shared_workspace_key, shared_key)",
+  );
+  db.exec(
+    "UPDATE runtime_services SET service_name = COALESCE(service_name, name), project_id = COALESCE(project_id, (SELECT project_id FROM project_workspaces WHERE project_workspaces.id = runtime_services.project_workspace_id)), scope_type = COALESCE(scope_type, CASE WHEN execution_workspace_id IS NOT NULL THEN 'execution_workspace' WHEN project_workspace_id IS NOT NULL THEN 'project_workspace' ELSE 'run' END), scope_id = COALESCE(scope_id, execution_workspace_id, project_workspace_id, run_id), lifecycle = COALESCE(lifecycle, 'ephemeral'), provider = COALESCE(provider, 'local_process'), owner_agent_id = COALESCE(owner_agent_id, agent_id), started_by_run_id = COALESCE(started_by_run_id, run_id), last_used_at = COALESCE(last_used_at, started_at, created_at, unixepoch()), stop_policy = COALESCE(stop_policy, '{}')",
+  );
+  db.exec(
+    "UPDATE work_products SET health_status = COALESCE(health_status, health), created_by_run_id = COALESCE(created_by_run_id, creator_run_id)",
+  );
+  db.exec(
+    "UPDATE execution_workspaces SET source_issue_id = COALESCE(source_issue_id, issue_id), name = COALESCE(name, issue_id, id), mode = COALESCE(mode, 'isolated_workspace'), strategy_type = COALESCE(strategy_type, CASE WHEN provider = 'git_worktree' THEN 'git_worktree' ELSE 'project_primary' END), cwd = COALESCE(cwd, local_path), branch_name = COALESCE(branch_name, branch), provider_type = COALESCE(provider_type, provider, 'local_fs'), last_used_at = COALESCE(last_used_at, updated_at, created_at, unixepoch()), opened_at = COALESCE(opened_at, created_at, unixepoch()), metadata = COALESCE(metadata, '{}')",
+  );
+  db.exec(
+    "UPDATE workspace_operations SET execution_workspace_id = COALESCE(execution_workspace_id, workspace_id), phase = COALESCE(phase, operation), log_store = COALESCE(log_store, 'inline'), log_ref = COALESCE(log_ref, id), log_compressed = COALESCE(log_compressed, 0), metadata = COALESCE(metadata, '{}'), updated_at = COALESCE(updated_at, created_at, unixepoch())",
+  );
+
+  db.exec("CREATE INDEX IF NOT EXISTS idx_runtime_services_execution_workspace ON runtime_services(execution_workspace_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_runtime_services_project_workspace ON runtime_services(project_workspace_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_execution_workspaces_project_workspace ON execution_workspaces(project_workspace_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_execution_workspaces_issue ON execution_workspaces(source_issue_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_workspace_operations_execution_workspace ON workspace_operations(execution_workspace_id)");
+}
+
+function ensureFeedbackSchema(db: Database) {
+  // Feedback vote shape evolved from comment-only votes to generic target votes with sharing metadata.
+  addColumnIfMissing(db, "feedback_votes", "target_type", "TEXT");
+  addColumnIfMissing(db, "feedback_votes", "target_id", "TEXT");
+  addColumnIfMissing(db, "feedback_votes", "author_user_id", "TEXT");
+  addColumnIfMissing(db, "feedback_votes", "shared_with_labs", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(db, "feedback_votes", "shared_at", "INTEGER");
+  addColumnIfMissing(db, "feedback_votes", "consent_version", "TEXT");
+  addColumnIfMissing(db, "feedback_votes", "redaction_summary", "TEXT");
+  addColumnIfMissing(db, "feedback_votes", "updated_at", "INTEGER");
+
+  db.exec(
+    "UPDATE feedback_votes SET target_type = COALESCE(target_type, 'issue_comment'), target_id = COALESCE(target_id, comment_id), author_user_id = COALESCE(author_user_id, user_id), updated_at = COALESCE(updated_at, created_at, unixepoch())",
+  );
+  db.exec("CREATE INDEX IF NOT EXISTS idx_feedback_votes_company ON feedback_votes(company_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_feedback_votes_issue_target ON feedback_votes(issue_id, target_type, target_id)");
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_feedback_votes_issue_target_author ON feedback_votes(issue_id, target_type, target_id, author_user_id)",
+  );
+
+  // Feedback traces now track redacted bundles and export lifecycle metadata.
+  addColumnIfMissing(db, "feedback_traces", "feedback_vote_id", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "project_id", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "issue_identifier", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "issue_title", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "author_user_id", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "target_type", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "target_id", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "vote", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "status", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "destination", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "export_id", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "consent_version", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "schema_version", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "bundle_version", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "payload_version", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "payload_digest", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "payload_snapshot", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "target_summary", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "redaction_summary", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "attempt_count", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(db, "feedback_traces", "last_attempted_at", "INTEGER");
+  addColumnIfMissing(db, "feedback_traces", "exported_at", "INTEGER");
+  addColumnIfMissing(db, "feedback_traces", "failure_reason", "TEXT");
+  addColumnIfMissing(db, "feedback_traces", "updated_at", "INTEGER");
+
+  db.exec(
+    "UPDATE feedback_traces SET issue_identifier = COALESCE(issue_identifier, (SELECT identifier FROM issues WHERE issues.id = feedback_traces.issue_id)), issue_title = COALESCE(issue_title, (SELECT title FROM issues WHERE issues.id = feedback_traces.issue_id), 'Issue'), project_id = COALESCE(project_id, (SELECT project_id FROM issues WHERE issues.id = feedback_traces.issue_id))",
+  );
+  db.exec(
+    "UPDATE feedback_traces SET author_user_id = COALESCE(author_user_id, json_extract(data, '$.authorUserId'), '__local_board__'), target_type = COALESCE(target_type, json_extract(data, '$.targetType'), 'issue_comment'), target_id = COALESCE(target_id, json_extract(data, '$.targetId'), json_extract(data, '$.commentId'), ''), vote = COALESCE(vote, json_extract(data, '$.vote'), 'up'), status = COALESCE(status, CASE WHEN redacted = 1 THEN 'local_only' ELSE 'pending' END)",
+  );
+  db.exec(
+    "UPDATE feedback_traces SET schema_version = COALESCE(schema_version, json_extract(data, '$.schemaVersion'), 'feedback-trace-v1'), bundle_version = COALESCE(bundle_version, json_extract(data, '$.bundleVersion'), '1'), payload_version = COALESCE(payload_version, json_extract(data, '$.payloadVersion'), '1'), attempt_count = COALESCE(attempt_count, 0), updated_at = COALESCE(updated_at, created_at, unixepoch())",
+  );
+  db.exec(
+    "UPDATE feedback_traces SET target_summary = COALESCE(target_summary, json_object('label', COALESCE(json_extract(data, '$.targetSummary.label'), 'Feedback target'), 'excerpt', json_extract(data, '$.targetSummary.excerpt'), 'authorAgentId', json_extract(data, '$.targetSummary.authorAgentId'), 'authorUserId', json_extract(data, '$.targetSummary.authorUserId'), 'createdAt', json_extract(data, '$.targetSummary.createdAt'), 'documentKey', json_extract(data, '$.targetSummary.documentKey'), 'documentTitle', json_extract(data, '$.targetSummary.documentTitle'), 'revisionNumber', json_extract(data, '$.targetSummary.revisionNumber')))",
+  );
+  db.exec("CREATE INDEX IF NOT EXISTS idx_feedback_traces_company ON feedback_traces(company_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_feedback_traces_vote ON feedback_traces(feedback_vote_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_feedback_traces_status ON feedback_traces(status)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_feedback_exports_status ON feedback_exports(company_id, status)");
+}
+
+function ensureInboxSchema(db: Database) {
+  db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_dismissals_company_user ON inbox_dismissals(company_id, user_id, dismissed_at DESC)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_issue_read_states_user_issue ON issue_read_states(user_id, issue_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_archives_user_issue ON inbox_archives(user_id, issue_id)");
+}
+
+function ensurePaperclipCompatibilitySchema(db: Database) {
+  // Legacy BetterAuth and auth-adjacent tables that exist in the original Paperclip DB package.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS "account" (
+      id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      provider_id TEXT NOT NULL,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      access_token TEXT,
+      refresh_token TEXT,
+      id_token TEXT,
+      access_token_expires_at INTEGER,
+      refresh_token_expires_at INTEGER,
+      scope TEXT,
+      password TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_account_user ON \"account\"(user_id)");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS "verification" (
+      id TEXT PRIMARY KEY,
+      identifier TEXT NOT NULL,
+      value TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER DEFAULT (unixepoch()),
+      updated_at INTEGER DEFAULT (unixepoch())
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_verification_identifier ON \"verification\"(identifier)");
+
+  // Runtime and plugin tables restored from Paperclip's DB contract.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agent_runtime_state (
+      agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+      company_id TEXT NOT NULL REFERENCES companies(id),
+      adapter_type TEXT NOT NULL,
+      session_id TEXT,
+      state_json TEXT NOT NULL DEFAULT '{}',
+      last_run_id TEXT,
+      last_run_status TEXT,
+      total_input_tokens INTEGER NOT NULL DEFAULT 0,
+      total_output_tokens INTEGER NOT NULL DEFAULT 0,
+      total_cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+      total_cost_cents INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_agent_runtime_state_company_agent ON agent_runtime_state(company_id, agent_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_agent_runtime_state_company_updated ON agent_runtime_state(company_id, updated_at)");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS company_logos (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      UNIQUE(company_id),
+      UNIQUE(asset_id)
+    )
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS issue_approvals (
+      company_id TEXT NOT NULL REFERENCES companies(id),
+      issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+      approval_id TEXT NOT NULL REFERENCES approvals(id) ON DELETE CASCADE,
+      linked_by_agent_id TEXT,
+      linked_by_user_id TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      PRIMARY KEY (issue_id, approval_id)
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_issue_approvals_issue ON issue_approvals(issue_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_issue_approvals_approval ON issue_approvals(approval_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_issue_approvals_company ON issue_approvals(company_id)");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS issue_documents (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id),
+      issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+      document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+      key TEXT NOT NULL,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      UNIQUE(company_id, issue_id, key),
+      UNIQUE(document_id)
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_issue_documents_company_issue_updated ON issue_documents(company_id, issue_id, updated_at)");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_logs (
+      id TEXT PRIMARY KEY,
+      plugin_id TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+      level TEXT NOT NULL DEFAULT 'info',
+      message TEXT NOT NULL,
+      meta TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_plugin_logs_plugin_time ON plugin_logs(plugin_id, created_at)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_plugin_logs_level ON plugin_logs(level)");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS plugin_company_settings (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      plugin_id TEXT NOT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      settings_json TEXT NOT NULL DEFAULT '{}',
+      last_error TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      UNIQUE(company_id, plugin_id)
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_plugin_company_settings_company ON plugin_company_settings(company_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_plugin_company_settings_plugin ON plugin_company_settings(plugin_id)");
+
+  addColumnIfMissing(db, "approvals", "requested_by_agent_id", "TEXT");
+  addColumnIfMissing(db, "approvals", "requested_by_user_id", "TEXT");
+  db.exec(
+    "UPDATE approvals SET requested_by_agent_id = COALESCE(requested_by_agent_id, CASE WHEN requester_type = 'agent' THEN requester_id END), requested_by_user_id = COALESCE(requested_by_user_id, CASE WHEN requester_type = 'user' THEN requester_id END)",
+  );
+
+  // Backfill compatibility tables from Smithers-native rows.
+  db.exec(
+    "INSERT OR IGNORE INTO issue_approvals (company_id, issue_id, approval_id, linked_by_agent_id, linked_by_user_id, created_at) SELECT company_id, linked_issue_id, id, requested_by_agent_id, requested_by_user_id, COALESCE(created_at, unixepoch()) FROM approvals WHERE linked_issue_id IS NOT NULL",
+  );
+  db.exec(
+    "INSERT OR IGNORE INTO issue_documents (id, company_id, issue_id, document_id, key, created_at, updated_at) SELECT id, company_id, issue_id, id, key, COALESCE(created_at, unixepoch()), COALESCE(updated_at, created_at, unixepoch()) FROM documents",
+  );
+  db.exec(
+    "INSERT OR IGNORE INTO company_logos (id, company_id, asset_id, created_at, updated_at) SELECT 'logo:' || id, id, logo_asset_id, COALESCE(created_at, unixepoch()), COALESCE(updated_at, created_at, unixepoch()) FROM companies WHERE logo_asset_id IS NOT NULL",
+  );
+  db.exec(
+    "INSERT OR IGNORE INTO agent_runtime_state (agent_id, company_id, adapter_type, session_id, state_json, last_run_id, last_run_status, total_input_tokens, total_output_tokens, total_cached_input_tokens, total_cost_cents, last_error, created_at, updated_at) SELECT id, company_id, COALESCE(runtime_type, 'unknown'), NULL, COALESCE(runtime_config, '{}'), NULL, NULL, 0, 0, 0, 0, NULL, COALESCE(created_at, unixepoch()), COALESCE(updated_at, created_at, unixepoch()) FROM agents",
+  );
+
+  // Compatibility aliases for original Paperclip table names that were renamed in Smithers.
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS "user" AS
+    SELECT
+      id,
+      name,
+      email,
+      0 AS email_verified,
+      NULL AS image,
+      created_at,
+      updated_at
+    FROM users
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS "session" AS
+    SELECT
+      id,
+      expires_at,
+      token,
+      created_at,
+      created_at AS updated_at,
+      NULL AS ip_address,
+      NULL AS user_agent,
+      user_id
+    FROM sessions
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS activity_log AS
+    SELECT
+      id,
+      company_id,
+      actor_type,
+      actor_id,
+      action,
+      entity_type,
+      entity_id,
+      agent_id,
+      details,
+      created_at
+    FROM activity_events
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS agent_wakeup_requests AS
+    SELECT
+      id,
+      company_id,
+      agent_id,
+      source,
+      trigger_detail,
+      reason,
+      payload,
+      status,
+      coalesced_count,
+      requested_by_type AS requested_by_actor_type,
+      requested_by_id AS requested_by_actor_id,
+      idempotency_key,
+      run_id,
+      requested_at,
+      claimed_at,
+      finished_at,
+      error,
+      created_at,
+      updated_at
+    FROM wakeup_requests
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS company_secret_versions AS
+    SELECT
+      id,
+      secret_id,
+      version,
+      json_object('encrypted_value', encrypted_value, 'fingerprint', fingerprint) AS material,
+      fingerprint AS value_sha256,
+      NULL AS created_by_agent_id,
+      NULL AS created_by_user_id,
+      created_at,
+      NULL AS revoked_at
+    FROM secret_versions
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS instance_user_roles AS
+    SELECT
+      id,
+      user_id,
+      role,
+      created_at,
+      updated_at
+    FROM instance_user_role_grants
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS issue_attachments AS
+    SELECT
+      id,
+      company_id,
+      issue_id,
+      asset_id,
+      comment_id AS issue_comment_id,
+      created_at,
+      created_at AS updated_at
+    FROM attachments
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS issue_comments AS
+    SELECT
+      id,
+      company_id,
+      issue_id,
+      author_agent_id,
+      author_user_id,
+      body,
+      created_at,
+      updated_at
+    FROM comments
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS issue_execution_decisions AS
+    SELECT
+      id,
+      company_id,
+      issue_id,
+      CAST(stage_index AS TEXT) AS stage_id,
+      'approval' AS stage_type,
+      CASE WHEN participant_type = 'agent' THEN participant_id ELSE NULL END AS actor_agent_id,
+      CASE WHEN participant_type = 'user' THEN participant_id ELSE NULL END AS actor_user_id,
+      decision AS outcome,
+      COALESCE(note, '') AS body,
+      NULL AS created_by_run_id,
+      created_at,
+      created_at AS updated_at
+    FROM execution_decisions
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS issue_inbox_archives AS
+    SELECT
+      ia.id AS id,
+      i.company_id AS company_id,
+      ia.issue_id AS issue_id,
+      ia.user_id AS user_id,
+      ia.archived_at AS archived_at,
+      ia.archived_at AS created_at,
+      ia.archived_at AS updated_at
+    FROM inbox_archives ia
+    JOIN issues i ON i.id = ia.issue_id
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS issue_work_products AS
+    SELECT
+      id,
+      company_id,
+      project_id,
+      issue_id,
+      execution_workspace_id,
+      runtime_service_id,
+      type,
+      provider,
+      external_id,
+      title,
+      url,
+      status,
+      review_state,
+      is_primary,
+      health_status,
+      summary,
+      metadata,
+      created_by_run_id,
+      created_at,
+      updated_at
+    FROM work_products
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS plugin_config AS
+    SELECT
+      id,
+      plugin_id,
+      config_json,
+      last_error,
+      created_at,
+      updated_at
+    FROM plugin_configs
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS principal_permission_grants AS
+    SELECT
+      id,
+      company_id,
+      principal_type,
+      principal_id,
+      permission_key,
+      scope,
+      granted_by_user_id,
+      created_at,
+      updated_at
+    FROM permission_grants
+  `);
+
+  db.exec(`
+    CREATE VIEW IF NOT EXISTS workspace_runtime_services AS
+    SELECT
+      id,
+      company_id,
+      project_id,
+      project_workspace_id,
+      execution_workspace_id,
+      issue_id,
+      scope_type,
+      scope_id,
+      service_name,
+      status,
+      lifecycle,
+      reuse_key,
+      command,
+      cwd,
+      port,
+      url,
+      provider,
+      provider_ref,
+      owner_agent_id,
+      started_by_run_id,
+      last_used_at,
+      started_at,
+      stopped_at,
+      stop_policy,
+      health_status,
+      created_at,
+      updated_at
+    FROM runtime_services
+  `);
 }
 
 function getCreateTableStatements(): string[] {
@@ -57,7 +791,25 @@ function getCreateTableStatements(): string[] {
       status TEXT NOT NULL DEFAULT 'pending',
       user_id TEXT REFERENCES users(id),
       created_at INTEGER DEFAULT (unixepoch()),
-      expires_at INTEGER NOT NULL
+      expires_at INTEGER NOT NULL,
+      command TEXT,
+      client_name TEXT,
+      requested_access TEXT DEFAULT 'board',
+      requested_company_id TEXT,
+      approved_at INTEGER,
+      cancelled_at INTEGER,
+      updated_at INTEGER DEFAULT (unixepoch())
+    )`,
+
+    `CREATE TABLE IF NOT EXISTS board_claim_challenges (
+      id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      code_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'available',
+      claimed_by_user_id TEXT REFERENCES users(id),
+      created_at INTEGER DEFAULT (unixepoch()),
+      expires_at INTEGER NOT NULL,
+      claimed_at INTEGER
     )`,
 
     // ─── Access ───
@@ -66,7 +818,12 @@ function getCreateTableStatements(): string[] {
       company_id TEXT NOT NULL,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       role TEXT NOT NULL DEFAULT 'member',
+      principal_type TEXT,
+      principal_id TEXT,
+      status TEXT DEFAULT 'active',
+      membership_role TEXT,
       created_at INTEGER DEFAULT (unixepoch()),
+      updated_at INTEGER DEFAULT (unixepoch()),
       UNIQUE(company_id, user_id)
     )`,
 
@@ -78,7 +835,9 @@ function getCreateTableStatements(): string[] {
       permission_key TEXT NOT NULL,
       scope TEXT,
       scope_id TEXT,
-      created_at INTEGER DEFAULT (unixepoch())
+      granted_by_user_id TEXT,
+      created_at INTEGER DEFAULT (unixepoch()),
+      updated_at INTEGER DEFAULT (unixepoch())
     )`,
 
     `CREATE TABLE IF NOT EXISTS invites (
@@ -100,14 +859,28 @@ function getCreateTableStatements(): string[] {
     `CREATE TABLE IF NOT EXISTS join_requests (
       id TEXT PRIMARY KEY,
       company_id TEXT NOT NULL,
+      invite_id TEXT,
+      request_type TEXT,
+      request_ip TEXT,
       user_id TEXT,
+      request_email_snapshot TEXT,
       agent_name TEXT,
       agent_role TEXT,
+      adapter_type TEXT,
+      capabilities TEXT,
+      agent_defaults_payload TEXT,
       status TEXT NOT NULL DEFAULT 'pending',
       decided_by_id TEXT,
       api_key_claim_secret TEXT,
       api_key_claim_expires_at INTEGER,
+      claim_secret_consumed_at INTEGER,
+      created_agent_id TEXT,
+      approved_by_user_id TEXT,
+      approved_at INTEGER,
+      rejected_by_user_id TEXT,
+      rejected_at INTEGER,
       created_at INTEGER DEFAULT (unixepoch()),
+      updated_at INTEGER DEFAULT (unixepoch()),
       decided_at INTEGER
     )`,
 
@@ -156,8 +929,7 @@ function getCreateTableStatements(): string[] {
       last_heartbeat_at INTEGER,
       metadata TEXT DEFAULT '{}',
       created_at INTEGER DEFAULT (unixepoch()),
-      updated_at INTEGER DEFAULT (unixepoch()),
-      UNIQUE(company_id, url_key)
+      updated_at INTEGER DEFAULT (unixepoch())
     )`,
 
     `CREATE TABLE IF NOT EXISTS agent_api_keys (
@@ -167,6 +939,7 @@ function getCreateTableStatements(): string[] {
       name TEXT NOT NULL,
       key_hash TEXT NOT NULL UNIQUE,
       key_prefix TEXT NOT NULL,
+      scopes TEXT,
       created_at INTEGER DEFAULT (unixepoch()),
       revoked_at INTEGER
     )`,
@@ -212,10 +985,21 @@ function getCreateTableStatements(): string[] {
       requested_by_id TEXT,
       idempotency_key TEXT,
       status TEXT NOT NULL DEFAULT 'pending',
+      coalesced_count INTEGER NOT NULL DEFAULT 0,
+      requested_at INTEGER,
       claimed_by_run_id TEXT,
+      claimed_at INTEGER,
+      run_id TEXT,
+      finished_at INTEGER,
+      error TEXT,
       coalesced_into_id TEXT,
       created_at INTEGER DEFAULT (unixepoch()),
       updated_at INTEGER DEFAULT (unixepoch())
+    )`,
+
+    `CREATE TABLE IF NOT EXISTS workflow_task_idempotency (
+      key TEXT PRIMARY KEY,
+      created_at INTEGER DEFAULT (unixepoch())
     )`,
 
     // ─── Goals ───
@@ -496,6 +1280,21 @@ function getCreateTableStatements(): string[] {
       finished_at INTEGER,
       created_at INTEGER DEFAULT (unixepoch()),
       updated_at INTEGER DEFAULT (unixepoch())
+    )`,
+
+    `CREATE TABLE IF NOT EXISTS heartbeat_run_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id TEXT NOT NULL,
+      run_id TEXT NOT NULL REFERENCES heartbeat_runs(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL REFERENCES agents(id),
+      seq INTEGER NOT NULL,
+      event_type TEXT NOT NULL,
+      stream TEXT,
+      level TEXT,
+      color TEXT,
+      message TEXT,
+      payload TEXT DEFAULT '{}',
+      created_at INTEGER DEFAULT (unixepoch())
     )`,
 
     `CREATE TABLE IF NOT EXISTS run_logs (
@@ -794,6 +1593,7 @@ function getCreateTableStatements(): string[] {
       schedule TEXT,
       status TEXT NOT NULL DEFAULT 'active',
       last_run_at INTEGER,
+      next_run_at INTEGER,
       created_at INTEGER DEFAULT (unixepoch()),
       updated_at INTEGER DEFAULT (unixepoch())
     )`,
@@ -939,6 +1739,9 @@ function getCreateTableStatements(): string[] {
 
     // ─── Indexes ───
     `CREATE INDEX IF NOT EXISTS idx_agents_company ON agents(company_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_agents_company_url_key ON agents(company_id, url_key)`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_company_url_key_live ON agents(company_id, url_key)
+      WHERE status IN ('active', 'paused', 'idle', 'running', 'error', 'pending_approval')`,
     `CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(company_id, status)`,
     // Common auth and lookup queries were missing supporting indexes.
     `CREATE INDEX IF NOT EXISTS idx_company_memberships_user ON company_memberships(user_id)`,
@@ -951,14 +1754,19 @@ function getCreateTableStatements(): string[] {
     `CREATE INDEX IF NOT EXISTS idx_issues_parent ON issues(parent_id)`,
     `CREATE INDEX IF NOT EXISTS idx_issues_identifier ON issues(identifier)`,
     `CREATE INDEX IF NOT EXISTS idx_comments_issue ON comments(issue_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_heartbeat_runs_company ON heartbeat_runs(company_id, created_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_heartbeat_runs_agent ON heartbeat_runs(company_id, agent_id)`,
     `CREATE INDEX IF NOT EXISTS idx_heartbeat_runs_status ON heartbeat_runs(company_id, status)`,
     `CREATE INDEX IF NOT EXISTS idx_heartbeat_runs_issue ON heartbeat_runs(issue_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_heartbeat_run_events_run ON heartbeat_run_events(run_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_heartbeat_run_events_seq ON heartbeat_run_events(run_id, seq)`,
     `CREATE INDEX IF NOT EXISTS idx_cost_events_company ON cost_events(company_id)`,
     `CREATE INDEX IF NOT EXISTS idx_cost_events_company_occurred ON cost_events(company_id, occurred_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_cost_events_occurred ON cost_events(company_id, occurred_at)`,
     `CREATE INDEX IF NOT EXISTS idx_cost_events_agent ON cost_events(company_id, agent_id)`,
     `CREATE INDEX IF NOT EXISTS idx_cost_events_project ON cost_events(company_id, project_id)`,
     `CREATE INDEX IF NOT EXISTS idx_activity_company ON activity_events(company_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_activity_events_created ON activity_events(company_id, created_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_activity_entity ON activity_events(entity_type, entity_id)`,
     `CREATE INDEX IF NOT EXISTS idx_wakeup_status ON wakeup_requests(company_id, agent_id, status)`,
     `CREATE INDEX IF NOT EXISTS idx_routines_company ON routines(company_id)`,

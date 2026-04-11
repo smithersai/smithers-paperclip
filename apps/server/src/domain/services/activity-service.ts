@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, parseJson, nowEpoch } from "./helpers.js";
+import { redactSensitiveFields } from "./redaction.js";
 
 function db() {
   return getSqlite();
@@ -16,8 +17,8 @@ function db() {
 
 function hydrateEvent(row: Record<string, any>): Record<string, any> {
   const event = toCamel(row);
-  event.details = parseJson(row.details);
-  return event;
+  event.details = redactSensitiveFields(parseJson(row.details) ?? {});
+  return redactSensitiveFields(event);
 }
 
 export const activityService = {
@@ -54,7 +55,7 @@ export const activityService = {
         data.entityId,
         data.agentId ?? null,
         data.runId ?? null,
-        data.details ? JSON.stringify(data.details) : "{}",
+        JSON.stringify(redactSensitiveFields(data.details ?? {})),
         now,
       );
 

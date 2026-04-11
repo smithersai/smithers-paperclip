@@ -14,8 +14,19 @@ function db() {
 }
 
 export const documentService = {
+  ensureIssueCompany(companyId: string, issueId: string) {
+    const row = db()
+      .prepare("SELECT company_id FROM issues WHERE id = ?")
+      .get(issueId) as { company_id: string } | undefined;
+    if (!row || row.company_id !== companyId) {
+      throw new Error("Issue not found");
+    }
+  },
+
   /** List documents for a company. */
   list(companyId: string, issueId: string) {
+    this.ensureIssueCompany(companyId, issueId);
+
     const rows = db()
       .prepare(
         "SELECT * FROM documents WHERE company_id = ? AND issue_id = ? ORDER BY created_at DESC",
@@ -26,6 +37,8 @@ export const documentService = {
 
   /** Fetch a document by key for an issue. */
   getByKey(companyId: string, issueId: string, key: string) {
+    this.ensureIssueCompany(companyId, issueId);
+
     const row = db()
       .prepare(
         "SELECT * FROM documents WHERE company_id = ? AND issue_id = ? AND key = ?",
@@ -36,11 +49,13 @@ export const documentService = {
 
   /** Create or update a document for an issue. */
   upsert(companyId: string, issueId: string, key: string, body: string, changedBy?: string) {
+    this.ensureIssueCompany(companyId, issueId);
+
     const now = nowEpoch();
 
     const existing = db()
-      .prepare("SELECT id FROM documents WHERE issue_id = ? AND key = ?")
-      .get(issueId, key) as { id: string } | undefined;
+      .prepare("SELECT id FROM documents WHERE company_id = ? AND issue_id = ? AND key = ?")
+      .get(companyId, issueId, key) as { id: string } | undefined;
 
     let docId: string;
 
@@ -71,6 +86,8 @@ export const documentService = {
 
   /** List document revisions for an issue document. */
   getRevisions(companyId: string, issueId: string, key: string) {
+    this.ensureIssueCompany(companyId, issueId);
+
     const doc = db()
       .prepare("SELECT id FROM documents WHERE company_id = ? AND issue_id = ? AND key = ?")
       .get(companyId, issueId, key) as { id: string } | undefined;
@@ -86,6 +103,8 @@ export const documentService = {
 
   /** Restore a document revision. */
   restoreRevision(companyId: string, issueId: string, key: string, revisionId: string) {
+    this.ensureIssueCompany(companyId, issueId);
+
     const doc = db()
       .prepare("SELECT id FROM documents WHERE company_id = ? AND issue_id = ? AND key = ?")
       .get(companyId, issueId, key) as { id: string } | undefined;

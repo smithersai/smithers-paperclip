@@ -18,6 +18,8 @@ describe("observability", () => {
 
     const config: ServerConfig = {
       deploymentMode: "local_trusted",
+      exposure: "private",
+      databaseMode: "sqlite-compat",
       port: 0,
       host: "127.0.0.1",
       instanceDir: ".paperclip-test",

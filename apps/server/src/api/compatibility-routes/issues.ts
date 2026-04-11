@@ -14,7 +14,7 @@ import {
   nowEpoch,
   parseJsonField,
 } from "../helpers.js";
-import type { Actor } from "../middleware/auth.js";
+import { workflowAuthFromActor, type Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 import { publishActivityLogged } from "../../events/live-events.js";
@@ -173,6 +173,48 @@ export function issueRoutes() {
         .get(body.parentId, companyId);
       if (!parent) {
         return httpError(c, 400, "VALIDATION", "Parent issue not found");
+      }
+    }
+
+    // Workspace inheritance: a child or explicitly inherited issue can adopt
+    // workspace assignment and preference from another issue when omitted.
+    const inheritExecutionWorkspaceFromIssueId =
+      body.inheritExecutionWorkspaceFromIssueId ?? body.parentId ?? null;
+    if (inheritExecutionWorkspaceFromIssueId) {
+      const inherited = db
+        .prepare(
+          `SELECT
+            project_id,
+            project_workspace_id,
+            execution_workspace_id,
+            execution_workspace_preference
+           FROM issues
+           WHERE id = ? AND company_id = ?`,
+        )
+        .get(inheritExecutionWorkspaceFromIssueId, companyId) as
+        | {
+            project_id: string | null;
+            project_workspace_id: string | null;
+            execution_workspace_id: string | null;
+            execution_workspace_preference: string | null;
+          }
+        | undefined;
+      if (inherited) {
+        if (body.projectId == null && inherited.project_id != null) {
+          body.projectId = inherited.project_id;
+        }
+        if (body.projectWorkspaceId == null && inherited.project_workspace_id != null) {
+          body.projectWorkspaceId = inherited.project_workspace_id;
+        }
+        if (body.executionWorkspaceId == null && inherited.execution_workspace_id != null) {
+          body.executionWorkspaceId = inherited.execution_workspace_id;
+        }
+        if (
+          body.executionWorkspacePreference == null &&
+          inherited.execution_workspace_preference != null
+        ) {
+          body.executionWorkspacePreference = inherited.execution_workspace_preference;
+        }
       }
     }
 
@@ -533,8 +575,8 @@ export function issueRoutes() {
       if (!allowed || !allowed.includes(body.status)) {
         return httpError(
           c,
-          400,
-          "INVALID_TRANSITION",
+          422,
+          "UNPROCESSABLE",
           `Cannot transition from '${existing.status}' to '${body.status}'`
         );
       }
@@ -562,7 +604,7 @@ export function issueRoutes() {
         return httpError(c, 400, "VALIDATION", "Assignee agent not found");
       }
       if (agent.status === "terminated") {
-        return httpError(c, 400, "VALIDATION", "Cannot assign to a terminated agent");
+        return httpError(c, 422, "UNPROCESSABLE", "Cannot assign to a terminated agent");
       }
     }
 
@@ -716,7 +758,7 @@ export function issueRoutes() {
       return httpError(c, 404, "NOT_FOUND", "Issue not found");
     }
     if (!issue.checkout_run_id) {
-      return httpError(c, 400, "NOT_CHECKED_OUT", "Issue is not checked out");
+      return httpError(c, 422, "UNPROCESSABLE", "Issue is not checked out");
     }
 
     const now = nowEpoch();
@@ -1028,23 +1070,16 @@ async function startIssueExecutionWorkflow(
 
   try {
     await invokeWorkflowRun(resolveConfig(), {
-      workflow: "paperclip.unified",
+      workflow: "issue.execution-policy",
       runId,
+      auth: workflowAuthFromActor(actor),
       input: {
-        route: "issue.executionPolicy",
-        trigger: {
-          kind: "manual",
-          source: "issue",
-          detail: "execution-policy",
-        },
-        payload: {
-          companyId,
-          issueId,
-          actorType: workflowActor.actorType,
-          actorId: workflowActor.actorId,
-          actorAgentId: workflowActor.agentId,
-          actorUserId: workflowActor.userId,
-        },
+        companyId,
+        issueId,
+        actorType: workflowActor.actorType,
+        actorId: workflowActor.actorId,
+        actorAgentId: workflowActor.agentId,
+        actorUserId: workflowActor.userId,
       },
     });
   } catch (error) {

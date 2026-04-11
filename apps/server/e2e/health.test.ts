@@ -18,6 +18,10 @@ describe("Health", () => {
     const body = await res.json();
     expect(body.status).toBe("ok");
     expect(body.deploymentMode).toBe("local_trusted");
+    expect(body.database?.status).toBe("ok");
+    expect(body.storage?.status).toMatch(/^(ok|degraded)$/);
+    expect(body.secrets?.status).toMatch(/^(ok|degraded)$/);
+    expect(body.dependencies?.database?.status).toBe("ok");
   });
 
   it("shows needs_setup when no companies exist", async () => {

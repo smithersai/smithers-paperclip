@@ -263,7 +263,7 @@ export const agents = sqliteTable(
   },
   (table) => [
     index("idx_agents_company").on(table.companyId),
-    uniqueIndex("idx_agents_company_url_key").on(table.companyId, table.urlKey),
+    index("idx_agents_company_url_key").on(table.companyId, table.urlKey),
   ],
 );
 

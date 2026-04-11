@@ -3,9 +3,9 @@
  */
 
 import { Hono } from "hono";
-import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, enrichRow, httpError, paginate, nowEpoch, requireCompanyAccess } from "../helpers.js";
+import { workProductService } from "../../domain/services/work-product-service.js";
+import { toJson, enrichRow, httpError, paginate, requireCompanyAccess } from "../helpers.js";
 import type { AppEnv } from "../types.js";
 
 export function workProductRoutes() {
@@ -59,33 +59,17 @@ export function workProductRoutes() {
       return httpError(c, 400, "VALIDATION", "provider is required");
     }
 
-    const id = randomUUID();
-    const now = nowEpoch();
-
-    db.prepare(
-      `INSERT INTO work_products (id, company_id, issue_id, type, provider, external_id, title, url, status, review_state, health, is_primary, summary, metadata, creator_run_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      issue.company_id,
-      issueId,
-      body.type ?? null,
-      body.provider || "paperclip",
-      body.externalId ?? null,
-      body.title,
-      body.url ?? null,
-      body.status ?? "active",
-      body.reviewState ?? "none",
-      body.health ?? "unknown",
-      body.isPrimary ? 1 : 0,
-      body.summary ?? null,
-      body.metadata ? JSON.stringify(body.metadata) : "{}",
-      body.creatorRunId ?? null,
-      now,
-      now
+    const row = workProductService.create(
+      {
+        id: issueId,
+        companyId: issue.company_id,
+        projectId: issue.project_id ?? null,
+      },
+      body ?? {},
     );
-
-    const row = db.prepare("SELECT * FROM work_products WHERE id = ?").get(id);
+    if (!row) {
+      return httpError(c, 500, "INTERNAL", "Failed to create work product");
+    }
     return c.json(toJson(enrichRow(row, "workProduct")), 201);
   });
 
@@ -104,53 +88,30 @@ export function workProductRoutes() {
     const accessError = requireCompanyAccess(c, (existing as any).company_id);
     if (accessError) return accessError;
 
-    const allowedFields: Record<string, string> = {
-      title: "title",
-      url: "url",
-      status: "status",
-      reviewState: "review_state",
-      isPrimary: "is_primary",
-      summary: "summary",
-      externalId: "external_id",
-      // healthStatus used to update a non-existent column; the table stores health.
-      healthStatus: "health",
-    };
-    const jsonFields: Record<string, string> = {
-      metadata: "metadata",
-    };
-
-    const sets: string[] = [];
-    const vals: any[] = [];
-    for (const [camel, snake] of Object.entries(allowedFields)) {
-      if (camel in body) {
-        sets.push(`${snake} = ?`);
-        let val = body[camel];
-        if (snake === "is_primary") {
-          val = val ? 1 : 0;
-        }
-        vals.push(val);
-      }
-    }
-    for (const [camel, snake] of Object.entries(jsonFields)) {
-      if (camel in body) {
-        sets.push(`${snake} = ?`);
-        vals.push(JSON.stringify(body[camel]));
-      }
-    }
-
-    if (sets.length === 0) {
+    const allowedFields = [
+      "title",
+      "url",
+      "status",
+      "reviewState",
+      "isPrimary",
+      "summary",
+      "externalId",
+      "healthStatus",
+      "health",
+      "metadata",
+      "executionWorkspaceId",
+      "runtimeServiceId",
+      "type",
+      "provider",
+    ];
+    const hasPatch = allowedFields.some((field) => Object.prototype.hasOwnProperty.call(body, field));
+    if (!hasPatch) {
       return httpError(c, 400, "VALIDATION", "No valid fields to update");
     }
-
-    sets.push("updated_at = ?");
-    vals.push(nowEpoch());
-    vals.push(id);
-
-    db.prepare(`UPDATE work_products SET ${sets.join(", ")} WHERE id = ?`).run(
-      ...vals
-    );
-
-    const row = db.prepare("SELECT * FROM work_products WHERE id = ?").get(id);
+    const row = workProductService.update(id, body ?? {});
+    if (!row) {
+      return httpError(c, 404, "NOT_FOUND", "Work product not found");
+    }
     return c.json(toJson(enrichRow(row, "workProduct")));
   });
 
@@ -168,7 +129,7 @@ export function workProductRoutes() {
     const accessError = requireCompanyAccess(c, (existing as any).company_id);
     if (accessError) return accessError;
 
-    db.prepare("DELETE FROM work_products WHERE id = ?").run(id);
+    workProductService.remove(id);
     return c.body(null, 204);
   });
 

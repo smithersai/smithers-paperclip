@@ -21,12 +21,15 @@ describe("Routine Webhooks", () => {
   let hmacRunId: string;
   let bearerRoutineId: string;
   let bearerPublicId: string;
+  let githubRoutineId: string;
+  let githubPublicId: string;
   let noneRoutineId: string;
   let noneTriggerId: string;
   let nonePublicId: string;
 
   const hmacSecret = "routine-webhook-hmac-secret";
   const bearerSecret = "routine-webhook-bearer-secret";
+  const githubSecret = "routine-webhook-github-secret";
 
   function hmac(rawPayload: string) {
     return "sha256=" + createHmac("sha256", hmacSecret).update(rawPayload).digest("hex");
@@ -252,6 +255,56 @@ describe("Routine Webhooks", () => {
     const run = body.find((item: any) => item.source === "webhook");
     expect(run.triggerPayload.event).toBe("deploy");
     expect(run.linkedIssue.title).toBe("Bearer deploy");
+  });
+
+  it("create routine for github_hmac webhook trigger", async () => {
+    const res = await ctx.request.post(`/api/companies/${companyId}/routines`, {
+      data: {
+        title: "GitHub {{event}}",
+        concurrencyPolicy: "always_enqueue",
+      },
+    });
+    expect(res.status).toBe(201);
+    githubRoutineId = (await res.json()).id;
+  });
+
+  it("add github_hmac webhook trigger", async () => {
+    const res = await ctx.request.post(`/api/companies/${companyId}/routines/${githubRoutineId}/triggers`, {
+      data: {
+        type: "webhook",
+        signingMode: "github_hmac",
+        signingSecret: githubSecret,
+      },
+    });
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.signingMode).toBe("github_hmac");
+    githubPublicId = body.publicTriggerId;
+  });
+
+  it("github_hmac webhook validates X-Hub-Signature-256", async () => {
+    const rawPayload = JSON.stringify({ event: "opened" });
+    const bad = await ctx.request.post(`/api/webhooks/routines/${githubPublicId}`, {
+      headers: {
+        "Content-Type": "application/json",
+        "X-Hub-Signature-256": "sha256=bad",
+      },
+      data: rawPayload,
+    });
+    expect(bad.status).toBe(403);
+
+    const goodSignature = "sha256=" + createHmac("sha256", githubSecret).update(rawPayload).digest("hex");
+    const good = await ctx.request.post(`/api/webhooks/routines/${githubPublicId}`, {
+      headers: {
+        "Content-Type": "application/json",
+        "X-Hub-Signature-256": goodSignature,
+      },
+      data: rawPayload,
+    });
+    expect(good.status).toBe(201);
+    const run = await good.json();
+    expect(run.routineId).toBe(githubRoutineId);
+    expect(run.triggerPayload.event).toBe("opened");
   });
 
   it("create routine for unsigned webhook trigger", async () => {

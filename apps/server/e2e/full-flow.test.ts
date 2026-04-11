@@ -55,7 +55,7 @@ describe("Full End-to-End Flow", () => {
   // Step 2: Create company "Acme AI Corp"
   // ──────────────────────────────────────────────────────────────────
 
-  test('2. create company "Acme AI Corp"', async ({ request }) => {
+  it('2. create company "Acme AI Corp"', async () => {
     const res = await ctx.request.post("/api/companies", {
       data: {
         name: "Acme AI Corp",
@@ -81,7 +81,7 @@ describe("Full End-to-End Flow", () => {
   // Step 3: Create company-level goal "Ship MVP by Q3"
   // ──────────────────────────────────────────────────────────────────
 
-  test('3. create goal "Ship MVP by Q3"', async ({ request }) => {
+  it('3. create goal "Ship MVP by Q3"', async () => {
     const res = await ctx.request.post(`/api/companies/${companyId}/goals`, {
       data: {
         title: "Ship MVP by Q3",
@@ -101,7 +101,7 @@ describe("Full End-to-End Flow", () => {
   // Step 4: Create project "Platform" linked to goal
   // ──────────────────────────────────────────────────────────────────
 
-  test('4. create project "Platform"', async ({ request }) => {
+  it('4. create project "Platform"', async () => {
     const res = await ctx.request.post(`/api/companies/${companyId}/projects`, {
       data: {
         name: "Platform",
@@ -181,9 +181,7 @@ describe("Full End-to-End Flow", () => {
   // Step 7: Create issue "Design API schema" in project, assigned to engineer
   // ──────────────────────────────────────────────────────────────────
 
-  test('7. create issue "Design API schema" in project', async ({
-    request,
-  }) => {
+  it('7. create issue "Design API schema" in project', async () => {
     const res = await ctx.request.post(`/api/companies/${companyId}/issues`, {
       data: {
         title: "Design API schema",
@@ -278,7 +276,7 @@ describe("Full End-to-End Flow", () => {
   // Step 10: Create document "plan" on the issue
   // ──────────────────────────────────────────────────────────────────
 
-  test('10. create document "plan" on the issue', async ({ request }) => {
+  it('10. create document "plan" on the issue', async () => {
     const res = await ctx.request.post(
       `/api/companies/${companyId}/issues/${issueId1}/documents`,
       {
@@ -358,9 +356,7 @@ describe("Full End-to-End Flow", () => {
   // Step 13: Create routine "Daily standup" with schedule
   // ──────────────────────────────────────────────────────────────────
 
-  test('13. create routine "Daily standup" with schedule trigger', async ({
-    request,
-  }) => {
+  it('13. create routine "Daily standup" with schedule trigger', async () => {
     const routineRes = await ctx.request.post(
       `/api/companies/${companyId}/routines`,
       {

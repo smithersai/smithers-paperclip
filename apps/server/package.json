@@ -13,11 +13,14 @@
     "dev": "bun --watch src/index.ts",
     "build": "bun build src/index.ts --outdir dist --target bun",
     "start": "bun dist/index.js",
+    "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist"
   },
   "dependencies": {
     "@paperclipai/shared": "workspace:*",
+    "drizzle-orm": "^0.45.2",
     "hono": "^4.12.12",
     "smithers-orchestrator": "^0.15.1",
     "zod": "^3.24.2"

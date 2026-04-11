@@ -1,0 +1,12 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "rootDir": "..",
+    "baseUrl": ".",
+    "paths": {
+      "@paperclipai/server": ["./src/types/paperclip-server-shim.d.ts"]
+    }
+  },
+  "include": ["src", "../packages/shared/src"]
+}

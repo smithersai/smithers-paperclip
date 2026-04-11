@@ -1,6 +1,6 @@
 # Paperclip Feature Inventory
 
-> Last commit: `5e76dfe9202adfbcd219fd1584980abcecd0ddf2`
+> Last reviewed commit: `f29cf2e57c1ec71e7a25bf2405cd8b908b68fc50`
 
 ```ts
 export const FeatureGroups = {
@@ -26,6 +26,9 @@ export const FeatureGroups = {
     "AGENT_PAUSE_RESUME_TERMINATE",
     "AGENT_INBOX_FILTERING",
     "AGENT_WAKEUP_REQUESTS",
+    "AGENT_MEMORY_FACT_MANAGEMENT",
+    "AGENT_HEARTBEAT_MEMORY_RECALL",
+    "AGENT_HEARTBEAT_MEMORY_PERSISTENCE",
     "AGENT_TELEMETRY_TRACKING",
     "AGENT_DEFAULT_INSTRUCTIONS_BUNDLING",
     "AGENT_INSTRUCTION_FILE_IMPORT",
@@ -189,6 +192,8 @@ export const FeatureGroups = {
 
   AUTH_AND_ACCESS_CONTROL: [
     "BOARD_AUTHENTICATION_BETTER_AUTH",     // email/password, OAuth, sessions
+    "AUTH_EMAIL_PASSWORD_SIGN_IN",
+    "AUTH_FIRST_USER_INSTANCE_ADMIN_PROMOTION",
     "BOARD_AUTHENTICATION_DEPLOYMENT_MODES", // local_trusted vs authenticated
     "BOARD_AUTHENTICATION_TRUSTED_ORIGINS",
     "BOARD_API_KEYS",
@@ -235,6 +240,12 @@ export const FeatureGroups = {
     "ALLOWED_HOSTNAME_MANAGEMENT",
     "ENVIRONMENT_VARIABLE_EXPORT",
     "CONFIG_SCHEMA_VALIDATION",
+    "INSTANCE_BACKUP_RETENTION_SETTINGS",
+    "INSTANCE_KEYBOARD_SHORTCUTS_SETTING",
+    "INSTANCE_USERNAME_LOG_CENSORING_SETTING",
+    "INSTANCE_EXPERIMENTAL_ISOLATED_WORKSPACES_FLAG",
+    "INSTANCE_DEV_SERVER_AUTO_RESTART_FLAG",
+    "INSTANCE_SCHEDULER_HEARTBEAT_OVERVIEW",
   ],
 
   SECRETS_MANAGEMENT: [
@@ -336,6 +347,8 @@ export const FeatureGroups = {
     "ADAPTER_MODEL_DETECTION",
     "ADAPTER_MODEL_LISTING",
     "ADAPTER_UI_PARSER_BUNDLE_SERVING",
+    "ADAPTER_DYNAMIC_UI_PARSER_LOADING",
+    "ADAPTER_BUILTIN_OVERRIDE_LIFECYCLE",
   ],
 
   BUILTIN_ADAPTERS: [
@@ -348,6 +361,8 @@ export const FeatureGroups = {
     "ADAPTER_OPENCLAW_GATEWAY",
     "ADAPTER_HTTP_GENERIC",
     "ADAPTER_PROCESS_LOCAL",
+    "ADAPTER_HERMES_LOCAL_UI",
+    "ADAPTER_TEST_MOCK_RUNTIME",
   ],
 
   BUDGETS_AND_COSTS: [
@@ -442,6 +457,12 @@ export const FeatureGroups = {
     "RUN_USAGE_AND_ERROR_TRACKING",
     "LIVE_RUNS_LISTING",
     "AGENT_WORK_PRODUCT_GENERATION",
+    "AGENT_PRODUCT_TOOL_REGISTRY",
+    "AGENT_PRODUCT_TOOL_CREATE_ISSUE",
+    "AGENT_PRODUCT_TOOL_ADD_COMMENT",
+    "AGENT_PRODUCT_TOOL_UPDATE_ISSUE_STATUS",
+    "AGENT_PRODUCT_TOOL_LIST_ISSUES",
+    "AGENT_PRODUCT_TOOL_CREATE_WORK_PRODUCT",
     "EXECUTION_DECISION_TRACKING",
     "RETURN_TO_ASSIGNEE_WORKFLOW",
     "APPROVAL_TRIGGERING_ON_COMPLETION",
@@ -495,6 +516,8 @@ export const FeatureGroups = {
     "SKILL_COMPATIBILITY_STATES",           // compatible, unknown, invalid
     "SKILL_FILE_INVENTORY",                 // path + kind: skill, markdown, reference, script, asset, other
     "SKILL_FILE_LISTING",
+    "SKILL_FILE_EDITING",
+    "SKILL_WORKSPACE_CONFIG_DISCOVERY",
   ],
 
   INBOX_AND_NOTIFICATIONS: [
@@ -502,6 +525,8 @@ export const FeatureGroups = {
     "INBOX_DISMISSALS",
     "INBOX_BADGE_COUNT",
     "INBOX_AGGREGATION",
+    "INBOX_READ_UNREAD_MARKING",
+    "INBOX_ACTION_HANDLERS",
     "SIDEBAR_BADGE_GENERATION",
     "APPROVAL_COUNT_BADGES",
   ],
@@ -511,6 +536,7 @@ export const FeatureGroups = {
     "ASSET_SERVING",
     "ASSET_HASH_DEDUPLICATION",
     "STORAGE_PROVIDER_ABSTRACTION",
+    "LOCAL_DISK_STORAGE_PROVIDER",
     "ATTACHMENT_TYPE_VALIDATION",
     "INLINE_ATTACHMENT_HANDLING",
     "ASSET_METADATA_TRACKING",
@@ -574,6 +600,7 @@ export const FeatureGroups = {
     "ISSUE_REPLICATION_TO_WORKTREE",
     "WORKTREE_ISOLATION_ENFORCEMENT",
     "WORKTREE_COLOR_CODING",
+    "WORKTREE_UI_BRANDING",
     "WORKTREE_DATA_SYNCHRONIZATION",
     "WORKTREE_GIT_HOOK_PROPAGATION",
     "WORKTREE_ENV_SHELL_EXPORTS",          // PAPERCLIP_CONFIG, PAPERCLIP_HOME, PAPERCLIP_INSTANCE_ID
@@ -594,6 +621,7 @@ export const FeatureGroups = {
     "MCP_SERVER_IMPLEMENTATION",
     "MCP_READ_TOOLS",
     "MCP_WRITE_TOOLS",
+    "MCP_STDIO_MODE",
     "MCP_API_REQUEST_ESCAPE_HATCH",
     "MCP_CONTEXT_PROVISIONING",
   ],
@@ -604,11 +632,14 @@ export const FeatureGroups = {
     "HTTP_REQUEST_LOGGING_WITH_REDACTION",
     "REQUEST_BODY_VALIDATION",
     "BOARD_MUTATION_GUARD",
+    "COMPANY_SCOPE_MIDDLEWARE",
+    "PROMETHEUS_METRICS_ENDPOINT",
     "PRIVATE_HOSTNAME_GUARD",
   ],
 
   DATABASE_LAYER: [
     "DRIZZLE_ORM_SCHEMA_DEFINITIONS",
+    "SQLITE_LOCAL_PERSISTENCE",
     "DATABASE_MIGRATIONS",
     "EMBEDDED_POSTGRESQL_SUPPORT",
     "EXTERNAL_POSTGRESQL_SUPPORT",
@@ -644,6 +675,7 @@ export const FeatureGroups = {
     "ORG_CHART_OVERLAYS",                   // badges, metrics, highlights, dim per agent
     "ORG_CHART_ROLE_HIGHLIGHTING",
     "ORG_CHART_STATUS_DISPLAY",
+    "ORG_CHART_PAN_AND_ZOOM",
   ],
 
   DEPLOYMENT: [
@@ -678,6 +710,7 @@ export const FeatureGroups = {
     "ONBOARDING_WIZARD",
     "DESIGN_GUIDE_PAGE",
     "BREADCRUMB_NAVIGATION",
+    "COMPANY_PREFIXED_NAVIGATION",
     "MOBILE_BOTTOM_NAV",
     "TOAST_NOTIFICATIONS",
     "IMAGE_GALLERY_MODAL",
@@ -685,6 +718,10 @@ export const FeatureGroups = {
     "EDITOR_AUTOCOMPLETE",
     "MY_ISSUES_VIEW",
     "ACTIVE_AGENTS_PANEL",
+    "PLUGIN_ROUTE_FALLBACK",
+    "ISSUE_CHAT_UX_LAB",
+    "RUN_TRANSCRIPT_UX_LAB",
+    "DEV_RESTART_BANNER",
   ],
 
   LABELS: [
@@ -704,9 +741,351 @@ export const FeatureGroups = {
     "GITHUB_API_FETCH_SERVICE",
   ],
 };
+
+// Features absent from this map are implemented in the reviewed codebase.
+// "partial" means there is schema, UI, or a compatibility route, but not a complete end-to-end implementation.
+// "not_implemented" means the reviewed code has no meaningful implementation beyond planned types, docs, or no-op stubs.
+export const FeatureImplementationStatus = {
+  AGENT_HIRE_WITH_APPROVAL_GATE: "not_implemented",
+  AGENT_STATUS_STATE_MACHINE: "partial",
+  AGENT_ADAPTER_TYPE_SELECTION: "partial",
+  AGENT_SKILL_SYNC_PREFERENCES: "partial",
+  AGENT_SKILL_ASSIGNMENT_BY_ADAPTER: "partial",
+  AGENT_TASK_SESSION_MANAGEMENT: "partial",
+  AGENT_TASK_COMPLETION_TRACKING: "partial",
+  AGENT_RESET_RESTART: "partial",
+  AGENT_TELEMETRY_TRACKING: "partial",
+  AGENT_INSTRUCTION_FILE_IMPORT: "partial",
+  AGENT_CONFIG_REVISION_ROLLBACK: "not_implemented",
+  AGENT_RUNTIME_STATE_TRACKING: "partial",
+  AGENT_CLAUDE_LOGIN_SETUP: "not_implemented",
+  AGENT_PERMISSIONS_MANAGEMENT: "partial",
+  AGENT_ROLE_BASED_PERMISSION_DEFAULTS: "not_implemented",
+  AGENT_DEFAULT_TASK_ASSIGNMENT_GRANT: "not_implemented",
+
+  ISSUE_BOARD_INTERRUPT: "partial",
+  ISSUE_DOCUMENT_CONFLICT_DETECTION: "partial",
+  ISSUE_DOCUMENT_KEY_NORMALIZATION: "partial",
+  ISSUE_WORK_PRODUCT_HEALTH_STATUS: "partial",
+  ISSUE_WORK_PRODUCT_PRIMARY_DESIGNATION: "partial",
+  ISSUE_INTERRUPTION: "partial",
+  ISSUE_FEEDBACK_COLLECTION: "partial",
+  ISSUE_RUN_TRANSCRIPT_MANAGEMENT: "partial",
+  ISSUE_WORKSPACE_ISOLATION_ENFORCEMENT: "partial",
+  ISSUE_ASSIGNEE_ADAPTER_OVERRIDES: "partial",
+
+  COMPANY_MEMBER_MANAGEMENT: "partial",
+  COMPANY_MEMBER_DEPROVISIONING: "not_implemented",
+  COMPANY_REQUIRE_BOARD_APPROVAL_FOR_AGENTS: "not_implemented",
+  COMPANY_IMPORT_WORKSPACE_GIT_METADATA: "partial",
+  COMPANY_IMPORT_FROM_GITHUB: "partial",
+  COMPANY_CASCADING_DELETE: "partial",
+  COMPANY_FEEDBACK_SHARING_CONSENT_AUDIT: "partial",
+  COMPANY_FEEDBACK_TRACE_LISTING: "partial",
+  COMPANY_MULTI_WORKSPACE_MANAGEMENT: "partial",
+
+  PROJECT_ENV_CONFIG_WITH_SECRET_REFS: "partial",
+  PROJECT_WORKSPACE_ISOLATION_POLICY: "partial",
+  PROJECT_WORKSPACE_SETUP_CLEANUP_COMMANDS: "partial",
+  PROJECT_CODEBASE_ORIGIN_DETECTION: "partial",
+  EXECUTION_WORKSPACE_CREATION: "not_implemented",
+  EXECUTION_WORKSPACE_RUNTIME_CONTROL: "partial",
+  EXECUTION_WORKSPACE_PROVIDER_STRATEGIES: "partial",
+  WORKSPACE_RUNTIME_SERVICES: "partial",
+  WORKSPACE_OPERATIONS_AUDIT_LOG: "partial",
+  WORKSPACE_OPERATION_LOG_RETRIEVAL: "partial",
+  WORKSPACE_OPERATION_QUEUE: "not_implemented",
+  WORKSPACE_REUSE_ELIGIBILITY: "partial",
+  WORKSPACE_CLOSE_READINESS_CHECKS: "partial",
+  WORKSPACE_DESTRUCTIVE_CLOSE: "not_implemented",
+  WORKSPACE_ARTIFACT_CLEANUP: "not_implemented",
+  WORKSPACE_ENV_VAR_MANAGEMENT: "partial",
+  LOCAL_SERVICE_SUPERVISOR: "not_implemented",
+
+  ROUTINE_TIMEZONE_SUPPORT: "partial",
+  ROUTINE_CATCH_UP_POLICIES: "partial",
+  ROUTINE_IDEMPOTENCY_KEY: "partial",
+  ROUTINE_VARIABLE_INTERPOLATION: "partial",
+  ROUTINE_TRIGGER_SECRET_ROTATION: "partial",
+  ROUTINE_WEBHOOK_DELIVERY: "partial",
+  ROUTINE_BULK_DISABLE: "not_implemented",
+
+  BOARD_AUTHENTICATION_BETTER_AUTH: "partial",
+  BOARD_AUTHENTICATION_TRUSTED_ORIGINS: "not_implemented",
+  BOARD_API_KEYS: "partial",
+  CLI_AUTHENTICATION_CHALLENGE_RESPONSE: "partial",
+  INVITE_TOKEN_GENERATION: "partial",
+  INVITE_BASED_USER_ONBOARDING: "partial",
+  INVITE_ONBOARDING_INFO_ENDPOINT: "partial",
+  INVITE_DEFAULTS_MERGING: "partial",
+  COMPANY_JOIN_REQUEST_AGENT_CREATION: "not_implemented",
+  COMPANY_JOIN_REQUEST_API_KEY_CLAIM: "partial",
+  MEMBER_PERMISSION_MANAGEMENT_RBAC: "partial",
+  PRINCIPAL_PERMISSION_GRANTS: "partial",
+  BOARD_CLAIM_OWNERSHIP_VERIFICATION: "not_implemented",
+  BOARD_CLAIM_TOKEN_GENERATION: "not_implemented",
+  ADMIN_USER_COMPANY_ACCESS_MANAGEMENT: "not_implemented",
+  SESSION_REVOCATION: "partial",
+  INVITE_LINK_GENERATION_WITH_TTL: "partial",
+  INVITE_REVOCATION: "not_implemented",
+
+  TELEMETRY_COLLECTION_CONFIG: "partial",
+  FEATURE_FLAG_MANAGEMENT: "partial",
+  LLM_ADAPTER_SELECTION: "not_implemented",
+  STORAGE_PROVIDER_CONFIGURATION: "partial",
+  DATABASE_CONFIGURATION: "partial",
+  SECRETS_MANAGEMENT_PROVIDER_SELECTION: "partial",
+  LOGGING_CONFIGURATION: "not_implemented",
+  DEPLOYMENT_EXPOSURE_CONFIGURATION: "partial",
+  ALLOWED_HOSTNAME_MANAGEMENT: "not_implemented",
+  ENVIRONMENT_VARIABLE_EXPORT: "not_implemented",
+  CONFIG_SCHEMA_VALIDATION: "partial",
+  INSTANCE_BACKUP_RETENTION_SETTINGS: "partial",
+  INSTANCE_DEV_SERVER_AUTO_RESTART_FLAG: "partial",
+  INSTANCE_SCHEDULER_HEARTBEAT_OVERVIEW: "partial",
+
+  SECRET_VALUE_FINGERPRINT: "partial",
+  EXTERNAL_SECRET_PROVIDER_SUPPORT: "not_implemented",
+  SECRET_SENSITIVE_KEY_AUTO_DETECTION: "partial",
+  STRICT_SECRETS_MODE_ENFORCEMENT: "not_implemented",
+  SECRET_RESOLVE_FOR_RUNTIME: "partial",
+  SECRET_KEY_DERIVATION: "partial",
+  WORKFLOW_SECRET_REDACTION: "partial",
+
+  PLUGIN_UNINSTALLATION: "partial",
+  PLUGIN_CONFIG_TEST: "not_implemented",
+  PLUGIN_LOG_RETRIEVAL: "partial",
+  PLUGIN_UPGRADE_DOWNGRADE: "not_implemented",
+  PLUGIN_UI_STATIC_SERVING: "partial",
+  PLUGIN_LAUNCHERS: "partial",
+  PLUGIN_ENTITY_STORE: "partial",
+  PLUGIN_ENTITY_MAPPINGS: "partial",
+  PLUGIN_STATE_PERSISTENCE: "partial",
+  PLUGIN_COMPANY_SETTINGS: "partial",
+  PLUGIN_EXAMPLES_LISTING: "not_implemented",
+  PLUGIN_DASHBOARD_DATA: "partial",
+  PLUGIN_BRIDGE_DATA_RPC: "not_implemented",
+  PLUGIN_BRIDGE_ACTION_RPC: "not_implemented",
+  PLUGIN_BRIDGE_SSE_STREAMING: "not_implemented",
+  PLUGIN_DATA_KEY_VALUE_STORE: "partial",
+  PLUGIN_ACTION_EXECUTION: "not_implemented",
+
+  PLUGIN_JOB_SCHEDULING: "not_implemented",
+  PLUGIN_JOB_RUN_STATUS_TRACKING: "partial",
+  PLUGIN_JOB_LOG_CAPTURE: "partial",
+  PLUGIN_JOB_COORDINATION: "not_implemented",
+  PLUGIN_JOB_MANUAL_TRIGGER: "not_implemented",
+  PLUGIN_WORKER_POOL_MANAGEMENT: "not_implemented",
+  PLUGIN_WORKER_AVAILABILITY_CHECK: "partial",
+  PLUGIN_WEBHOOK_DELIVERY_TRACKING: "partial",
+  PLUGIN_WEBHOOK_SIGNATURE_VERIFICATION: "not_implemented",
+  PLUGIN_WEBHOOK_RAW_BODY_PRESERVATION: "not_implemented",
+  PLUGIN_NPM_PACKAGE_NAME_SECURITY: "partial",
+
+  PLUGIN_HOST_RPC_COMMUNICATION: "not_implemented",
+  PLUGIN_HOST_METHOD_EXPOSURE: "partial",
+  PLUGIN_HOST_CLIENT_HANDLER_REGISTRATION: "not_implemented",
+  PLUGIN_EVENT_BUS_PUBSUB: "partial",
+  PLUGIN_STREAM_BUS: "not_implemented",
+  PLUGIN_SECRETS_ACCESS_HANDLER: "partial",
+  PLUGIN_LOG_BUFFERING: "partial",
+  PLUGIN_LOG_RETENTION: "partial",
+  PLUGIN_DEV_WATCHER_HOT_RELOAD: "not_implemented",
+  PLUGIN_HOST_LIFECYCLE_CLEANUP: "partial",
+
+  PLUGIN_SDK_TYPESCRIPT: "partial",
+  PLUGIN_SCAFFOLDING_TOOL: "not_implemented",
+  PLUGIN_AUTHORING_SMOKE_EXAMPLE: "not_implemented",
+  PLUGIN_FILE_BROWSER_EXAMPLE: "not_implemented",
+  PLUGIN_KITCHEN_SINK_EXAMPLE: "not_implemented",
+  PLUGIN_RPC_FRAMEWORK: "partial",
+
+  ADAPTER_INSTALLATION_AND_CONFIGURATION: "partial",
+  ADAPTER_UNINSTALLATION: "partial",
+  ADAPTER_REINSTALLATION: "partial",
+  ADAPTER_ENABLE_DISABLE: "partial",
+  ADAPTER_CONFIG_PATCHING: "partial",
+  ADAPTER_OVERRIDE_HANDLING: "partial",
+  ADAPTER_RELOAD_REFRESH: "partial",
+  ADAPTER_MODEL_DETECTION: "partial",
+  ADAPTER_MODEL_LISTING: "partial",
+  ADAPTER_UI_PARSER_BUNDLE_SERVING: "partial",
+  ADAPTER_BUILTIN_OVERRIDE_LIFECYCLE: "partial",
+  ADAPTER_CURSOR: "partial",
+  ADAPTER_OPENCODE_LOCAL: "partial",
+  ADAPTER_OPENCLAW_GATEWAY: "partial",
+  ADAPTER_HTTP_GENERIC: "partial",
+  ADAPTER_HERMES_LOCAL_UI: "partial",
+
+  FINANCE_EVENT_TRACKING: "partial",
+  FINANCE_EVENT_DEBIT_CREDIT_TRACKING: "partial",
+  PROVIDER_QUOTA_TRACKING: "partial",
+  QUOTA_WINDOW_MANAGEMENT: "partial",
+
+  APPROVAL_PAYLOAD_WITH_SECRET_REDACTION: "partial",
+  HIRE_AGENT_APPROVAL_FLOW: "partial",
+  APPROVAL_NOTIFICATION_TRIGGERING: "partial",
+
+  GOAL_PROGRESS_TRACKING: "not_implemented",
+
+  COMPREHENSIVE_AUDIT_TRAIL: "partial",
+  ACTIVITY_AGGREGATION_AND_ANALYTICS: "partial",
+  ACTIVITY_REDACTION: "not_implemented",
+  PERFORMANCE_CHARTS: "partial",
+
+  SCHEDULED_AGENT_INVOCATION: "partial",
+  TASK_SESSION_MANAGEMENT: "partial",
+  SESSION_COMPACTION_POLICY: "partial",
+  RUN_EVENT_STREAMING: "partial",
+  RUN_CANCELLATION: "partial",
+  RUN_SUMMARY_GENERATION: "partial",
+  RUN_WORKSPACE_OPERATIONS_VIEW: "partial",
+  AGENT_WORK_PRODUCT_GENERATION: "partial",
+  APPROVAL_TRIGGERING_ON_COMPLETION: "partial",
+
+  FEEDBACK_REDACTION_AND_SANITIZATION: "partial",
+  FEEDBACK_EXPORT_TO_REMOTE: "not_implemented",
+  FEEDBACK_CONTEXT_EXTRACTION: "partial",
+  FEEDBACK_METADATA_COLLECTION: "partial",
+  FEEDBACK_BUNDLE_CREATION: "partial",
+
+  DOCUMENT_KEY_VALIDATION: "partial",
+  DOCUMENT_REVISION_CHANGE_SUMMARY: "partial",
+  DOCUMENT_OPTIMISTIC_LOCKING: "partial",
+  RICH_MARKDOWN_EDITING: "partial",
+  DOCUMENT_ATTACHMENT_TO_ISSUES: "partial",
+  WORK_PRODUCT_CREATION_FROM_RUNS: "partial",
+  WORK_PRODUCT_DELIVERY_CONFIRMATION: "not_implemented",
+
+  SKILL_AGENT_EXECUTION: "not_implemented",
+  SKILL_INVOCATION_TRACKING: "not_implemented",
+  SKILL_VERSIONING_UPDATES: "partial",
+  SKILL_IMPORT_FROM_REPO: "partial",
+  SKILL_IMPORT_COLLISION_RESOLUTION: "partial",
+  SKILL_PROJECT_SCANNING: "partial",
+  SKILL_UPDATE_STATUS_CHECK: "partial",
+
+  INBOX_MESSAGE_MANAGEMENT: "partial",
+  INBOX_ACTION_HANDLERS: "partial",
+
+  STORAGE_PROVIDER_ABSTRACTION: "partial",
+  ATTACHMENT_TYPE_VALIDATION: "partial",
+
+  CLI_ONBOARD_WIZARD: "partial",
+  CLI_ENV_EXPORT: "not_implemented",
+  CLI_CONFIGURE: "not_implemented",
+  CLI_ALLOWED_HOSTNAME: "not_implemented",
+  CLI_HEARTBEAT_RUN: "partial",
+  CLI_RUN_AGENT_ROUTINE: "not_implemented",
+  CLI_AUTH_BOOTSTRAP_CEO: "not_implemented",
+  CLI_AUTH_LOGIN_LOGOUT_WHOAMI: "not_implemented",
+  CLI_INIT: "not_implemented",
+  CLI_RESEED: "not_implemented",
+  CLI_CONTEXT_PROFILES: "not_implemented",
+  CLI_CONTEXT_SET_API_BASE: "not_implemented",
+  CLI_CONTEXT_SET_API_KEY_ENV_VAR: "not_implemented",
+  CLI_ISSUE_LIST_FILTERS: "partial",
+  CLI_ISSUE_GET_BY_ID_OR_IDENTIFIER: "not_implemented",
+  CLI_ISSUE_CREATE_WITH_ALL_FIELDS: "not_implemented",
+  CLI_ISSUE_UPDATE_WITH_COMMENT: "not_implemented",
+  CLI_ISSUE_CHECKOUT_RELEASE: "not_implemented",
+  CLI_ISSUE_FEEDBACK_LIST_AND_EXPORT: "not_implemented",
+  CLI_APPROVAL_CRUD: "not_implemented",
+  CLI_AGENT_LIST_AND_GET: "partial",
+  CLI_AGENT_LOCAL_CLI_SETUP: "not_implemented",
+  CLI_COMPANY_EXPORT_SELECTIVE: "not_implemented",
+  CLI_COMPANY_IMPORT_INTERACTIVE: "not_implemented",
+  CLI_COMPANY_DELETE_BY_ID_OR_PREFIX: "not_implemented",
+  CLI_COMPANY_FEEDBACK_LIST: "not_implemented",
+  CLI_PLUGIN_INSTALL_NPM_OR_LOCAL: "not_implemented",
+  CLI_PLUGIN_LIST_STATUS_FILTER: "not_implemented",
+  CLI_PLUGIN_ENABLE_DISABLE: "not_implemented",
+  CLI_PLUGIN_UNINSTALL_WITH_FORCE_PURGE: "not_implemented",
+  CLI_DASHBOARD_GET: "not_implemented",
+  CLI_ROUTINE_CREATE_UPDATE_RUN: "not_implemented",
+  CLI_ROUTINE_DISABLE_ALL_DRY_RUN: "not_implemented",
+  CLI_ADAPTER_MANAGEMENT: "not_implemented",
+  CLI_WORKTREE_MAKE_LIST_CLEANUP: "not_implemented",
+  CLI_WORKTREE_MERGE_HISTORY: "not_implemented",
+  CLI_WORKTREE_ENV_EXPORT: "not_implemented",
+
+  WORKTREE_CREATION: "not_implemented",
+  WORKTREE_SEED_MODES: "not_implemented",
+  WORKTREE_EMBEDDED_POSTGRESQL: "not_implemented",
+  WORKTREE_DATABASE_BACKUP_RESTORE_SEEDING: "not_implemented",
+  WORKTREE_PORT_CONFLICT_DETECTION: "not_implemented",
+  WORKTREE_CONFIGURATION_PERSISTENCE: "partial",
+  WORKTREE_CWD_REBINDING: "not_implemented",
+  WORKTREE_MERGE_HISTORY_TRACKING: "not_implemented",
+  WORKTREE_MERGE_SELECTIVE_SCOPES: "not_implemented",
+  WORKTREE_TO_MAIN_MERGE: "not_implemented",
+  WORKTREE_RESEED: "not_implemented",
+  ISSUE_REPLICATION_TO_WORKTREE: "not_implemented",
+  WORKTREE_ISOLATION_ENFORCEMENT: "partial",
+  WORKTREE_COLOR_CODING: "partial",
+  WORKTREE_DATA_SYNCHRONIZATION: "not_implemented",
+  WORKTREE_GIT_HOOK_PROPAGATION: "not_implemented",
+  WORKTREE_ENV_SHELL_EXPORTS: "not_implemented",
+  WORKTREE_SECRETS_KEY_COPYING: "not_implemented",
+  WORKTREE_MIGRATION_AUTO_APPLY: "not_implemented",
+  WORKTREE_LISTING_AND_CLEANUP: "not_implemented",
+
+  LIVE_TRANSCRIPT_STREAMING: "partial",
+  MCP_API_REQUEST_ESCAPE_HATCH: "not_implemented",
+  MCP_CONTEXT_PROVISIONING: "partial",
+
+  HTTP_REQUEST_LOGGING_WITH_REDACTION: "partial",
+  REQUEST_BODY_VALIDATION: "partial",
+  BOARD_MUTATION_GUARD: "partial",
+  PRIVATE_HOSTNAME_GUARD: "not_implemented",
+
+  EMBEDDED_POSTGRESQL_SUPPORT: "not_implemented",
+  EXTERNAL_POSTGRESQL_SUPPORT: "not_implemented",
+  DATABASE_BACKUP_RESTORE: "partial",
+  MIGRATION_HISTORY_RECONCILIATION: "not_implemented",
+
+  TELEMETRY_EVENT_TRACKING: "partial",
+  TELEMETRY_CLIENT_INITIALIZATION: "partial",
+  TELEMETRY_CONSENT_MANAGEMENT: "partial",
+
+  DEPENDENCY_HEALTH_CHECKS: "partial",
+  DEV_SERVER_STATUS_REPORTING: "partial",
+  SCHEDULED_BACKGROUND_JOBS: "partial",
+  TASK_QUEUE_MANAGEMENT: "not_implemented",
+  JOB_PERSISTENCE_AND_RECOVERY: "partial",
+
+  SVG_ORG_CHART_GENERATION: "partial",
+  PNG_RENDERING_SUPPORT: "not_implemented",
+  ORG_CHART_STYLES: "not_implemented",
+  ORG_CHART_OVERLAYS: "not_implemented",
+  ORG_CHART_ROLE_HIGHLIGHTING: "not_implemented",
+
+  DEPLOYMENT_MODE_CLOUD: "not_implemented",
+  DEPLOYMENT_EXPOSURE_PRIVATE: "partial",
+  DEPLOYMENT_EXPOSURE_LOCALHOST: "not_implemented",
+  PRIVATE_MODE_HOSTNAME_WHITELIST: "not_implemented",
+
+  SKILL_PAPERCLIP_API_REFERENCE: "not_implemented",
+  SKILL_PAPERCLIP_CREATE_AGENT: "not_implemented",
+  SKILL_PAPERCLIP_CREATE_PLUGIN: "not_implemented",
+  SKILL_PARA_MEMORY_FILES: "not_implemented",
+  SKILL_OPENCODE_INTEGRATION: "not_implemented",
+  SKILL_CLAUDE_INTEGRATION: "not_implemented",
+  SKILL_CODEX_INTEGRATION: "not_implemented",
+
+  EDITOR_AUTOCOMPLETE: "partial",
+  DEV_RESTART_BANNER: "partial",
+
+  AGENT_CONFIGURATION_TEXT_INDEX: "partial",
+  ADAPTER_SPECIFIC_CONFIG_DOC: "not_implemented",
+  AGENT_ICONS_TEXT_LIST: "not_implemented",
+  GITHUB_API_FETCH_SERVICE: "not_implemented",
+} as const;
 ```
 
-Total features: 577 across 41 groups
+Total features: 614 across 41 groups
+
+Implementation status: 314 implemented by omission, 175 partial, 125 not implemented.
 
 ## Grouping Notes
 
@@ -717,13 +1096,13 @@ Total features: 577 across 41 groups
 - **ROUTINES_AND_SCHEDULING** provides cron-based automation with webhook triggers, variable interpolation, and agent assignment.
 - **AUTH_AND_ACCESS_CONTROL** covers board (UI) auth, CLI challenge-response auth, agent JWT/API-key auth, RBAC permissions, and invite flows.
 - **PLUGIN_*** groups (4 groups) reflect the extensive plugin platform: management lifecycle, job execution, host IPC services, and the SDK/examples ecosystem.
-- **ADAPTER_*** groups (2 groups) cover the LLM integration layer — adapter management and the 9 built-in adapters (Claude, Codex, Cursor, Gemini, OpenCode, Pi, OpenClaw, HTTP, Process).
+- **ADAPTER_*** groups (2 groups) cover the LLM integration layer — adapter management and the registered built-in/UI adapters (Claude, Codex, Cursor, Gemini, Hermes, OpenCode, Pi, OpenClaw, HTTP, Process, Test Mock).
 - **BUDGETS_AND_COSTS** provides financial controls: budget policies with hard stops, incident detection, cost event tracking, and spend reporting.
 - **HEARTBEAT_AGENT_RUNTIME** is the core execution engine — scheduled agent invocation, task pickup, transcript capture, and run lifecycle management.
-- **WORKTREE_SYSTEM** provides git-worktree-based isolated development environments for agents, with merge tracking and data sync.
+- **WORKTREE_SYSTEM** tracks the planned git-worktree-based isolated development environment system. Current code only has partial workflow-level isolation and UI worktree branding.
 - **REALTIME_AND_LIVE_UPDATES** delivers WebSocket-based live streaming for run status, issue updates, and transcripts.
-- **MCP_SERVER** exposes Paperclip capabilities via the Model Context Protocol — 20+ read tools, 12+ write tools, plus an escape-hatch raw API request tool.
+- **MCP_SERVER** exposes Paperclip capabilities via the Model Context Protocol with curated company, agent, issue, goal, project, dashboard, heartbeat, and approval tools.
 - **UI_INTERACTION** captures user-facing UX capabilities: command palette, keyboard shortcuts, kanban drag-and-drop, swipe gestures, theming, and document autosave/conflict resolution.
 - **LABELS** is a standalone group for the label CRUD system used across issues.
-- **LLM_TEXT_REFLECTION** provides text-format configuration endpoints designed for LLM consumption (agent config index, adapter docs, icon lists).
-- **GITHUB_INTEGRATION** covers the GitHub API fetch service used for repository interactions.
+- **LLM_TEXT_REFLECTION** tracks planned text-format configuration endpoints for LLM consumption; current routes are empty or missing.
+- **GITHUB_INTEGRATION** tracks planned GitHub fetch support; current code stores and validates GitHub URLs but does not provide a backend GitHub API fetch service.

@@ -34,8 +34,49 @@ export interface AdapterConfigSchema {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type CreateConfigValues = Record<string, any>;
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type TranscriptEntry = Record<string, any>;
+export type TranscriptKind =
+  | "assistant"
+  | "thinking"
+  | "user"
+  | "tool_call"
+  | "tool_result"
+  | "init"
+  | "result"
+  | "stderr"
+  | "system"
+  | "stdout"
+  | "diff";
+
+export type TranscriptDiffChangeType =
+  | "add"
+  | "remove"
+  | "context"
+  | "hunk"
+  | "file_header"
+  | "truncation";
+
+export interface TranscriptEntry {
+  kind: TranscriptKind;
+  ts: string;
+  text?: string;
+  delta?: boolean;
+  name?: string;
+  input?: unknown;
+  toolUseId?: string;
+  toolName?: string;
+  content?: string;
+  isError?: boolean;
+  subtype?: string;
+  errors?: string[];
+  model?: string;
+  sessionId?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  costUsd?: number;
+  changeType?: TranscriptDiffChangeType;
+  [key: string]: unknown;
+}
 
 export type StdoutLineParser = (line: string, ts: string) => TranscriptEntry[];
 
@@ -62,10 +103,18 @@ export function redactHomePathUserSegmentsInValue(
   return value;
 }
 
+export function redactHomePathUserSegmentsInValueTyped<T>(
+  value: T,
+  opts?: { enabled?: boolean },
+): T {
+  return redactHomePathUserSegmentsInValue(value, opts) as T;
+}
+
 export function redactTranscriptEntryPaths(
   entry: TranscriptEntry,
   opts?: { enabled?: boolean },
 ): TranscriptEntry {
+  if (typeof entry.text !== "string") return entry;
   return { ...entry, text: redactHomePathUserSegments(entry.text, opts) };
 }
 

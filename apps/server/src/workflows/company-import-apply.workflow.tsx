@@ -1,5 +1,5 @@
 /** @jsxImportSource smithers-orchestrator */
-import { Workflow, Task, smithers } from "./schemas.js";
+import { Workflow, Task, smithers, outputs } from "./schemas.js";
 import { portabilityService, type CollisionStrategy, type PortabilityInclude } from "../domain/services/portability-service.js";
 
 type CompanyImportApplyInput = {
@@ -22,7 +22,7 @@ export default smithers((ctx: any) => {
 
   return (
     <Workflow name="company.import-apply">
-      <Task id="apply" output="companyImportApply">
+      <Task id="apply" output={outputs.companyImportApply}>
         {() => portabilityService.importApply(input)}
       </Task>
     </Workflow>

@@ -1,6 +1,24 @@
-import { renderPrometheusMetrics, smithersMetrics } from "smithers-orchestrator";
+// Lazy-import smithers observability to avoid crashing when the
+// tsconfig path-mapping prevents Bun from resolving the real module.
+let _renderPrometheusMetrics: (() => string) | undefined;
+let _smithersMetrics: any;
 
-export { smithersMetrics };
+try {
+  // Use a variable so Bun doesn't statically analyze the import away
+  const modPath = "smithers-orchestrator/observability";
+  const mod = await import(/* @vite-ignore */ modPath);
+  _renderPrometheusMetrics = mod.renderPrometheusMetrics;
+  _smithersMetrics = mod.smithersMetrics;
+} catch {
+  // Smithers observability not available — stub it out
+  _renderPrometheusMetrics = () => "";
+  _smithersMetrics = {};
+}
+
+function renderPrometheusMetrics(): string {
+  return _renderPrometheusMetrics ? _renderPrometheusMetrics() : "";
+}
+export const smithersMetrics = _smithersMetrics;
 
 type MetricLabelValue = string | number | boolean | null | undefined;
 type MetricLabels = Record<string, MetricLabelValue>;

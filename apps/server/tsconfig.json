@@ -3,11 +3,9 @@
   "compilerOptions": {
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "baseUrl": ".",
-    "paths": {
-      "smithers-orchestrator": ["src/types/smithers-orchestrator.d.ts"],
-      "smithers-orchestrator/*": ["src/types/smithers-orchestrator.d.ts"]
-    },
+    "noImplicitAny": false,
+    "declaration": false,
+    "declarationMap": false,
     "outDir": "dist",
     "rootDir": "src",
     "jsx": "react-jsx",

@@ -336,7 +336,7 @@ const pluginSandboxWorkflow = smithers((ctx: any) => {
       id: "execute-plugin-tool",
       output: outputs.output,
       input: ctx.input,
-      workflow: pluginSandboxChildWorkflow,
+      workflow: pluginSandboxChildWorkflow as any,
       runtime: "bubblewrap",
       reviewDiffs: false,
       autoAcceptDiffs: true,

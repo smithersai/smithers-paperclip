@@ -230,7 +230,7 @@ function jsonSchemaToZod(schema: unknown): z.ZodTypeAny {
     case "object": {
       const properties = isObject(schema.properties) ? schema.properties : {};
       const required = new Set(stringArray(schema.required, "inputSchema.required", []));
-      const shape: z.ZodRawShape = {};
+      const shape: Record<string, z.ZodTypeAny> = {};
 
       for (const [key, propertySchema] of Object.entries(properties)) {
         const property = jsonSchemaToZod(propertySchema);

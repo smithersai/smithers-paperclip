@@ -2,8 +2,8 @@ import { z } from "zod";
 
 const timestampSchema = z.union([z.string().datetime(), z.date()]);
 const jsonValueSchema = z.unknown();
-const jsonObjectSchema = z.record(z.unknown());
-const jsonStringObjectSchema = z.record(z.string());
+const jsonObjectSchema = z.record(z.string(), z.unknown());
+const jsonStringObjectSchema = z.record(z.string(), z.string());
 const jsonArraySchema = z.array(z.unknown());
 
 const nullable = <T extends z.ZodTypeAny>(schema: T) => schema.optional().nullable();

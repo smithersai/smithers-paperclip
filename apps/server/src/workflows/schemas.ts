@@ -46,7 +46,7 @@ export const {
     source: z.string().nullable(),
     detail: z.string().nullable(),
     idempotencyKey: z.string().nullable(),
-    payload: z.record(z.unknown()),
+    payload: z.record(z.string(), z.unknown()),
   }),
 
   // Heartbeat workflow outputs
@@ -58,7 +58,7 @@ export const {
     issueId: z.string().nullable(),
     projectId: z.string().nullable(),
     runtimeType: z.string(),
-    runtimeConfig: z.record(z.unknown()),
+    runtimeConfig: z.record(z.string(), z.unknown()),
     timeoutMs: z.number(),
   }),
   heartbeatPreflightCheck: z.object({
@@ -151,7 +151,7 @@ export const {
   importPreview: z.object({
     valid: z.boolean(),
     warnings: z.array(z.string()),
-    entityCounts: z.record(z.number()),
+    entityCounts: z.record(z.string(), z.number()),
   }),
   companyImportApply: z.object({
     valid: z.boolean(),

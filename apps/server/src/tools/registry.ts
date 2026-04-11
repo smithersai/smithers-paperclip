@@ -137,7 +137,7 @@ export const paperclipProductTools = {
       health: z.string().optional().nullable(),
       isPrimary: z.boolean().optional(),
       summary: z.string().optional().nullable(),
-      metadata: z.record(z.unknown()).optional(),
+      metadata: z.record(z.string(), z.unknown()).optional(),
     }),
     sideEffect: true,
     idempotent: false,

@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import { budgetService } from "../../domain/services/budget-service.js";
 import { toJson, httpError, paginate, nowEpoch } from "../helpers.js";
+import { requireBoard } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 
@@ -22,7 +23,7 @@ export function budgetRoutes() {
   });
 
   // POST /evaluate — manually evaluate all active budget policies
-  app.post("/evaluate", async (c) => {
+  app.post("/evaluate", requireBoard(), async (c) => {
     const companyId = c.req.param("companyId") as string;
     const body = await c.req.json().catch(() => ({})) as Record<string, any>;
     const result = budgetService.evaluate(companyId, {
@@ -47,7 +48,7 @@ export function budgetRoutes() {
   });
 
   // POST / — create budget policy
-  app.post("/", async (c) => {
+  app.post("/", requireBoard(), async (c) => {
     const companyId = c.req.param("companyId") as string;
     const body = await c.req.json();
     const db = getSqlite();
@@ -83,7 +84,7 @@ export function budgetRoutes() {
   });
 
   // PATCH /:id — update budget policy
-  app.patch("/:id", async (c) => {
+  app.patch("/:id", requireBoard(), async (c) => {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const body = await c.req.json();
@@ -143,7 +144,7 @@ export function budgetRoutes() {
   });
 
   // DELETE /:id — delete budget policy
-  app.delete("/:id", (c) => {
+  app.delete("/:id", requireBoard(), (c) => {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const db = getSqlite();
@@ -182,7 +183,7 @@ export function budgetRoutes() {
   });
 
   // POST /incidents/:id/resolve — resolve incident
-  app.post("/incidents/:id/resolve", async (c) => {
+  app.post("/incidents/:id/resolve", requireBoard(), async (c) => {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({})) as Record<string, any>;

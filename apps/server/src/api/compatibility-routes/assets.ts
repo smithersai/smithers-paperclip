@@ -5,17 +5,18 @@
 import { Hono } from "hono";
 import { randomUUID, createHash } from "node:crypto";
 import { writeFileSync, readFileSync, mkdirSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import type { ServerConfig } from "../../config.js";
 import { getSqlite } from "../../domain/db/client.js";
+import { assetService } from "../../domain/services/asset-service.js";
 import { toJson, httpError, nowEpoch, requireCompanyAccess } from "../helpers.js";
 import type { Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 
-const ASSETS_DIR = join(process.cwd(), ".paperclip", "assets");
-
-export function assetRoutes() {
+export function assetRoutes(config: Pick<ServerConfig, "instanceDir">) {
   const app = new Hono<AppEnv>();
+  const assetsDir = resolve(process.cwd(), config.instanceDir, "assets");
 
   // POST /companies/:companyId/assets/images — upload image (handle FormData)
   app.post(
@@ -24,7 +25,6 @@ export function assetRoutes() {
     async (c) => {
       const companyId = c.req.param("companyId") as string;
       const actor = c.get("actor") as Actor;
-      const db = getSqlite();
 
       const formData = await c.req.formData();
       const file = formData.get("file") as File | null;
@@ -38,33 +38,27 @@ export function assetRoutes() {
       const originalFilename = file.name || "upload";
 
       const id = randomUUID();
-      const now = nowEpoch();
       const objectKey = `images/${companyId}/${id}`;
-      const contentPath = join(ASSETS_DIR, objectKey);
+      const contentPath = join(assetsDir, objectKey);
 
       // Write file to disk
-      mkdirSync(join(ASSETS_DIR, "images", companyId), { recursive: true });
+      mkdirSync(join(assetsDir, "images", companyId), { recursive: true });
       writeFileSync(contentPath, buffer);
 
-      db.prepare(
-        `INSERT INTO assets (id, company_id, provider, object_key, content_type, byte_size, sha256, original_filename, created_by_user_id, content_path, created_at, updated_at)
-         VALUES (?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        id,
+      const row = assetService.create(
         companyId,
-        objectKey,
-        contentType,
-        buffer.length,
-        sha256,
-        originalFilename,
-        actor.id,
-        contentPath,
-        now,
-        now
+        {
+          objectKey,
+          contentType,
+          byteSize: buffer.length,
+          hash: sha256,
+          originalFilename,
+          creatorType: actor.type,
+          creatorId: actor.id ?? actor.agentId ?? undefined,
+          contentPath,
+        },
       );
-
-      const row = db.prepare("SELECT * FROM assets WHERE id = ?").get(id);
-      return c.json(toJson(row), 201);
+      return c.json(row, 201);
     }
   );
 
@@ -91,36 +85,32 @@ export function assetRoutes() {
       const id = randomUUID();
       const now = nowEpoch();
       const objectKey = `logos/${companyId}/${id}`;
-      const contentPath = join(ASSETS_DIR, objectKey);
+      const contentPath = join(assetsDir, objectKey);
 
       // Write file to disk
-      mkdirSync(join(ASSETS_DIR, "logos", companyId), { recursive: true });
+      mkdirSync(join(assetsDir, "logos", companyId), { recursive: true });
       writeFileSync(contentPath, buffer);
 
-      db.prepare(
-        `INSERT INTO assets (id, company_id, provider, object_key, content_type, byte_size, sha256, original_filename, created_by_user_id, content_path, created_at, updated_at)
-         VALUES (?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        id,
+      const row = assetService.create(
         companyId,
-        objectKey,
-        contentType,
-        buffer.length,
-        sha256,
-        originalFilename,
-        actor.id,
-        contentPath,
-        now,
-        now
+        {
+          objectKey,
+          contentType,
+          byteSize: buffer.length,
+          hash: sha256,
+          originalFilename,
+          creatorType: actor.type,
+          creatorId: actor.id ?? actor.agentId ?? undefined,
+          contentPath,
+        },
       );
 
       // Update company logo_asset_id
       db.prepare(
         "UPDATE companies SET logo_asset_id = ?, updated_at = ? WHERE id = ?"
-      ).run(id, now, companyId);
+      ).run(row?.id, now, companyId);
 
-      const row = db.prepare("SELECT * FROM assets WHERE id = ?").get(id);
-      return c.json(toJson(row), 201);
+      return c.json(row, 201);
     }
   );
 

@@ -14,8 +14,9 @@ import {
   nowEpoch,
   epochToIso,
   slugify,
+  canActorAccessCompany,
 } from "../helpers.js";
-import type { Actor } from "../middleware/auth.js";
+import { requireAuth, type Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 import {
@@ -599,6 +600,8 @@ export function agentRoutes(config: ServerConfig) {
 export function agentTopLevelRoutes(config: ServerConfig) {
   const app = new Hono<AppEnv>();
 
+  app.use("/agents/*", requireAuth());
+
   // GET /agents/:id/memory/search?q=...&companyId=... — semantic search agent memory
   app.get("/agents/:id/memory/search", (c) => {
     return searchAgentMemoryRoute(c);
@@ -747,7 +750,7 @@ function resolveMemoryRouteAgent(
   }
 
   const actor = c.get("actor") as Actor | undefined;
-  if (actor && actor.type !== "none" && !actor.companyIds.includes(agent.company_id)) {
+  if (!canActorAccessCompany(actor, agent.company_id)) {
     return { response: httpError(c, 403, "FORBIDDEN", "Access to this company is denied") as unknown as Response };
   }
 
@@ -882,7 +885,7 @@ function resolveInstructionRouteAgent(
   }
 
   const actor = c.get("actor") as Actor | undefined;
-  if (actor && actor.type !== "none" && !actor.companyIds.includes(agent.company_id)) {
+  if (!canActorAccessCompany(actor, agent.company_id)) {
     return { response: httpError(c, 403, "FORBIDDEN", "Access to this company is denied") as unknown as Response };
   }
 
@@ -919,7 +922,7 @@ async function invokeHeartbeat(
   }
 
   const actor = c.get("actor") as Actor | undefined;
-  if (actor && actor.type !== "none" && !actor.companyIds.includes(agent.company_id)) {
+  if (!canActorAccessCompany(actor, agent.company_id)) {
     return httpError(c, 403, "FORBIDDEN", "Access to this company is denied");
   }
 

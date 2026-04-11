@@ -6,48 +6,30 @@
  * Enforces redaction in all non-runtime surfaces.
  */
 
-import { randomUUID, createCipheriv, createDecipheriv, scryptSync, randomBytes } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { getSqlite } from "../db/client.js";
 import { toCamel, toCamelArray, nowEpoch } from "./helpers.js";
+import { decrypt, encrypt, secretFingerprint } from "../../secrets/index.js";
 
 function db() {
   return getSqlite();
 }
 
-// Encryption helpers using AES-256-CBC
-const ENCRYPTION_SALT = "paperclip-smithers-secret-v1";
-
-function deriveKey(): Buffer {
-  // Derive a 32-byte key from a constant + salt
-  // In production this should use an instance-specific key from env/config
-  const passphrase = `paperclip-local-encryption-${ENCRYPTION_SALT}`;
-  return scryptSync(passphrase, ENCRYPTION_SALT, 32);
-}
-
-function encrypt(plaintext: string): string {
-  const key = deriveKey();
-  const iv = randomBytes(16);
-  const cipher = createCipheriv("aes-256-cbc", key, iv);
-  let encrypted = cipher.update(plaintext, "utf8", "hex");
-  encrypted += cipher.final("hex");
-  // Store as iv:ciphertext
-  return iv.toString("hex") + ":" + encrypted;
-}
-
-function decrypt(encrypted: string): string {
-  const key = deriveKey();
-  const [ivHex, ciphertext] = encrypted.split(":");
-  if (!ivHex || !ciphertext) throw new Error("Invalid encrypted value format");
-  const iv = Buffer.from(ivHex, "hex");
-  const decipher = createDecipheriv("aes-256-cbc", key, iv);
-  let decrypted = decipher.update(ciphertext, "hex", "utf8");
-  decrypted += decipher.final("utf8");
-  return decrypted;
-}
-
 function fingerprint(value: string): string {
-  // Return last 4 chars as a fingerprint hint
-  return "..." + value.slice(-4);
+  return secretFingerprint(value);
+}
+
+function getMetadata(companyId: string, id: string) {
+  const row = db()
+    .prepare(
+      `SELECT cs.id, cs.company_id, cs.name, cs.description, cs.provider, cs.created_at, cs.updated_at,
+              (SELECT MAX(sv.version) FROM secret_versions sv WHERE sv.secret_id = cs.id) as latest_version,
+              (SELECT sv.fingerprint FROM secret_versions sv WHERE sv.secret_id = cs.id ORDER BY sv.version DESC LIMIT 1) as fingerprint
+       FROM company_secrets cs
+       WHERE cs.company_id = ? AND cs.id = ?`,
+    )
+    .get(companyId, id) as Record<string, any> | undefined;
+  return row ? toCamel(row) : null;
 }
 
 export const secretService = {
@@ -67,6 +49,11 @@ export const secretService = {
     return toCamelArray(rows);
   },
 
+  /** Get secret metadata for a company. */
+  get(companyId: string, id: string) {
+    return getMetadata(companyId, id);
+  },
+
   /** Create a secret for a company. */
   create(
     companyId: string,
@@ -74,6 +61,7 @@ export const secretService = {
       name: string;
       description?: string;
       value: string;
+      provider?: string;
     },
   ) {
     const id = randomUUID();
@@ -90,9 +78,9 @@ export const secretService = {
     db()
       .prepare(
         `INSERT INTO company_secrets (id, company_id, name, description, provider, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'local', ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, companyId, data.name, data.description ?? null, now, now);
+      .run(id, companyId, data.name, data.description ?? null, data.provider ?? "local_encrypted", now, now);
 
     // Create initial version
     const versionId = randomUUID();
@@ -106,11 +94,7 @@ export const secretService = {
       )
       .run(versionId, id, companyId, encryptedValue, fp, now);
 
-    // Return metadata only
-    const row = db()
-      .prepare("SELECT * FROM company_secrets WHERE id = ?")
-      .get(id) as Record<string, any>;
-    return toCamel(row);
+    return getMetadata(companyId, id);
   },
 
   /** Update a secret for a company. */
@@ -135,10 +119,7 @@ export const secretService = {
     }
 
     if (sets.length === 0) {
-      const row = db()
-        .prepare("SELECT * FROM company_secrets WHERE id = ? AND company_id = ?")
-        .get(id, companyId) as Record<string, any> | undefined;
-      return row ? toCamel(row) : null;
+      return getMetadata(companyId, id);
     }
 
     const now = nowEpoch();
@@ -150,10 +131,7 @@ export const secretService = {
       .prepare(`UPDATE company_secrets SET ${sets.join(", ")} WHERE id = ? AND company_id = ?`)
       .run(...params);
 
-    const row = db()
-      .prepare("SELECT * FROM company_secrets WHERE id = ? AND company_id = ?")
-      .get(id, companyId) as Record<string, any> | undefined;
-    return row ? toCamel(row) : null;
+    return getMetadata(companyId, id);
   },
 
   /** Delete a secret for a company. */

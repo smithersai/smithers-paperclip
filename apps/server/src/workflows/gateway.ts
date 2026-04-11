@@ -1,8 +1,10 @@
 import { Gateway } from "smithers-orchestrator";
+import { randomBytes } from "node:crypto";
 import type { ServerConfig } from "../config.js";
 import { registerWorkflows } from "./index.js";
 
-export const INTERNAL_GATEWAY_TOKEN = process.env.SMITHERS_GATEWAY_TOKEN ?? "internal";
+export const INTERNAL_GATEWAY_TOKEN =
+  process.env.SMITHERS_GATEWAY_TOKEN ?? randomBytes(32).toString("base64url");
 
 export function gatewayPortForConfig(config: Pick<ServerConfig, "port">): number {
   const explicitPort = process.env.SMITHERS_GATEWAY_PORT;

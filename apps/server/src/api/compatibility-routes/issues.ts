@@ -675,64 +675,30 @@ export function issueRoutes() {
   app.post("/:id/checkout", async (c) => {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json().catch(() => ({})) as Record<string, any>;
     const db = getSqlite();
     const actor = c.get("actor") as Actor;
+    const runId = typeof body.runId === "string" && body.runId.trim() ? body.runId.trim() : randomUUID();
+    const resolvedAgent = resolveCheckoutAgent(db, companyId, actor, body);
+    if ("response" in resolvedAgent) return resolvedAgent.response;
 
-    const checkout = db.transaction(() => {
-      const issue = db
-        .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
-        .get(id, companyId) as any;
-      if (!issue) {
-        return { error: "NOT_FOUND", message: "Issue not found" };
-      }
-
-      // Check if already checked out
-      if (issue.checkout_run_id) {
-        return {
-          error: "ALREADY_CHECKED_OUT",
-          message: `Issue is already checked out by run ${issue.checkout_run_id}`,
-        };
-      }
-
-      // Must be in a workable status
-      if (!["todo", "in_progress"].includes(issue.status)) {
-        return {
-          error: "INVALID_STATE",
-          message: `Cannot checkout issue in '${issue.status}' status`,
-        };
-      }
-
-      const now = nowEpoch();
-      const runId = body.runId ?? randomUUID();
-
-      db.prepare(
-        `UPDATE issues SET checkout_run_id = ?, execution_run_id = ?, execution_agent_key = ?, execution_lock_at = ?, status = 'in_progress', started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ?`
-      ).run(
-        runId,
-        runId,
-        body.agentKey ?? actor.agentId ?? null,
-        now,
-        now,
-        now,
-        id
-      );
-
-      return { success: true, runId };
+    const result = issueService.checkout(companyId, id, resolvedAgent.agent.id, runId, {
+      expectedStatuses: parseExpectedStatuses(body),
+      executionAgentKey: typeof body.agentKey === "string" ? body.agentKey : resolvedAgent.agent.url_key ?? resolvedAgent.agent.id,
+      staleAfterSeconds: parsePositiveNumber(body.staleAfterSeconds ?? body.staleLockSeconds),
     });
 
-    const result = checkout();
-    if ("error" in result) {
-      const status = result.error === "NOT_FOUND" ? 404 : 409;
-      return httpError(c, status, result.error as string, result.message as string);
+    if (!result.success) {
+      return checkoutError(c, result);
     }
 
     const row = db.prepare("SELECT * FROM issues WHERE id = ?").get(id) as any;
     publishIssueActivity(companyId, actor, "issue.updated", row, {
       status: row.status,
-      checkoutRunId: result.runId,
-      executionRunId: result.runId,
+      checkoutRunId: runId,
+      executionRunId: runId,
       source: "checkout",
+      idempotent: "idempotent" in result ? result.idempotent === true : false,
     });
     return c.json(issueJsonWithLabels(db, row));
   });

@@ -111,7 +111,7 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
 
   // Routes with full internal paths — mount at root
   app.route("/", runRoutes());
-  app.route("/", assetRoutes());
+  app.route("/", assetRoutes(config));
   app.route("/", secretRoutes());
   app.route("/", workProductRoutes());
   app.route("/", webhookRoutes());

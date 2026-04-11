@@ -870,6 +870,48 @@ export function uiMissingRoutes() {
   app.get("/companies/:companyId/costs/finance-events", companyScopeMiddleware(), (c) =>
     ok(c, financeEvents(c.req.param("companyId") as string, c.req.query("from"), c.req.query("to"), c.req.query("limit"))),
   );
+  app.post("/companies/:companyId/costs/finance-events", companyScopeMiddleware(), async (c) => {
+    const companyId = c.req.param("companyId") as string;
+    const body = await c.req.json().catch(() => ({})) as Row;
+    const id = randomUUID();
+    const now = nowEpoch();
+    const db = getSqlite();
+    db.prepare(
+      `INSERT INTO finance_events (id, company_id, agent_id, issue_id, project_id, goal_id,
+         heartbeat_run_id, cost_event_id, billing_code, kind, event_kind, description,
+         direction, debit_cents, credit_cents, amount_cents, unit, quantity,
+         provider, biller, model, currency, estimated, metadata_json, occurred_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      companyId,
+      body.agentId ?? null,
+      body.issueId ?? null,
+      body.projectId ?? null,
+      body.goalId ?? null,
+      body.heartbeatRunId ?? null,
+      body.costEventId ?? null,
+      body.billingCode ?? null,
+      body.eventKind ?? "usage",
+      body.eventKind ?? "usage",
+      body.description ?? null,
+      body.direction ?? "debit",
+      body.direction === "credit" ? 0 : (body.amountCents ?? 0),
+      body.direction === "credit" ? (body.amountCents ?? 0) : 0,
+      body.amountCents ?? 0,
+      body.unit ?? null,
+      body.quantity ?? null,
+      body.provider ?? null,
+      body.biller ?? "api",
+      body.model ?? null,
+      body.currency ?? "USD",
+      body.estimated ? 1 : 0,
+      body.metadataJson ? JSON.stringify(body.metadataJson) : null,
+      now,
+      now,
+    );
+    return ok(c, { id, companyId }, 201);
+  });
   app.get("/companies/:companyId/costs/window-spend", companyScopeMiddleware(), (c) =>
     ok(c, costWindowSpend(c.req.param("companyId") as string)),
   );

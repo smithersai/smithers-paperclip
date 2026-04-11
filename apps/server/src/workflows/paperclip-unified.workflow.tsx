@@ -475,6 +475,28 @@ function RoutineDispatchBranch({ input }: { input: RoutineDispatchInput }) {
   );
 }
 
+function routineDispatchConcurrencyPolicy(
+  input: RoutineDispatchInput,
+): "coalesce_if_active" | "always_enqueue" | "skip_if_active" {
+  try {
+    ensureRoutineSchedulingSchema();
+    const row = getSqlite()
+      .prepare("SELECT concurrency_policy FROM routines WHERE id = ? AND company_id = ?")
+      .get(input.routineId, input.companyId) as { concurrency_policy?: string | null } | undefined;
+    return normalizeRoutineConcurrencyPolicy(row?.concurrency_policy);
+  } catch {
+    return "coalesce_if_active";
+  }
+}
+
+function normalizeRoutineConcurrencyPolicy(
+  value: unknown,
+): "coalesce_if_active" | "always_enqueue" | "skip_if_active" {
+  return value === "always_enqueue" || value === "skip_if_active" || value === "coalesce_if_active"
+    ? value
+    : "coalesce_if_active";
+}
+
 function RoutineSchedulerTickBranch({ ctx }: { ctx: any }) {
   const poll = ctx.latest(outputs.routineSchedulerPoll, "routine.scheduler-poller-check");
   return (

@@ -1394,37 +1394,118 @@ export const issueService = {
   },
 
   /** Checkout an issue for an agent run. */
-  checkout(companyId: string, id: string, agentId: string, runId: string) {
+  checkout(
+    companyId: string,
+    id: string,
+    agentId: string,
+    runId: string,
+    options: {
+      expectedStatuses?: string[];
+      executionAgentKey?: string | null;
+      staleAfterSeconds?: number;
+    } = {},
+  ) {
     const now = nowEpoch();
+    const expectedStatuses = options.expectedStatuses?.length
+      ? [...new Set(options.expectedStatuses)]
+      : ["backlog", "todo", "in_progress"];
+    const staleAfterSeconds = options.staleAfterSeconds ?? 15 * 60;
 
     // Use a transaction for atomicity
     const txn = db().transaction(() => {
+      const agent = db()
+        .prepare("SELECT id, status FROM agents WHERE id = ? AND company_id = ?")
+        .get(agentId, companyId) as { id: string; status: string } | undefined;
+      if (!agent) {
+        return { success: false, code: "AGENT_NOT_FOUND", reason: "Agent not found" };
+      }
+      if (agent.status !== "active") {
+        return {
+          success: false,
+          code: "AGENT_INACTIVE",
+          reason: `Agent status is "${agent.status}", must be "active"`,
+        };
+      }
+
       const issue = db()
         .prepare("SELECT * FROM issues WHERE id = ? AND company_id = ?")
         .get(id, companyId) as Record<string, any> | undefined;
 
       if (!issue) {
-        return { success: false, reason: "Issue not found" };
+        return { success: false, code: "NOT_FOUND", reason: "Issue not found" };
       }
 
-      // Verify status allows checkout
-      if (issue.status !== "todo" && issue.status !== "backlog") {
+      if (!expectedStatuses.includes(issue.status)) {
         return {
           success: false,
+          code: "INVALID_STATE",
           reason: `Issue status is "${issue.status}", must be "todo" or "backlog"`,
           currentStatus: issue.status,
           currentAgent: issue.agent_assignee_id,
           currentRun: issue.checkout_run_id,
+          currentExecutionRun: issue.execution_run_id,
         };
       }
 
-      // Verify not locked by another run
-      if (issue.checkout_run_id && issue.checkout_run_id !== runId) {
+      const sameRun = issue.checkout_run_id === runId;
+      const assignedToAnotherAgent = issue.agent_assignee_id && issue.agent_assignee_id !== agentId;
+      if (sameRun && assignedToAnotherAgent) {
         return {
           success: false,
-          reason: "Issue is locked by another run",
+          code: "ASSIGNEE_CONFLICT",
+          reason: "Issue is already checked out by this run for a different agent",
           currentAgent: issue.agent_assignee_id,
           currentRun: issue.checkout_run_id,
+          currentExecutionRun: issue.execution_run_id,
+        };
+      }
+
+      if (sameRun) {
+        db()
+          .prepare(
+            `UPDATE issues SET
+             agent_assignee_id = ?,
+             human_assignee_id = NULL,
+             execution_run_id = ?,
+             execution_agent_key = ?,
+             execution_lock_at = COALESCE(execution_lock_at, ?),
+             status = 'in_progress',
+             started_at = COALESCE(started_at, ?),
+             updated_at = ?
+             WHERE id = ? AND company_id = ?`,
+          )
+          .run(agentId, runId, options.executionAgentKey ?? agentId, now, now, now, id, companyId);
+        return { success: true, idempotent: true };
+      }
+
+      if (issue.checkout_run_id) {
+        const canAdopt = canAdoptStaleCheckoutLock(
+          companyId,
+          issue.checkout_run_id,
+          Number(issue.execution_lock_at ?? 0),
+          now,
+          staleAfterSeconds,
+        );
+        if (!canAdopt) {
+          return {
+            success: false,
+            code: "ALREADY_CHECKED_OUT",
+            reason: "Issue is locked by another run",
+            currentStatus: issue.status,
+            currentAgent: issue.agent_assignee_id,
+            currentRun: issue.checkout_run_id,
+            currentExecutionRun: issue.execution_run_id,
+          };
+        }
+      } else if (assignedToAnotherAgent) {
+        return {
+          success: false,
+          code: "ASSIGNEE_CONFLICT",
+          reason: "Issue is assigned to another agent",
+          currentStatus: issue.status,
+          currentAgent: issue.agent_assignee_id,
+          currentRun: issue.checkout_run_id,
+          currentExecutionRun: issue.execution_run_id,
         };
       }
 
@@ -1432,14 +1513,17 @@ export const issueService = {
         .prepare(
           `UPDATE issues SET
            agent_assignee_id = ?,
+           human_assignee_id = NULL,
            checkout_run_id = ?,
            execution_run_id = ?,
+           execution_agent_key = ?,
+           execution_lock_at = ?,
            status = 'in_progress',
            started_at = COALESCE(started_at, ?),
            updated_at = ?
            WHERE id = ? AND company_id = ?`,
         )
-        .run(agentId, runId, runId, now, now, id, companyId);
+        .run(agentId, runId, runId, options.executionAgentKey ?? agentId, now, now, now, id, companyId);
 
       return { success: true };
     });
@@ -1566,3 +1650,18 @@ export const issueService = {
       .run(id, companyId, sourceId, targetId, type, now);
   },
 };
+
+function canAdoptStaleCheckoutLock(
+  companyId: string,
+  runId: string,
+  lockAt: number,
+  now: number,
+  staleAfterSeconds: number,
+): boolean {
+  if (!lockAt || now - lockAt < staleAfterSeconds) return false;
+  const run = db()
+    .prepare("SELECT status FROM heartbeat_runs WHERE id = ? AND company_id = ?")
+    .get(runId, companyId) as { status: string } | undefined;
+  if (!run) return true;
+  return ["succeeded", "failed", "cancelled", "canceled", "completed", "skipped"].includes(run.status);
+}

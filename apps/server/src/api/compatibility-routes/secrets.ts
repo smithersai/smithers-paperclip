@@ -3,10 +3,10 @@
  */
 
 import { Hono } from "hono";
-import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
-import { toJson, httpError, nowEpoch, requireCompanyAccess } from "../helpers.js";
-import type { Actor } from "../middleware/auth.js";
+import { secretService } from "../../domain/services/secret-service.js";
+import { httpError, requireCompanyAccess } from "../helpers.js";
+import { requireBoard } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 
@@ -19,15 +19,7 @@ export function secretRoutes() {
     companyScopeMiddleware(),
     (c) => {
       const companyId = c.req.param("companyId") as string;
-      const db = getSqlite();
-
-      const rows = db
-        .prepare(
-          "SELECT id, company_id, name, provider, latest_version, description, created_at, updated_at FROM company_secrets WHERE company_id = ? ORDER BY name ASC"
-        )
-        .all(companyId);
-
-      return c.json(rows.map((r) => toJson(r)));
+      return c.json(secretService.list(companyId));
     }
   );
 
@@ -35,75 +27,36 @@ export function secretRoutes() {
   app.post(
     "/companies/:companyId/secrets",
     companyScopeMiddleware(),
+    requireBoard(),
     async (c) => {
       const companyId = c.req.param("companyId") as string;
-      const body = await c.req.json();
-      const db = getSqlite();
-      const actor = c.get("actor") as Actor;
+      const body = await c.req.json().catch(() => ({})) as Record<string, any>;
 
-      if (!body.name) {
+      if (typeof body.name !== "string" || !body.name.trim()) {
         return httpError(c, 400, "VALIDATION", "name is required");
       }
-      if (!body.value) {
+      if (typeof body.value !== "string") {
         return httpError(c, 400, "VALIDATION", "value is required");
       }
 
-      // Check for duplicate name
-      const existing = db
-        .prepare("SELECT id FROM company_secrets WHERE company_id = ? AND name = ?")
-        .get(companyId, body.name);
-      if (existing) {
-        return httpError(c, 409, "DUPLICATE", "A secret with this name already exists");
+      try {
+        const row = secretService.create(companyId, {
+          name: body.name.trim(),
+          description: body.description ?? undefined,
+          provider: typeof body.provider === "string" ? body.provider : undefined,
+          value: body.value,
+        });
+        return c.json(row, 201);
+      } catch (error) {
+        return secretRouteError(c, error);
       }
-
-      const id = randomUUID();
-      const now = nowEpoch();
-      const provider = body.provider ?? "local_encrypted";
-
-      // Encrypt value (simple local encryption using a random key + hash)
-      const encryptedValue = encryptSecret(body.value);
-      const fingerprint = createHash("sha256")
-        .update(body.value)
-        .digest("hex")
-        .slice(0, 16);
-
-      const create = db.transaction(() => {
-        db.prepare(
-          `INSERT INTO company_secrets (id, company_id, name, provider, latest_version, description, created_by_user_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`
-        ).run(
-          id,
-          companyId,
-          body.name,
-          provider,
-          body.description ?? null,
-          actor.id,
-          now,
-          now
-        );
-
-        const versionId = randomUUID();
-        db.prepare(
-          `INSERT INTO secret_versions (id, secret_id, company_id, encrypted_value, fingerprint, version, created_at)
-           VALUES (?, ?, ?, ?, ?, 1, ?)`
-        ).run(versionId, id, companyId, encryptedValue, fingerprint, now);
-      });
-
-      create();
-
-      const row = db
-        .prepare(
-          "SELECT id, company_id, name, provider, latest_version, description, created_at, updated_at FROM company_secrets WHERE id = ?"
-        )
-        .get(id);
-      return c.json(toJson(row), 201);
     }
   );
 
   // PATCH /secrets/:id — update metadata
-  app.patch("/secrets/:id", async (c) => {
+  app.patch("/secrets/:id", requireBoard(), async (c) => {
     const id = c.req.param("id") as string;
-    const body = await c.req.json();
+    const body = await c.req.json().catch(() => ({})) as Record<string, any>;
     const db = getSqlite();
 
     const existing = db
@@ -115,49 +68,27 @@ export function secretRoutes() {
     const accessError = requireCompanyAccess(c, existing.company_id);
     if (accessError) return accessError;
 
-    const sets: string[] = [];
-    const vals: any[] = [];
-
-    if ("name" in body) {
-      // Check for duplicate name
-      const dup = db
-        .prepare(
-          "SELECT id FROM company_secrets WHERE company_id = ? AND name = ? AND id != ?"
-        )
-        .get(existing.company_id, body.name, id);
-      if (dup) {
-        return httpError(c, 409, "DUPLICATE", "A secret with this name already exists");
-      }
-      sets.push("name = ?");
-      vals.push(body.name);
-    }
-    if ("description" in body) {
-      sets.push("description = ?");
-      vals.push(body.description);
+    if ("name" in body && (typeof body.name !== "string" || !body.name.trim())) {
+      return httpError(c, 400, "VALIDATION", "name must be a non-empty string");
     }
 
-    if (sets.length === 0) {
+    if (!("name" in body) && !("description" in body)) {
       return httpError(c, 400, "VALIDATION", "No valid fields to update");
     }
 
-    sets.push("updated_at = ?");
-    vals.push(nowEpoch());
-    vals.push(id);
-
-    db.prepare(`UPDATE company_secrets SET ${sets.join(", ")} WHERE id = ?`).run(
-      ...vals
-    );
-
-    const row = db
-      .prepare(
-        "SELECT id, company_id, name, provider, latest_version, description, created_at, updated_at FROM company_secrets WHERE id = ?"
-      )
-      .get(id);
-    return c.json(toJson(row));
+    try {
+      const row = secretService.update(existing.company_id, id, {
+        name: "name" in body ? body.name.trim() : undefined,
+        description: "description" in body ? body.description : undefined,
+      });
+      return c.json(row);
+    } catch (error) {
+      return secretRouteError(c, error);
+    }
   });
 
   // DELETE /secrets/:id — delete
-  app.delete("/secrets/:id", (c) => {
+  app.delete("/secrets/:id", requireBoard(), (c) => {
     const id = c.req.param("id") as string;
     const db = getSqlite();
 
@@ -170,19 +101,17 @@ export function secretRoutes() {
     const accessError = requireCompanyAccess(c, existing.company_id);
     if (accessError) return accessError;
 
-    // Secret deletion used to be global by id and relied on callers not knowing ids.
-    db.prepare("DELETE FROM secret_versions WHERE secret_id = ?").run(id);
-    db.prepare("DELETE FROM company_secrets WHERE id = ?").run(id);
+    secretService.delete(existing.company_id, id);
     return c.body(null, 204);
   });
 
   // POST /secrets/:id/rotate — rotate
-  app.post("/secrets/:id/rotate", async (c) => {
+  app.post("/secrets/:id/rotate", requireBoard(), async (c) => {
     const id = c.req.param("id") as string;
     const body = await c.req.json();
     const db = getSqlite();
 
-    if (!body.value) {
+    if (typeof body.value !== "string") {
       return httpError(c, 400, "VALIDATION", "value is required");
     }
 
@@ -195,47 +124,17 @@ export function secretRoutes() {
     const accessError = requireCompanyAccess(c, existing.company_id);
     if (accessError) return accessError;
 
-    const now = nowEpoch();
-    const encryptedValue = encryptSecret(body.value);
-    const fingerprint = createHash("sha256")
-      .update(body.value)
-      .digest("hex")
-      .slice(0, 16);
-    let newVersion = 0;
-
-    const rotate = db.transaction(() => {
-      // Version allocation used to happen before the transaction and could race.
-      const maxRow = db
-        .prepare("SELECT COALESCE(MAX(version), 0) AS max_version FROM secret_versions WHERE secret_id = ? AND company_id = ?")
-        .get(id, existing.company_id) as { max_version: number };
-      newVersion = Number(maxRow.max_version ?? 0) + 1;
-      const versionId = randomUUID();
-      db.prepare(
-        `INSERT INTO secret_versions (id, secret_id, company_id, encrypted_value, fingerprint, version, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).run(versionId, id, existing.company_id, encryptedValue, fingerprint, newVersion, now);
-
-      db.prepare(
-        "UPDATE company_secrets SET latest_version = ?, updated_at = ? WHERE id = ?"
-      ).run(newVersion, now, id);
-    });
-
-    rotate();
-
-    const row = db
-      .prepare(
-        "SELECT id, company_id, name, provider, latest_version, description, created_at, updated_at FROM company_secrets WHERE id = ?"
-      )
-      .get(id);
-    return c.json(toJson(row));
+    secretService.rotate(existing.company_id, id, body.value);
+    return c.json(secretService.get(existing.company_id, id));
   });
 
   return app;
 }
 
-/** Simple local encryption — base64 encode with a random salt prefix. */
-function encryptSecret(value: string): string {
-  const salt = randomBytes(16).toString("hex");
-  const encoded = Buffer.from(value, "utf-8").toString("base64");
-  return `${salt}:${encoded}`;
+function secretRouteError(c: any, error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/already exists/i.test(message)) {
+    return httpError(c, 409, "DUPLICATE", message);
+  }
+  return httpError(c, 400, "SECRET_ERROR", message);
 }

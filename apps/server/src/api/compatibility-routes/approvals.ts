@@ -6,7 +6,7 @@ import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import { toJson, enrichRow, httpError, paginate, nowEpoch } from "../helpers.js";
-import type { Actor } from "../middleware/auth.js";
+import { requireBoard, type Actor } from "../middleware/auth.js";
 import { companyScopeMiddleware } from "../middleware/company-scope.js";
 import type { AppEnv } from "../types.js";
 
@@ -95,7 +95,7 @@ export function approvalRoutes() {
   });
 
   // POST /:id/approve
-  app.post("/:id/approve", async (c) => {
+  app.post("/:id/approve", requireBoard(), async (c) => {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
@@ -122,7 +122,7 @@ export function approvalRoutes() {
   });
 
   // POST /:id/reject
-  app.post("/:id/reject", async (c) => {
+  app.post("/:id/reject", requireBoard(), async (c) => {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));
@@ -149,7 +149,7 @@ export function approvalRoutes() {
   });
 
   // POST /:id/request-revision
-  app.post("/:id/request-revision", async (c) => {
+  app.post("/:id/request-revision", requireBoard(), async (c) => {
     const companyId = c.req.param("companyId") as string;
     const id = c.req.param("id") as string;
     const body = await c.req.json().catch(() => ({}));

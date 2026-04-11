@@ -21,8 +21,12 @@ test("pauses an active agent from the agent detail page", async ({ page }) => {
 
   await page.getByRole("button", { name: /Pause/i }).first().click();
 
-  const updated = await api<Agent>(`/companies/${company.id}/agents/${agent.id}`);
-  expect(updated.status).toBe("paused");
+  await expect
+    .poll(async () => {
+      const updated = await api<Agent>(`/companies/${company.id}/agents/${agent.id}`);
+      return updated.status;
+    })
+    .toBe("paused");
 });
 
 test("resumes a paused agent from the agent detail page", async ({ page }) => {
@@ -38,8 +42,12 @@ test("resumes a paused agent from the agent detail page", async ({ page }) => {
 
   await page.getByRole("button", { name: /Resume/i }).first().click();
 
-  const updated = await api<Agent>(`/companies/${company.id}/agents/${agent.id}`);
-  expect(updated.status).toBe("active");
+  await expect
+    .poll(async () => {
+      const updated = await api<Agent>(`/companies/${company.id}/agents/${agent.id}`);
+      return updated.status;
+    })
+    .toBe("active");
 });
 
 test("deletes an agent and it disappears from agent list", async ({ page }) => {

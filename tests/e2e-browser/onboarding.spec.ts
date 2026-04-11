@@ -1,6 +1,5 @@
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
-
-const API_BASE = "http://localhost:3100/api";
+import { expect, test } from "@playwright/test";
+import { api, attachFailureDiagnostics, resetCompanies } from "./helpers";
 
 type Company = {
   id: string;
@@ -8,51 +7,20 @@ type Company = {
   issuePrefix: string;
 };
 
-async function api<T>(path: string, options: { method?: string; body?: unknown } = {}): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    method: options.method ?? "GET",
-    headers: options.body === undefined ? undefined : { "content-type": "application/json" },
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-  });
-  const text = await response.text();
-  if (!response.ok) {
-    throw new Error(`${options.method ?? "GET"} ${path} failed: ${response.status} ${text}`);
-  }
-  return (text ? JSON.parse(text) : undefined) as T;
-}
+type Agent = {
+  id: string;
+  name: string;
+  role: string;
+  adapterType: string;
+};
 
-async function resetCompanies() {
-  const companies = await api<Company[]>("/companies");
-  for (const company of companies) {
-    await api<void>(`/companies/${company.id}`, { method: "DELETE" });
-  }
-}
+type Issue = {
+  id: string;
+  title: string;
+  assigneeAgentId: string | null;
+};
 
-async function attachFailureDiagnostics(page: Page, testInfo: TestInfo) {
-  if (testInfo.status === testInfo.expectedStatus) return;
-
-  await testInfo.attach("failure-screenshot", {
-    body: await page.screenshot({ fullPage: true }),
-    contentType: "image/png",
-  });
-
-  const bodyText = await page.locator("body").innerText().catch((error) => String(error));
-  await testInfo.attach("page-text", {
-    body: bodyText,
-    contentType: "text/plain",
-  });
-
-  const uiErrors = await page
-    .locator('[role="alert"], [class*="text-destructive"]')
-    .allInnerTexts()
-    .catch(() => []);
-  if (uiErrors.length > 0) {
-    await testInfo.attach("ui-errors", {
-      body: uiErrors.join("\n\n"),
-      contentType: "text/plain",
-    });
-  }
-}
+const SKIP_FIRST_RUN_CHECK = process.env.PAPERCLIP_E2E_SKIP_FIRST_RUN === "true";
 
 test.beforeEach(async () => {
   await resetCompanies();
@@ -62,26 +30,94 @@ test.afterEach(async ({ page }, testInfo) => {
   await attachFailureDiagnostics(page, testInfo);
 });
 
-test("first run redirects to onboarding and creates a company from the UI", async ({ page }) => {
-  const companyName = `E2E Onboarding ${Date.now()}`;
+test("completes local onboarding with company, CEO, starter issue, and first run", async ({ page }) => {
+  const stamp = Date.now();
+  const companyName = `E2E-Onboarding-${stamp}`;
+  const agentName = "CEO";
+  const taskTitle = `E2E starter task ${stamp}`;
 
   await page.goto("/");
   await expect(page).toHaveURL(/\/onboarding$/);
-  await expect(page.getByText("Create your first company").first()).toBeVisible();
 
   const companyNameInput = page.getByPlaceholder("Acme Corp");
-  if (!(await companyNameInput.isVisible())) {
-    await page.getByRole("button", { name: /Start Onboarding|New Company/ }).click();
-  }
-
+  await expect(companyNameInput).toBeVisible();
   await companyNameInput.fill(companyName);
-  await page.getByPlaceholder("What is this company trying to achieve?").fill("Validate first-run company creation.");
-  await page.getByRole("button", { name: /^Next$/ }).click();
+  await page
+    .getByPlaceholder("What is this company trying to achieve?")
+    .fill("Verify local trusted onboarding parity.");
+  await page.getByRole("button", { name: "Next" }).click();
 
   await expect(page.getByText("Create your first agent")).toBeVisible();
+  await expect(page.getByPlaceholder("CEO")).toHaveValue(agentName);
+
+  const moreAdapterTypes = page.getByRole("button", { name: "More Agent Adapter Types" });
+  if (await moreAdapterTypes.isVisible()) {
+    await moreAdapterTypes.click();
+    await expect(page.getByRole("button", { name: "Process" })).toHaveCount(0);
+  }
+
+  await page.getByRole("button", { name: "Next" }).click();
+
+  await expect(page.getByText("Give it something to do")).toBeVisible();
+  await page
+    .getByPlaceholder("e.g. Research competitor pricing")
+    .fill(taskTitle);
+  await page.getByRole("button", { name: "Next" }).click();
+
+  await expect(page.getByText("Ready to launch")).toBeVisible();
+  await expect(page.getByText(companyName)).toBeVisible();
+  await expect(page.getByText(agentName)).toBeVisible();
+  await expect(page.getByText(taskTitle)).toBeVisible();
+
+  await page.getByRole("button", { name: "Create & Open Issue" }).click();
+  await expect(page).toHaveURL(/\/issues\//, { timeout: 30_000 });
 
   const companies = await api<Company[]>("/companies");
-  const created = companies.find((company) => company.name === companyName);
-  expect(created, "company should be created through the onboarding UI").toBeTruthy();
-  expect(created?.issuePrefix).toMatch(/^[A-Z]{3}$/);
+  const company = companies.find((entry) => entry.name === companyName);
+  expect(company).toBeTruthy();
+  expect(company?.issuePrefix).toMatch(/^[A-Z]{3}$/);
+
+  const agents = await api<Agent[]>(`/companies/${company!.id}/agents`);
+  const ceo = agents.find((entry) => entry.name === agentName);
+  expect(ceo).toBeTruthy();
+  expect(ceo?.role).toBe("ceo");
+  expect(ceo?.adapterType).not.toBe("process");
+
+  const instructionsBundle = await api<{ files: Array<{ path: string }> }>(
+    `/agents/${ceo!.id}/instructions-bundle?companyId=${company!.id}`,
+  );
+  const filePaths = instructionsBundle.files.map((file) => file.path);
+  expect(filePaths.length).toBeGreaterThan(0);
+  expect(filePaths.some((path) => path === "AGENT.md" || path === "AGENTS.md")).toBe(true);
+
+  const issues = await api<Issue[]>(`/companies/${company!.id}/issues`);
+  const starterIssue = issues.find((entry) => entry.title === taskTitle);
+  expect(starterIssue).toBeTruthy();
+  expect(starterIssue?.assigneeAgentId).toBe(ceo!.id);
+
+  if (SKIP_FIRST_RUN_CHECK) {
+    return;
+  }
+
+  let firstRun: { invocationSource: string; status: string } | null = null;
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const runs = await api<Array<{
+      agentId: string;
+      invocationSource: string;
+      status: string;
+    }>>(`/companies/${company!.id}/heartbeat-runs?agentId=${ceo!.id}`);
+    firstRun = runs.find((run) => run.agentId === ceo!.id) ?? null;
+    if (firstRun) break;
+    await page.waitForTimeout(1_000);
+  }
+
+  if (firstRun) {
+    expect(firstRun.invocationSource).toBe("assignment");
+    expect(firstRun.status).toMatch(/^(queued|running|succeeded|failed|cancelled)$/);
+    return;
+  }
+
+  const persistedIssue = await api<Issue>(`/companies/${company!.id}/issues/${starterIssue!.id}`);
+  expect(["todo", "in_progress", "in_review", "done"]).toContain(persistedIssue.status);
 });

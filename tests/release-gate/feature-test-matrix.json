@@ -1,0 +1,348 @@
+{
+  "generatedAt": "2026-04-11",
+  "groups": [
+    {
+      "name": "AGENT_MANAGEMENT",
+      "owner": "server-runtime",
+      "verificationPaths": [
+        { "layer": "unit", "path": "apps/server/src/domain/services/invariants.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/agent-lifecycle.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/onboarding.spec.ts" }
+      ]
+    },
+    {
+      "name": "ISSUE_MANAGEMENT",
+      "owner": "server-runtime",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/issue-lifecycle.test.ts" },
+        { "layer": "ui", "path": "apps/ui/src/components/IssueProperties.test.tsx" },
+        { "layer": "e2e", "path": "tests/e2e-browser/issue-workflows.spec.ts" }
+      ]
+    },
+    {
+      "name": "COMPANY_AND_ORGANIZATION",
+      "owner": "server-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/company-lifecycle.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/company-portability.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/onboarding.spec.ts" }
+      ]
+    },
+    {
+      "name": "PROJECT_AND_WORKSPACE",
+      "owner": "server-workspaces",
+      "verificationPaths": [
+        { "layer": "unit", "path": "apps/server/src/domain/services/execution-workspace-service.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/workspace-lifecycle.test.ts" },
+        { "layer": "ui", "path": "apps/ui/src/lib/project-workspaces-tab.test.ts" }
+      ]
+    },
+    {
+      "name": "ROUTINES_AND_SCHEDULING",
+      "owner": "server-workflows",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/routines.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/routine-scheduling.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/routine-crud.spec.ts" }
+      ]
+    },
+    {
+      "name": "AUTH_AND_ACCESS_CONTROL",
+      "owner": "server-auth",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/auth-access-policy.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/auth-access.test.ts" },
+        { "layer": "smoke", "path": "tests/release-smoke/docker-auth-onboarding.spec.ts" }
+      ]
+    },
+    {
+      "name": "INSTANCE_SETTINGS",
+      "owner": "server-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/instance-settings.test.ts" },
+        { "layer": "ui", "path": "apps/ui/src/lib/instance-settings.test.ts" }
+      ]
+    },
+    {
+      "name": "SECRETS_MANAGEMENT",
+      "owner": "server-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/secrets.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/secrets-labels.spec.ts" }
+      ]
+    },
+    {
+      "name": "PLUGIN_MANAGEMENT",
+      "owner": "server-plugins",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/plugin-system.test.ts" }
+      ]
+    },
+    {
+      "name": "PLUGIN_EXECUTION",
+      "owner": "server-plugins",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/plugin-system.test.ts" },
+        { "layer": "workflow", "path": "apps/server/src/workflows/plugin-job.workflow.tsx" }
+      ]
+    },
+    {
+      "name": "PLUGIN_HOST_SERVICES",
+      "owner": "server-plugins",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/plugin-system.test.ts" }
+      ]
+    },
+    {
+      "name": "PLUGIN_SDK_AND_EXAMPLES",
+      "owner": "server-plugins",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/plugin-system.test.ts" }
+      ]
+    },
+    {
+      "name": "ADAPTER_MANAGEMENT",
+      "owner": "server-runtime",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/agent-lifecycle.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/agent-crud-extended.spec.ts" }
+      ]
+    },
+    {
+      "name": "BUILTIN_ADAPTERS",
+      "owner": "server-runtime",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/agent-lifecycle.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/agent-lifecycle.spec.ts" }
+      ]
+    },
+    {
+      "name": "BUDGETS_AND_COSTS",
+      "owner": "server-finance",
+      "verificationPaths": [
+        { "layer": "unit", "path": "apps/server/src/domain/services/budget-service.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/budget-enforcement.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/budgets-costs.spec.ts" }
+      ]
+    },
+    {
+      "name": "APPROVALS",
+      "owner": "server-workflows",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/approvals.test.ts" },
+        { "layer": "workflow", "path": "apps/server/e2e/approval-bridge.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/signoff-policy.spec.ts" }
+      ]
+    },
+    {
+      "name": "GOALS",
+      "owner": "server-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/goals-projects.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/goal-crud.spec.ts" }
+      ]
+    },
+    {
+      "name": "ACTIVITY_AND_AUDIT",
+      "owner": "server-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/dashboard-activity.test.ts" },
+        { "layer": "ui", "path": "apps/ui/src/lib/activity-format.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/activity-inbox.spec.ts" }
+      ]
+    },
+    {
+      "name": "DASHBOARD_AND_ANALYTICS",
+      "owner": "ui",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/dashboard-activity.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/dashboard.spec.ts" }
+      ]
+    },
+    {
+      "name": "HEARTBEAT_AGENT_RUNTIME",
+      "owner": "server-workflows",
+      "verificationPaths": [
+        { "layer": "workflow", "path": "apps/server/e2e/workflow-foundation.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/heartbeat-cancellation.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/core-loop-live-data.spec.ts" }
+      ]
+    },
+    {
+      "name": "FEEDBACK_SYSTEM",
+      "owner": "server-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/full-flow.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/activity-inbox.spec.ts" }
+      ]
+    },
+    {
+      "name": "DOCUMENTS_AND_WORK_PRODUCTS",
+      "owner": "server-workspaces",
+      "verificationPaths": [
+        { "layer": "unit", "path": "apps/server/src/domain/services/work-product-service.test.ts" },
+        { "layer": "integration", "path": "apps/server/e2e/documents-workproducts.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/issue-documents.spec.ts" }
+      ]
+    },
+    {
+      "name": "COMPANY_SKILLS",
+      "owner": "server-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/agent-skills.test.ts" }
+      ]
+    },
+    {
+      "name": "INBOX_AND_NOTIFICATIONS",
+      "owner": "ui",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/inbox-dismissals.test.ts" },
+        { "layer": "ui", "path": "apps/ui/src/pages/Inbox.test.tsx" },
+        { "layer": "e2e", "path": "tests/e2e-browser/activity-inbox.spec.ts" }
+      ]
+    },
+    {
+      "name": "ASSETS_AND_STORAGE",
+      "owner": "server-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/assets-storage.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/company-management.spec.ts" }
+      ]
+    },
+    {
+      "name": "CLI",
+      "owner": "platform-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/auth-access-policy.test.ts" }
+      ]
+    },
+    {
+      "name": "WORKTREE_SYSTEM",
+      "owner": "platform-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/workspace-lifecycle.test.ts" }
+      ]
+    },
+    {
+      "name": "REALTIME_AND_LIVE_UPDATES",
+      "owner": "server-workflows",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/realtime-events.test.ts" },
+        { "layer": "ui", "path": "apps/ui/src/context/LiveUpdatesProvider.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/core-loop-live-data.spec.ts" }
+      ]
+    },
+    {
+      "name": "MCP_SERVER",
+      "owner": "platform-runtime",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/mcp-tools.test.ts" }
+      ]
+    },
+    {
+      "name": "MIDDLEWARE_AND_INFRASTRUCTURE",
+      "owner": "platform-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/auth-access-policy.test.ts" }
+      ]
+    },
+    {
+      "name": "DATABASE_LAYER",
+      "owner": "platform-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/company-portability.test.ts" }
+      ]
+    },
+    {
+      "name": "TELEMETRY",
+      "owner": "platform-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/tests/e2e/observability.spec.ts" }
+      ]
+    },
+    {
+      "name": "HEALTH_AND_STATUS",
+      "owner": "platform-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/health.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/health.spec.ts" }
+      ]
+    },
+    {
+      "name": "CRON_JOB_SYSTEM",
+      "owner": "server-workflows",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/routine-scheduling.test.ts" }
+      ]
+    },
+    {
+      "name": "ORG_CHART",
+      "owner": "ui",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/org-chart.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/company-management.spec.ts" }
+      ]
+    },
+    {
+      "name": "DEPLOYMENT",
+      "owner": "platform-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/auth-access-policy.test.ts" },
+        { "layer": "smoke", "path": "tests/release-smoke/docker-auth-onboarding.spec.ts" }
+      ]
+    },
+    {
+      "name": "BUILT_IN_SKILLS",
+      "owner": "platform-runtime",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/agent-skills.test.ts" }
+      ]
+    },
+    {
+      "name": "UI_INTERACTION",
+      "owner": "ui",
+      "verificationPaths": [
+        { "layer": "ui", "path": "apps/ui/src/components/CommentThread.test.tsx" },
+        { "layer": "ui", "path": "apps/ui/src/components/IssueProperties.test.tsx" },
+        { "layer": "e2e", "path": "tests/e2e-browser/navigation.spec.ts" }
+      ]
+    },
+    {
+      "name": "LABELS",
+      "owner": "server-core",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/labels-inbox.test.ts" },
+        { "layer": "e2e", "path": "tests/e2e-browser/secrets-labels.spec.ts" }
+      ]
+    },
+    {
+      "name": "LLM_TEXT_REFLECTION",
+      "owner": "server-runtime",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/workflow-foundation.test.ts" },
+        { "layer": "ui", "path": "apps/ui/src/lib/transcriptPresentation.test.ts" }
+      ]
+    },
+    {
+      "name": "GITHUB_INTEGRATION",
+      "owner": "platform-runtime",
+      "verificationPaths": [
+        { "layer": "integration", "path": "apps/server/e2e/company-portability.test.ts" }
+      ]
+    }
+  ],
+  "knownGaps": [
+    {
+      "summary": "CLI command parity remains partial; only CLI auth route contracts are currently in gate coverage.",
+      "tickets": [".smithers/tickets/041-cli-parity.md", ".smithers/tickets/088-e2e-cli-commands.md"]
+    },
+    {
+      "summary": "Advanced worktree lifecycle parity remains partial and is tracked separately.",
+      "tickets": [".smithers/tickets/015-portability-cli-worktrees-mcp.md", ".smithers/tickets/089-e2e-worktree-system.md"]
+    },
+    {
+      "summary": "Deployment matrix beyond authenticated onboarding smoke (backup/restore, external DB, hardened exposure) is still tracked by hardening tickets.",
+      "tickets": [".smithers/tickets/016-deployment-release-hardening.md", ".smithers/tickets/093-e2e-deployment-modes.md"]
+    }
+  ]
+}

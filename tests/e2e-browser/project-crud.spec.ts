@@ -41,6 +41,10 @@ test("creates a project from the UI dialog and verifies via API", async ({ page 
   await dialog.getByRole("button", { name: /Create/i }).click();
 
   // Verify the project was created via API
-  const projects = await api<Project[]>(`/companies/${company.id}/projects`);
-  expect(projects.some((p) => p.name === projectName)).toBe(true);
+  await expect
+    .poll(async () => {
+      const projects = await api<Project[]>(`/companies/${company.id}/projects`);
+      return projects.some((project) => project.name === projectName);
+    })
+    .toBe(true);
 });

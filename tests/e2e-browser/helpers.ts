@@ -1,6 +1,6 @@
 import type { Page, TestInfo } from "@playwright/test";
 
-export const API_BASE = "http://localhost:3100/api";
+export const API_BASE = process.env.PAPERCLIP_E2E_API_BASE ?? "http://localhost:3100/api";
 
 // ─── Types ───────────────────────────────────────────────────────────
 export type Company = { id: string; name: string; issuePrefix: string };

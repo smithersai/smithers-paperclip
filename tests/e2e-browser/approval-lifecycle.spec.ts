@@ -25,8 +25,12 @@ test("shows pending approval in list and approves it", async ({ page }) => {
   await page.getByRole("button", { name: /Approve/i }).first().click();
 
   // Verify via API
-  const updated = await api<Approval>(`/companies/${company.id}/approvals/${approval.id}`);
-  expect(updated.status).toBe("approved");
+  await expect
+    .poll(async () => {
+      const updated = await api<Approval>(`/companies/${company.id}/approvals/${approval.id}`);
+      return updated.status;
+    })
+    .toBe("approved");
 });
 
 test("rejects a pending approval via the API and UI reflects it", async ({ page }) => {

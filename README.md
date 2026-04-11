@@ -2,7 +2,7 @@
 
 A [Paperclip](https://github.com/nichochar/paperclip) clone built with [Smithers](https://smithers.sh).
 
-> **Warning: AI-generated slop fork.** This project was built almost entirely by AI agents (see below) and has not been extensively used by anyone — including [the creator](https://github.com/fucory). It has E2E tests and mostly works, but could easily have bugs, dead code paths, or subtle issues. Use at your own risk and expect rough edges.
+> **Warning: AI-generated slop fork.** This project was built almost entirely by AI agents (see below) and has not been extensively used by anyone — including [the creator](https://github.com/roninjin10). It has E2E tests and mostly works, but could easily have bugs, dead code paths, or subtle issues. Use at your own risk and expect rough edges.
 
 ## How we built it
 

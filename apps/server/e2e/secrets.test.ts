@@ -1,33 +1,12 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { setupTestApp, type TestContext } from "./helpers.js";
-import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-
-const serverDir = fileURLToPath(new URL("../../server", import.meta.url));
-const dbPath = fileURLToPath(new URL("../../server/.paperclip-test/paperclip.db", import.meta.url));
-
-function ensureSecretsSchema() {
-  const script = `
-    import { Database } from "bun:sqlite";
-    const db = new Database(process.env.DB_PATH);
-    const columns = new Set(db.prepare("PRAGMA table_info(company_secrets)").all().map((row) => row.name));
-    if (!columns.has("latest_version")) {
-      db.exec("ALTER TABLE company_secrets ADD COLUMN latest_version INTEGER NOT NULL DEFAULT 0");
-    }
-    if (!columns.has("created_by_user_id")) {
-      db.exec("ALTER TABLE company_secrets ADD COLUMN created_by_user_id TEXT");
-    }
-    db.close();
-  `;
-
-  execFileSync("bun", ["-e", script], {
-    cwd: serverDir,
-    env: { ...process.env, DB_PATH: dbPath },
-  });
-}
 
 describe("Secrets Management", () => {
   let ctx: TestContext;
+
+  beforeAll(async () => {
+    ctx = await setupTestApp();
+  });
 
   afterAll(() => {
     ctx.cleanup();
@@ -35,10 +14,6 @@ describe("Secrets Management", () => {
 
   let companyId: string;
   let secretId: string;
-
-  beforeAll(() => {
-    ensureSecretsSchema();
-  });
 
   it("setup: create a company", async () => {
     const res = await ctx.request.post("/api/companies", {

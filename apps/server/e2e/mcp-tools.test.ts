@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { setupTestApp, type TestContext } from "./helpers.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
@@ -139,12 +139,12 @@ describe("Product MCP tools", () => {
 
   let client: McpTestClient;
 
-  test.beforeEach(async () => {
+  beforeEach(async () => {
     client = new McpTestClient();
     await client.initialize();
   });
 
-  test.afterEach(() => {
+  afterEach(() => {
     client.close();
   });
 

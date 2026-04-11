@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, test, expect, beforeAll, afterAll } from "vitest";
 import { setupTestApp, type TestContext } from "./helpers.js";
 
 describe("Sidebar Badges Detail", () => {

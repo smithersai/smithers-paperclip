@@ -1,8 +1,8 @@
 // smithers-source: generated
 // smithers-display-name: Design Review
-/** @jsxImportSource smithers-orchestrator */
-import { createSmithers } from "smithers-orchestrator";
-import { Loop, Sequence, Task } from "smithers-orchestrator";
+/** @jsxImportSource smthrs */
+import { createSmithers } from "smthrs";
+import { Loop, Sequence, Task } from "smthrs";
 import { z } from "zod/v4";
 import { agents, providers } from "../agents";
 import { reviewOutputSchema } from "../components/Review";

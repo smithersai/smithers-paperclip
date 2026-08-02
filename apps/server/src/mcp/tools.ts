@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { defineTool } from "smithers-orchestrator";
+import { defineTool } from "smthrs";
 import { z } from "zod";
 
 import type { ServerConfig } from "../config.js";

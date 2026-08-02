@@ -1,5 +1,5 @@
-/** @jsxImportSource smithers-orchestrator */
-import { Approval, WaitForEvent } from "smithers-orchestrator";
+/** @jsxImportSource smthrs */
+import { Approval, WaitForEvent } from "smthrs";
 import { Workflow, Task, Sequence, Loop, smithers, outputs } from "./schemas.js";
 import { issueService } from "../domain/services/issue-service.js";
 

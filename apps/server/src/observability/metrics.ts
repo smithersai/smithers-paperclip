@@ -5,7 +5,7 @@ let _smithersMetrics: any;
 
 try {
   // Use a variable so Bun doesn't statically analyze the import away
-  const modPath = "smithers-orchestrator/observability";
+  const modPath = "smthrs/observability";
   const mod = await import(/* @vite-ignore */ modPath);
   _renderPrometheusMetrics = mod.renderPrometheusMetrics;
   _smithersMetrics = mod.smithersMetrics;

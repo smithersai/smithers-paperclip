@@ -9,7 +9,7 @@
     "workflow:implement": "smithers workflow implement"
   },
   "dependencies": {
-    "smithers-orchestrator": "latest",
+    "smthrs": "latest",
     "zod": "4.0.0"
   },
   "devDependencies": {

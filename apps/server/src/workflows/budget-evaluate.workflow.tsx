@@ -1,4 +1,4 @@
-/** @jsxImportSource smithers-orchestrator */
+/** @jsxImportSource smthrs */
 import { Workflow, Task, smithers, outputs } from "./schemas.js";
 import { budgetService } from "../domain/services/budget-service.js";
 

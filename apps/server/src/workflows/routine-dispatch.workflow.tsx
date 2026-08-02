@@ -1,4 +1,4 @@
-/** @jsxImportSource smithers-orchestrator */
+/** @jsxImportSource smthrs */
 import { Workflow, Task, smithers, outputs } from "./schemas.js";
 import { routineService } from "../domain/services/routine-service.js";
 

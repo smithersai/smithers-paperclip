@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createSmithers, runWorkflow } from "smithers-orchestrator";
+import { createSmithers, runWorkflow } from "smthrs";
 import { z } from "zod";
 import { getSqlite } from "../domain/db/client.js";
 import type { LoadedPluginMetadata, PluginToolManifest } from "./loader.js";

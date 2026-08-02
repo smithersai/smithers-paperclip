@@ -1,4 +1,4 @@
-/** @jsxImportSource smithers-orchestrator */
+/** @jsxImportSource smthrs */
 import { randomUUID } from "node:crypto";
 import { resolveConfig } from "../config.js";
 import { listDuePluginJobs } from "../plugins/runtime.js";

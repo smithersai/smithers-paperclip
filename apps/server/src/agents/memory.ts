@@ -10,7 +10,7 @@ import {
   namespaceToString,
   type MemoryNamespace,
   type RetrievalResult,
-} from "smithers-orchestrator";
+} from "smthrs";
 import { getSqlite } from "../domain/db/client.js";
 
 type MemoryRuntime = {

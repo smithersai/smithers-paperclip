@@ -11,7 +11,7 @@ export default defineConfig({
     server: {
       deps: {
         external: [/^bun:/],
-        inline: [/smithers-orchestrator/, /zod/],
+        inline: [/smthrs/, /zod/],
       },
     },
   },

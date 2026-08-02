@@ -1,4 +1,4 @@
-/** @jsxImportSource smithers-orchestrator */
+/** @jsxImportSource smthrs */
 import { resolveConfig } from "../config.js";
 import { getSqlite } from "../domain/db/client.js";
 import { heartbeatRunIdFromWakeupRequest } from "./ids.js";

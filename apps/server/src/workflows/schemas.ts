@@ -1,4 +1,4 @@
-import { createSmithers } from "smithers-orchestrator";
+import { createSmithers } from "smthrs";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { z } from "zod";

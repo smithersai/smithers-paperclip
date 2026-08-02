@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { stat, readFile } from "node:fs/promises";
 import { resolve, relative, sep } from "node:path";
-import { defineTool, getDefinedToolMetadata } from "smithers-orchestrator";
+import { defineTool, getDefinedToolMetadata } from "smthrs";
 import { pluginManifestV1Schema } from "@paperclipai/shared";
 import { z } from "zod";
 import { executePluginTool } from "./sandbox.js";

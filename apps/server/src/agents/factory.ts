@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import type { AgentCapabilityRegistry, AgentLike } from "smithers-orchestrator";
+import type { AgentCapabilityRegistry, AgentLike } from "smthrs";
 import { spawn } from "node:child_process";
 import { access, constants as fsConstants, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -96,7 +96,7 @@ let smithersBuiltins: SmithersBuiltins | null = null;
 function loadSmithersBuiltins(): SmithersBuiltins {
   if (smithersBuiltins) return smithersBuiltins;
 
-  const moduleExports = require("smithers-orchestrator") as Record<string, unknown>;
+  const moduleExports = require("smthrs") as Record<string, unknown>;
   smithersBuiltins = {
     ClaudeCodeAgent: moduleExports.ClaudeCodeAgent as SmithersBuiltins["ClaudeCodeAgent"],
     CodexAgent: moduleExports.CodexAgent as SmithersBuiltins["CodexAgent"],

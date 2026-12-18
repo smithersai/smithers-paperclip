@@ -27,8 +27,8 @@ export const ToggleSwitch = React.forwardRef<
         data-slot="toggle"
         disabled={disabled}
         className={cn(
-          "relative inline-flex shrink-0 items-center rounded-full transition-colors",
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+          "relative inline-flex shrink-0 items-center rounded-full ring-1 ring-inset ring-foreground/20 transition-colors",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
           "disabled:cursor-not-allowed disabled:opacity-50",
           // Track: larger on mobile (<640px), standard on desktop
           isLg ? "h-7 w-12 sm:h-6 sm:w-11" : "h-6 w-10 sm:h-5 sm:w-9",
@@ -43,11 +43,11 @@ export const ToggleSwitch = React.forwardRef<
             "pointer-events-none inline-block rounded-full bg-white shadow-sm transition-transform",
             // Thumb
             isLg ? "size-5.5 sm:size-5" : "size-4.5 sm:size-3.5",
-            // Slide position
+            // Match the inset on both sides for either size.
             checked
               ? isLg
-                ? "translate-x-5 sm:translate-x-5"
-                : "translate-x-5 sm:translate-x-4.5"
+                ? "translate-x-6 sm:translate-x-5.5"
+                : "translate-x-5"
               : "translate-x-0.5",
           )}
         />

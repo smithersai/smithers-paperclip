@@ -219,6 +219,35 @@
   background: oklch(0.5 0 0) !important;
 }
 
+/* Reserve space for the close control only when a dialog has one. */
+[data-slot="dialog-content"]:has(> [data-slot="dialog-close"]) > [data-slot="dialog-header"] {
+  padding-inline-end: 1.75rem;
+}
+
+@media (forced-colors: active) {
+  [data-slot]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  [data-slot="toggle"] { border: 1px solid ButtonText; }
+  [data-slot="toggle"] > span { background: ButtonText; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is([data-slot="dialog-overlay"], [data-slot="dialog-content"], [data-slot="sheet-overlay"], [data-slot="sheet-content"]) {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  [data-slot="toggle"],
+  [data-slot="toggle"] > span,
+  [data-slot="tabs-trigger"],
+  [data-slot="button"] {
+    transition: none;
+  }
+}
+
 /* Expandable dialog transition for max-width changes */
 [data-slot="dialog-content"] {
   transition: max-width 200ms cubic-bezier(0.16, 1, 0.3, 1);

@@ -6,7 +6,7 @@
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
-import type { SmithersWorkflow } from "smithers-orchestrator";
+import type { SmithersWorkflow } from "smthrs";
 import { resolveConfig } from "../../config.js";
 import { getSqlite } from "../db/client.js";
 import { toCamel, parseJson, nowEpoch, buildSetClause } from "./helpers.js";

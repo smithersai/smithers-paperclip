@@ -6,7 +6,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { defineTool } from "smithers-orchestrator";
+import { defineTool } from "smthrs";
 import { z } from "zod";
 import { getSqlite } from "../domain/db/client.js";
 import { issueService } from "../domain/services/issue-service.js";

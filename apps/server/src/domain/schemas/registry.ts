@@ -1,5 +1,5 @@
-import { createSmithers } from "smithers-orchestrator";
-import type { CreateSmithersApi } from "smithers-orchestrator";
+import { createSmithers } from "smthrs";
+import type { CreateSmithersApi } from "smthrs";
 import { z } from "zod";
 import { productSchemas } from "./index.js";
 

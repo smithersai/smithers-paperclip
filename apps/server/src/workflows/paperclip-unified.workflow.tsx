@@ -1,4 +1,4 @@
-/** @jsxImportSource smithers-orchestrator */
+/** @jsxImportSource smthrs */
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
@@ -14,7 +14,7 @@ import {
   TryCatchFinally,
   Worktree,
   type AgentLike,
-} from "smithers-orchestrator";
+} from "smthrs";
 import { resolveConfig } from "../config.js";
 import { fromAgentRecord } from "../agents/factory.js";
 import {

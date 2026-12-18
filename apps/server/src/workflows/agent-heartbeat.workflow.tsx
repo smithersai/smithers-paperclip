@@ -1,7 +1,7 @@
-/** @jsxImportSource smithers-orchestrator */
+/** @jsxImportSource smthrs */
 import { randomUUID } from "node:crypto";
 import { Workflow, Task, Sequence, smithers, outputs } from "./schemas.js";
-import { TryCatchFinally } from "smithers-orchestrator";
+import { TryCatchFinally } from "smthrs";
 import { fromAgentRecord } from "../agents/factory.js";
 import {
   applyRuntimeSessionHint,
@@ -22,7 +22,7 @@ import {
   setWakeupRequestStatus,
 } from "./run-finalizers.js";
 import { withWorkflowTaskIdempotency } from "./task-idempotency.js";
-import type { AgentLike } from "smithers-orchestrator";
+import type { AgentLike } from "smthrs";
 
 // Input type
 type HeartbeatInput = {

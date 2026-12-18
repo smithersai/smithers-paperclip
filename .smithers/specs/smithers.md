@@ -29,7 +29,7 @@ That loop continues until the workflow finishes, fails, pauses for human input, 
 ## Installation & Setup
 
 ```bash
-bunx smithers-orchestrator init
+bunx smthrs init
 ```
 
 Scaffolds `.smithers/` with workflows, prompts, components, agent config, and TypeScript config.
@@ -37,7 +37,7 @@ Scaffolds `.smithers/` with workflows, prompts, components, agent config, and Ty
 ### Manual JSX project:
 
 ```bash
-bun add smithers-orchestrator ai @ai-sdk/anthropic zod
+bun add smthrs ai @ai-sdk/anthropic zod
 bun add -d typescript @types/bun @types/ws @types/diff
 ```
 
@@ -50,7 +50,7 @@ bun add -d typescript @types/bun @types/ws @types/diff
     "module": "ESNext",
     "moduleResolution": "bundler",
     "jsx": "react-jsx",
-    "jsxImportSource": "smithers-orchestrator",
+    "jsxImportSource": "smthrs",
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true
@@ -62,7 +62,7 @@ bun add -d typescript @types/bun @types/ws @types/diff
 
 ```ts
 // preload.ts
-import { mdxPlugin } from "smithers-orchestrator";
+import { mdxPlugin } from "smthrs";
 mdxPlugin();
 ```
 
@@ -83,8 +83,8 @@ preload = ["./preload.ts"]
 ### Basic Shape
 
 ```tsx
-/** @jsxImportSource smithers-orchestrator */
-import { createSmithers, Sequence, Task } from "smithers-orchestrator";
+/** @jsxImportSource smthrs */
+import { createSmithers, Sequence, Task } from "smthrs";
 import { ToolLoopAgent as Agent } from "ai";
 import { anthropic } from "@ai-sdk/anthropic";
 import { z } from "zod";
@@ -313,7 +313,7 @@ const latestDraft = ctx.latest("draft", "write");
 First-class durable approval node. Pauses workflow until human approves or denies.
 
 ```tsx
-import { Approval, approvalDecisionSchema } from "smithers-orchestrator";
+import { Approval, approvalDecisionSchema } from "smthrs";
 
 <Approval
   id="approve-deploy"
@@ -765,7 +765,7 @@ Every completed task writes its output to SQLite immediately. Approval gates sur
 ### SDK Agents (API billing)
 
 ```ts
-import { AnthropicAgent, OpenAIAgent, tools } from "smithers-orchestrator";
+import { AnthropicAgent, OpenAIAgent, tools } from "smthrs";
 import { stepCountIs } from "ai";
 
 const claude = new AnthropicAgent({
@@ -786,7 +786,7 @@ const codex = new OpenAIAgent({
 ### CLI Agents (subscription-based)
 
 ```ts
-import { ClaudeCodeAgent, CodexAgent, GeminiAgent, PiAgent, KimiAgent } from "smithers-orchestrator";
+import { ClaudeCodeAgent, CodexAgent, GeminiAgent, PiAgent, KimiAgent } from "smthrs";
 
 const claude = new ClaudeCodeAgent({
   model: "claude-opus-4-6",
@@ -815,7 +815,7 @@ const codex = new CodexAgent({
 ### Built-in Tools
 
 ```ts
-import { tools, read, write, edit, grep, bash } from "smithers-orchestrator";
+import { tools, read, write, edit, grep, bash } from "smthrs";
 ```
 
 | Tool | Purpose |
@@ -831,7 +831,7 @@ All sandboxed to `rootDir`. Network blocked by default in `bash`.
 ### Custom Tools (defineTool)
 
 ```ts
-import { defineTool } from "smithers-orchestrator";
+import { defineTool } from "smthrs";
 import { z } from "zod";
 
 const placeOrder = defineTool({
@@ -987,7 +987,7 @@ Each row keyed by `(runId, nodeId, iteration)`.
 ## runWorkflow — Programmatic API
 
 ```ts
-import { runWorkflow } from "smithers-orchestrator";
+import { runWorkflow } from "smthrs";
 import workflow from "./workflow";
 
 const result = await runWorkflow(workflow, {
@@ -1023,7 +1023,7 @@ type RunResult = {
 ### HTTP Server (Multi-Workflow)
 
 ```ts
-import { startServer } from "smithers-orchestrator";
+import { startServer } from "smthrs";
 const server = startServer({ port: 7331, db, authToken: "sk-secret", rootDir: process.cwd() });
 ```
 
@@ -1049,7 +1049,7 @@ Routes: `/`, `/events`, `/approve/:nodeId`, `/deny/:nodeId`, `/cancel`, `/health
 Long-lived remote control for bots, dashboards, webhook receivers, schedulers.
 
 ```ts
-import { Gateway } from "smithers-orchestrator";
+import { Gateway } from "smthrs";
 
 const gateway = new Gateway({
   auth: { mode: "token", tokens: { "op-token": { role: "operator", scopes: ["*"] } } },
@@ -1142,7 +1142,7 @@ Smithers captures snapshots at every frame commit. You can:
 Attach evaluation functions to tasks. Scores persisted to `_smithers_scorers`.
 
 ```tsx
-import { schemaAdherenceScorer, latencyScorer, relevancyScorer } from "smithers-orchestrator/scorers";
+import { schemaAdherenceScorer, latencyScorer, relevancyScorer } from "smthrs/scorers";
 
 <Task
   id="analyze"
@@ -1337,7 +1337,7 @@ Edit prompts, config, agents, or component structure while running. In-flight ta
 Build workflows from non-TSX sources using the host node JSON protocol.
 
 ```ts
-import { createPythonWorkflow } from "smithers-orchestrator/external";
+import { createPythonWorkflow } from "smthrs/external";
 
 const workflow = createPythonWorkflow({
   scriptPath: "./workflow.py",
@@ -1352,7 +1352,7 @@ Python script reads `SerializedCtx` from stdin, writes `HostNodeJson` tree to st
 ## renderFrame — Preview Without Executing
 
 ```ts
-import { renderFrame } from "smithers-orchestrator";
+import { renderFrame } from "smthrs";
 
 const snapshot = await renderFrame(workflow, {
   runId: "preview",
@@ -2905,7 +2905,7 @@ smithers up workflow.tsx --serve --port 3000 --host 0.0.0.0 --auth-token sk-secr
 ### Programmatic
 
 ```ts
-import { createServeApp } from "smithers-orchestrator/serve";
+import { createServeApp } from "smthrs/serve";
 
 const app = createServeApp({
   workflow,

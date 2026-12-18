@@ -1,4 +1,4 @@
-/** @jsxImportSource smithers-orchestrator */
+/** @jsxImportSource smthrs */
 import { Workflow, Task, smithers, outputs } from "./schemas.js";
 import { portabilityService, type CollisionStrategy, type PortabilityInclude } from "../domain/services/portability-service.js";
 

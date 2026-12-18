@@ -1,4 +1,4 @@
-import { Gateway } from "smithers-orchestrator";
+import { Gateway } from "smthrs";
 import paperclipUnified from "./paperclip-unified.workflow.js";
 import agentHeartbeat from "./agent-heartbeat.workflow.js";
 import agentWakeupDrain from "./agent-wakeup-drain.workflow.js";

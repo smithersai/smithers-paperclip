@@ -1,4 +1,4 @@
-import { Gateway } from "smithers-orchestrator";
+import { Gateway } from "smthrs";
 import type { ServerConfig } from "../config.js";
 import { routineService } from "../domain/services/routine-service.js";
 import { registerWorkflows } from "./index.js";

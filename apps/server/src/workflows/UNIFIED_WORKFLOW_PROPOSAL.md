@@ -176,7 +176,7 @@ Prefer explicit `route` from trusted server call sites. Use classification only 
 This is implementation-shaped pseudocode. The exact `DecisionTable` and `ClassifyAndRoute` prop names should track the Smithers runtime API, but the tree shape is the intended architecture.
 
 ```tsx
-/** @jsxImportSource smithers-orchestrator */
+/** @jsxImportSource smthrs */
 import {
   Approval,
   ClassifyAndRoute,
@@ -185,7 +185,7 @@ import {
   Signal,
   Subflow,
   TryCatchFinally,
-} from "smithers-orchestrator";
+} from "smthrs";
 import {
   Workflow,
   Task,

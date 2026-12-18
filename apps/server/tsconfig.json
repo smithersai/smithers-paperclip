@@ -9,7 +9,7 @@
     "outDir": "dist",
     "rootDir": "src",
     "jsx": "react-jsx",
-    "jsxImportSource": "smithers-orchestrator"
+    "jsxImportSource": "smthrs"
   },
   "include": ["src"],
   "exclude": ["src/**/*.test.ts"]

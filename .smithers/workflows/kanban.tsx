@@ -1,6 +1,6 @@
 // smithers-display-name: Kanban
-/** @jsxImportSource smithers-orchestrator */
-import { createSmithers, Sequence, Parallel, Loop, Worktree } from "smithers-orchestrator";
+/** @jsxImportSource smthrs */
+import { createSmithers, Sequence, Parallel, Loop, Worktree } from "smthrs";
 import { z } from "zod/v4";
 import { agents } from "../agents";
 import { ValidationLoop, implementOutputSchema, validateOutputSchema } from "../components/ValidationLoop";

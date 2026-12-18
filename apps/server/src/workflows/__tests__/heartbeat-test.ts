@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createServer } from "node:net";
 import { Hono } from "hono";
 import { Database } from "bun:sqlite";
-import type { SmithersEvent } from "smithers-orchestrator";
+import type { SmithersEvent } from "smthrs";
 import type { ServerConfig } from "../../config.js";
 import { initDatabase, closeDatabase } from "../../domain/db/client.js";
 import { migrateDatabase } from "../../domain/db/migrate.js";
@@ -28,7 +28,7 @@ export async function main() {
     await migrateDatabase(db);
     const ids = seedBaseRecords(db);
 
-    const { runWorkflow } = await import("smithers-orchestrator");
+    const { runWorkflow } = await import("smthrs");
     const workflow = (await import("../agent-heartbeat.workflow.js")).default;
 
     const directIssueId = "issue-direct";

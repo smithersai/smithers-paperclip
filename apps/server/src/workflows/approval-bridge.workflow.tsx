@@ -1,5 +1,5 @@
-/** @jsxImportSource smithers-orchestrator */
-import { Approval } from "smithers-orchestrator";
+/** @jsxImportSource smthrs */
+import { Approval } from "smthrs";
 import { Workflow, Task, Sequence, smithers, outputs } from "./schemas.js";
 import { getSqlite } from "../domain/db/client.js";
 

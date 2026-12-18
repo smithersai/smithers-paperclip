@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=26.15.1"
   },
-  "packageManager": "pnpm@9.15.4",
+  "packageManager": "pnpm@12.30.1",
   "scripts": {
     "dev": "concurrently -n api,ui -c blue,green \"cd apps/server && bun src/index.ts\" \"pnpm --filter @paperclipai/ui dev\"",
     "build": "pnpm typecheck && pnpm -r build",
@@ -30,9 +30,9 @@
     "clean": "rm -rf apps/server/.paperclip apps/server/.paperclip-test apps/server/dist apps/ui/ui/dist"
   },
   "devDependencies": {
-    "@playwright/test": "^1.59.1",
-    "concurrently": "^9.2.1",
-    "typescript": "^5.7.3",
-    "vitest": "^3.0.5"
+    "@playwright/test": "^1.66.1",
+    "concurrently": "^10.1.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }

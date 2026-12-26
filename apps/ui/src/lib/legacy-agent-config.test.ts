@@ -38,3 +38,14 @@ describe("legacy agent config helpers", () => {
     ).toBe(true);
   });
 });
+
+describe("legacy working directory field", () => {
+  it("stays hidden for an array-valued cwd on edit forms", () => {
+    expect(
+      shouldShowLegacyWorkingDirectoryField({
+        isCreate: false,
+        adapterConfig: { cwd: ["/tmp/workspace"] },
+      }),
+    ).toBe(false);
+  });
+});

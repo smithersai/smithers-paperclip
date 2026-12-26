@@ -48,3 +48,18 @@ describe("parseOpenCodeJsonl", () => {
     expect(isOpenCodeUnknownSessionError("all good", "")).toBe(false);
   });
 });
+
+describe("parseOpenCodeJsonl error handling", () => {
+  it("uses the nested error message when the top-level message is blank", () => {
+    const stdout = JSON.stringify({
+      type: "error",
+      error: {
+        message: "   ",
+        data: { message: "  model unavailable  " },
+        name: "ProviderError",
+      },
+    });
+
+    expect(parseOpenCodeJsonl(stdout).errorMessage).toBe("model unavailable");
+  });
+});

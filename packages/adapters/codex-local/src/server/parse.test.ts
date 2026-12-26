@@ -48,3 +48,22 @@ describe("isCodexUnknownSessionError", () => {
     expect(isCodexUnknownSessionError("", "model overloaded")).toBe(false);
   });
 });
+
+it("preserves omitted token counts when a later turn reports zero output tokens", () => {
+  const stdout = [
+    JSON.stringify({
+      type: "turn.completed",
+      usage: { input_tokens: 10, cached_input_tokens: 2, output_tokens: 4 },
+    }),
+    JSON.stringify({
+      type: "turn.completed",
+      usage: { output_tokens: 0 },
+    }),
+  ].join("\n");
+
+  expect(parseCodexJsonl(stdout).usage).toEqual({
+    inputTokens: 10,
+    cachedInputTokens: 2,
+    outputTokens: 0,
+  });
+});

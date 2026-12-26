@@ -50,3 +50,17 @@ describe("resolveSessionKey", () => {
     ).toBe("agent:meridian:paperclip");
   });
 });
+
+describe("resolveSessionKey fallback", () => {
+  it("uses the configured session key when issue strategy has no issue ID", () => {
+    expect(
+      resolveSessionKey({
+        strategy: "issue",
+        configuredSessionKey: "triage",
+        agentId: "meridian",
+        runId: "run-123",
+        issueId: null,
+      }),
+    ).toBe("agent:meridian:triage");
+  });
+});

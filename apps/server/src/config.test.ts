@@ -88,3 +88,10 @@ describe("resolveConfig", () => {
     rmSync(workspace, { recursive: true, force: true });
   });
 });
+
+describe("resolveConfig boolean values", () => {
+  it("accepts trimmed, case-insensitive telemetry values", () => {
+    expect(resolveConfig({ TELEMETRY: " YES " }).telemetry).toBe(true);
+    expect(resolveConfig({ TELEMETRY: " OFF " }).telemetry).toBe(false);
+  });
+});

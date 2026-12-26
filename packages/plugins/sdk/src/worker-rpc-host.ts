@@ -40,6 +40,7 @@ import { fileURLToPath } from "node:url";
 
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 
+import { allowsEvent } from "./event-filter.js";
 import type { PaperclipPlugin } from "./define-plugin.js";
 import type {
   PluginHealthDiagnostics,
@@ -1050,35 +1051,6 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       throw new Error(`No tool handler registered for "${params.toolName}"`);
     }
     return entry.fn(params.parameters, params.runContext);
-  }
-
-  // -----------------------------------------------------------------------
-  // Event filter helper
-  // -----------------------------------------------------------------------
-
-  function allowsEvent(filter: EventFilter, event: PluginEvent): boolean {
-    const payload = event.payload as Record<string, unknown> | undefined;
-
-    if (filter.companyId !== undefined) {
-      const companyId = event.companyId ?? String(payload?.companyId ?? "");
-      if (companyId !== filter.companyId) return false;
-    }
-
-    if (filter.projectId !== undefined) {
-      const projectId = event.entityType === "project"
-        ? event.entityId
-        : String(payload?.projectId ?? "");
-      if (projectId !== filter.projectId) return false;
-    }
-
-    if (filter.agentId !== undefined) {
-      const agentId = event.entityType === "agent"
-        ? event.entityId
-        : String(payload?.agentId ?? "");
-      if (agentId !== filter.agentId) return false;
-    }
-
-    return true;
   }
 
   // -----------------------------------------------------------------------

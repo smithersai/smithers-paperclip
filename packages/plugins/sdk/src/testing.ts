@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { allowsEvent } from "./event-filter.js";
 import type {
   PaperclipPluginManifestV1,
   PluginCapability,
@@ -92,14 +93,6 @@ function normalizeScope(input: ScopeKey): Required<Pick<ScopeKey, "scopeKind" | 
 function stateMapKey(input: ScopeKey): string {
   const normalized = normalizeScope(input);
   return `${normalized.scopeKind}|${normalized.scopeId ?? ""}|${normalized.namespace}|${normalized.stateKey}`;
-}
-
-function allowsEvent(filter: EventFilter | undefined, event: PluginEvent): boolean {
-  if (!filter) return true;
-  if (filter.companyId && filter.companyId !== String((event.payload as Record<string, unknown> | undefined)?.companyId ?? "")) return false;
-  if (filter.projectId && filter.projectId !== String((event.payload as Record<string, unknown> | undefined)?.projectId ?? "")) return false;
-  if (filter.agentId && filter.agentId !== String((event.payload as Record<string, unknown> | undefined)?.agentId ?? "")) return false;
-  return true;
 }
 
 function requireCapability(manifest: PaperclipPluginManifestV1, allowed: Set<PluginCapability>, capability: PluginCapability) {
@@ -676,7 +669,8 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       const event: PluginEvent = {
         eventId: base?.eventId ?? randomUUID(),
         eventType,
-        companyId: base?.companyId ?? "test-company",
+        // Older fixtures supply the company only in the payload.
+        companyId: base?.companyId ?? String((payload as { companyId?: unknown } | null)?.companyId ?? "test-company"),
         occurredAt: base?.occurredAt ?? new Date().toISOString(),
         actorId: base?.actorId,
         actorType: base?.actorType,
@@ -691,7 +685,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         const wildcardPluginOne = String(handler.name).endsWith(".*")
           && String(event.eventType).startsWith(String(handler.name).slice(0, -1));
         if (!exactMatch && !wildcardPluginAll && !wildcardPluginOne) continue;
-        if (!allowsEvent(handler.filter, event)) continue;
+        if (handler.filter && !allowsEvent(handler.filter, event)) continue;
         await handler.fn(event);
       }
     },

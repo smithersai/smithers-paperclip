@@ -2,7 +2,8 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
 
 const VALID_TEMPLATES = ["default", "connector", "workspace"] as const;
 type PluginTemplate = (typeof VALID_TEMPLATES)[number];
@@ -62,12 +63,15 @@ function toPosixPath(value: string): string {
   return value.split(path.sep).join("/");
 }
 
-function formatFileDependency(absPath: string): string {
-  return `file:${toPosixPath(path.resolve(absPath))}`;
-}
-
-function getLocalSdkPackagePath(): string {
-  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "sdk");
+function getLocalSdkPackagePath(explicitPath?: string): string {
+  const sdkPath = explicitPath
+    ? path.resolve(explicitPath)
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "sdk");
+  const manifest = path.join(sdkPath, "package.json");
+  if (!fs.existsSync(manifest) || JSON.parse(fs.readFileSync(manifest, "utf8"))?.name !== "@paperclipai/plugin-sdk") {
+    throw new Error("Could not find the Paperclip plugin SDK. Pass --sdk-path <paperclip-checkout>/packages/plugins/sdk or set sdkPath.");
+  }
+  return sdkPath;
 }
 
 function getRepoRootFromSdkPath(sdkPath: string): string {
@@ -135,17 +139,30 @@ export function scaffoldPluginProject(options: ScaffoldPluginOptions): string {
     throw new Error(`Directory already exists: ${outputDir}`);
   }
 
+  const localSdkPath = getLocalSdkPackagePath(options.sdkPath);
+  const parent = path.dirname(outputDir);
+  fs.mkdirSync(parent, { recursive: true });
+  // Build beside the target so even a failed second pack leaves the destination available for a retry.
+  const stagingDir = fs.mkdtempSync(path.join(parent, ".paperclip-plugin-"));
+  try {
+    const project = path.join(stagingDir, "project");
+    writeScaffold(options, project, localSdkPath);
+    fs.renameSync(project, outputDir);
+  } finally {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  }
+  return outputDir;
+}
+
+function writeScaffold(options: ScaffoldPluginOptions, outputDir: string, localSdkPath: string) {
   const displayName = options.displayName ?? makeDisplayName(options.pluginName);
   const description = options.description ?? "A Paperclip plugin";
   const author = options.author ?? "Plugin Author";
-  const category = options.category ?? (template === "workspace" ? "workspace" : "connector");
+  const category = options.category ?? (options.template === "workspace" ? "workspace" : "connector");
   const manifestId = packageToManifestId(options.pluginName);
-  const localSdkPath = path.resolve(options.sdkPath ?? getLocalSdkPackagePath());
   const localSharedPath = getLocalSharedPackagePath(localSdkPath);
   const repoRoot = getRepoRootFromSdkPath(localSdkPath);
-  const useWorkspaceSdk = isInsideDir(outputDir, repoRoot);
-
-  fs.mkdirSync(outputDir, { recursive: true });
+  const useWorkspaceSdk = isInsideDir(options.outputDir, repoRoot);
 
   const packedSharedTarball = useWorkspaceSdk ? null : packLocalPackage(localSharedPath, outputDir);
   const sdkDependency = useWorkspaceSdk
@@ -383,7 +400,7 @@ export function DashboardWidget(_props: PluginWidgetProps) {
 
   return (
     <div style={{ display: "grid", gap: "0.5rem" }}>
-      <strong>${displayName}</strong>
+      <strong>{${quote(displayName)}}</strong>
       <div>Health: {data?.status ?? "unknown"}</div>
       <div>Checked: {data?.checkedAt ?? "never"}</div>
       <button onClick={() => void ping()}>Ping Worker</button>
@@ -442,7 +459,7 @@ ${sdkDependency.startsWith("file:")
 \`\`\`bash
 curl -X POST http://127.0.0.1:3100/api/plugins/install \\
   -H "Content-Type: application/json" \\
-  -d '{"packageName":"${toPosixPath(outputDir)}","isLocalPath":true}'
+  -d '{"packageName":"${toPosixPath(path.resolve(options.outputDir))}","isLocalPath":true}'
 \`\`\`
 
 ## Build Options
@@ -453,44 +470,64 @@ curl -X POST http://127.0.0.1:3100/api/plugins/install \\
   );
 
   writeFile(path.join(outputDir, ".gitignore"), "dist\nnode_modules\n.paperclip-sdk\n");
-
-  return outputDir;
 }
 
-function parseArg(name: string): string | undefined {
-  const index = process.argv.indexOf(name);
-  if (index === -1) return undefined;
-  return process.argv[index + 1];
-}
+const usage = [
+  "Usage: create-paperclip-plugin <name> [options]",
+  "  --sdk-path <paperclip-checkout>/packages/plugins/sdk  Required for installed CLIs",
+  "  --output <parent-directory>",
+  "  --template default|connector|workspace",
+  "  --category connector|workspace|automation|ui",
+  "  --display-name <name>  --description <text>  --author <name>",
+  "  -h, --help",
+].join("\n");
 
 /** CLI wrapper for `scaffoldPluginProject`. */
 function runCli() {
-  const pluginName = process.argv[2];
-  if (!pluginName) {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      help: { type: "boolean", short: "h" },
+      template: { type: "string" },
+      output: { type: "string" },
+      "display-name": { type: "string" },
+      description: { type: "string" },
+      author: { type: "string" },
+      category: { type: "string" },
+      "sdk-path": { type: "string" },
+    },
+  });
+  if (values.help) {
     // eslint-disable-next-line no-console
-    console.error("Usage: create-paperclip-plugin <name> [--template default|connector|workspace] [--output <dir>] [--sdk-path <paperclip-sdk-path>]");
-    process.exit(1);
+    console.log(usage);
+    return;
   }
+  if (positionals.length !== 1) throw new Error(usage);
 
-  const template = (parseArg("--template") ?? "default") as PluginTemplate;
-  const outputRoot = parseArg("--output") ?? process.cwd();
-  const targetDir = path.resolve(outputRoot, packageToDirName(pluginName));
-
+  const pluginName = positionals[0];
   const out = scaffoldPluginProject({
     pluginName,
-    outputDir: targetDir,
-    template,
-    displayName: parseArg("--display-name"),
-    description: parseArg("--description"),
-    author: parseArg("--author"),
-    category: parseArg("--category") as ScaffoldPluginOptions["category"] | undefined,
-    sdkPath: parseArg("--sdk-path"),
+    outputDir: path.resolve(values.output ?? process.cwd(), packageToDirName(pluginName)),
+    template: values.template as PluginTemplate | undefined,
+    displayName: values["display-name"],
+    description: values.description,
+    author: values.author,
+    category: values.category as ScaffoldPluginOptions["category"],
+    sdkPath: values["sdk-path"],
   });
 
   // eslint-disable-next-line no-console
   console.log(`Created plugin scaffold at ${out}`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  runCli();
+// npm's bin links name the symlink, while Node resolves import.meta.url to the actual module.
+const entry = process.argv[1];
+if (entry && fs.existsSync(entry) && import.meta.url === pathToFileURL(fs.realpathSync(entry)).href) {
+  try {
+    runCli();
+  } catch (error) {
+    // eslint-disable-next-line no-console
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

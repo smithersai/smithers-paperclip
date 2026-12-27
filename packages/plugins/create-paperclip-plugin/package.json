@@ -38,6 +38,7 @@
   "scripts": {
     "build": "tsc",
     "clean": "rm -rf dist",
+    "test": "tsc && node --test test/scaffold.node-test.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

@@ -28,6 +28,25 @@ const stats = { input_tokens: 10, output_tokens: 2, cached: 3, input: 7, total_t
 const result = { type: "result", status: "success", stats: { ...stats, models: { sample: stats } } };
 
 describe("Gemini stream-json", () => {
+  it("retains the session and joins deltas around malformed JSONL at every split", () => {
+    const text = "answer 🦊 with  spaces";
+    for (let split = 0; split <= text.length; split++) {
+      const input = [
+        "not json",
+        ...lines([{ type: "system", session_id: " session-1 " }, delta(text.slice(0, split))]),
+        "{broken",
+        "[]",
+        ...lines([delta(text.slice(split)), result]),
+      ].join("\r\n");
+      expect(parseGeminiJsonl(input)).toMatchObject({
+        sessionId: "session-1",
+        summary: text,
+        usage: { inputTokens: 10, outputTokens: 2, cachedInputTokens: 3 },
+        errorMessage: null,
+      });
+    }
+  });
+
   it("preserves split words and whitespace and keeps tool-separated replies distinct", () => {
     const events = [user, delta("hel"), delta("lo"), delta(" "), delta("world"), tool, response, delta("done"), result];
     const parsed = parseGeminiJsonl(lines(events).join("\r\n"));

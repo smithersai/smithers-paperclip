@@ -3,21 +3,20 @@ import {
   addIssueCommentSchema,
   checkoutIssueSchema,
   createApprovalSchema,
+  resubmitApprovalSchema,
   createIssueSchema,
   updateIssueSchema,
   upsertIssueDocumentSchema,
   linkIssueApprovalSchema,
 } from "@paperclipai/shared";
 import { PaperclipApiClient } from "./client.js";
-import { formatErrorResponse, formatTextResponse } from "./format.js";
+import { formatErrorResponse, formatTextResponse, type McpTextResponse } from "./format.js";
 
 export interface ToolDefinition {
   name: string;
   description: string;
   schema: z.AnyZodObject;
-  execute: (input: Record<string, unknown>) => Promise<{
-    content: Array<{ type: "text"; text: string }>;
-  }>;
+  execute: (input: Record<string, unknown>) => Promise<McpTextResponse>;
 }
 
 function makeTool<TSchema extends z.ZodRawShape>(
@@ -243,7 +242,8 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
       "Get a project by id or company-scoped short reference",
       z.object({ projectId: projectIdSchema, companyId: companyIdOptional }),
       async ({ projectId, companyId }) => {
-        const qs = companyId ? `?companyId=${encodeURIComponent(companyId)}` : "";
+        const scope = companyId ?? (z.string().uuid().safeParse(projectId).success ? null : client.defaults.companyId);
+        const qs = scope ? `?companyId=${encodeURIComponent(scope)}` : "";
         return client.requestJson("GET", `/projects/${encodeURIComponent(projectId)}${qs}`);
       },
     ),
@@ -395,7 +395,7 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
 
         const body =
           action === "resubmit"
-            ? { payload: parseOptionalJson(payloadJson) ?? {} }
+            ? resubmitApprovalSchema.parse({ payload: parseOptionalJson(payloadJson) })
             : { decisionNote };
 
         return client.requestJson("POST", path, { body });

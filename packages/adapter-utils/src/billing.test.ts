@@ -25,4 +25,26 @@ describe("inferOpenAiCompatibleBiller", () => {
       ),
     ).toBe("openai");
   });
+
+  it("falls through whitespace-only values to OPENAI_API_BASE", () => {
+    expect(
+      inferOpenAiCompatibleBiller({
+        OPENROUTER_API_KEY: " ",
+        OPENAI_BASE_URL: " ",
+        OPENAI_API_BASE: "https://openrouter.ai/api/v1",
+      }),
+    ).toBe("openrouter");
+  });
+
+  it("prefers OPENAI_BASE_URL and preserves an explicit null fallback", () => {
+    expect(
+      inferOpenAiCompatibleBiller(
+        {
+          OPENAI_BASE_URL: "https://api.openai.com/v1",
+          OPENAI_API_BASE_URL: "https://openrouter.ai/api/v1",
+        },
+        null,
+      ),
+    ).toBeNull();
+  });
 });

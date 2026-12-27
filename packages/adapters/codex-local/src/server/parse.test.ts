@@ -27,6 +27,25 @@ describe("parseCodexJsonl", () => {
       errorMessage: "resume failed",
     });
   });
+
+  it("joins completed assistant messages in event order and skips other item types", () => {
+    const stdout = [
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "agent_message", text: "First response" },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "reasoning", text: "Internal reasoning" },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "agent_message", text: "Second response" },
+      }),
+    ].join("\n");
+
+    expect(parseCodexJsonl(stdout).summary).toBe("First response\n\nSecond response");
+  });
 });
 
 describe("isCodexUnknownSessionError", () => {

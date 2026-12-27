@@ -42,6 +42,34 @@ describe("parseOpenCodeJsonl", () => {
     expect(parsed.errorMessage).toContain("model unavailable");
   });
 
+  it("keeps the latest non-empty session ID and joins trimmed text across a CRLF stream", () => {
+    const stdout = [
+      JSON.stringify({ type: "text", sessionID: " session_first ", part: { text: " first " } }),
+      "not valid JSON",
+      JSON.stringify({ type: "text", sessionID: " session_latest ", part: { text: " second " } }),
+      JSON.stringify({ type: "text", sessionID: "   ", part: { text: "   " } }),
+      JSON.stringify({ type: "text", part: { text: " third " } }),
+    ].join("\r\n");
+
+    const parsed = parseOpenCodeJsonl(stdout);
+    expect(parsed.sessionId).toBe("session_latest");
+    expect(parsed.summary).toBe("first\n\nsecond\n\nthird");
+  });
+
+  it("does not treat recovered tool failures as run errors", () => {
+    const stdout = [
+      JSON.stringify({
+        type: "tool_use",
+        part: { state: { status: "error", error: "tool failed" } },
+      }),
+      JSON.stringify({ type: "text", part: { text: "Recovered successfully" } }),
+    ].join("\n");
+
+    const parsed = parseOpenCodeJsonl(stdout);
+    expect(parsed.summary).toBe("Recovered successfully");
+    expect(parsed.errorMessage).toBeNull();
+  });
+
   it("detects unknown session errors", () => {
     expect(isOpenCodeUnknownSessionError("Session not found: s_123", "")).toBe(true);
     expect(isOpenCodeUnknownSessionError("", "unknown session id")).toBe(true);

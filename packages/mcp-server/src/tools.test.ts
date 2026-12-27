@@ -160,6 +160,50 @@ describe("paperclip MCP tools", () => {
     expect(response.content[0]?.text).toContain("issue-1");
   });
 
+  it("prefers an explicit company id over the default when listing agents", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse([{ id: "agent-1" }]));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await getTool("paperclipListAgents").execute({
+      companyId: "55555555-5555-4555-8555-555555555555",
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [URL, RequestInit];
+    expect(init.method).toBe("GET");
+    expect(new URL(String(url)).pathname).toBe(
+      "/api/companies/55555555-5555-4555-8555-555555555555/agents",
+    );
+  });
+
+  it("preserves includeRoutineExecutions=false when listing issues", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse([]));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await getTool("paperclipListIssues").execute({ includeRoutineExecutions: false });
+
+    expect(result.isError).not.toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url] = fetchMock.mock.calls[0] as [URL];
+    expect(new URL(String(url)).search).toBe("?includeRoutineExecutions=false");
+  });
+
+  it("encodes reserved characters in the issue search query", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse([]));
+    vi.stubGlobal("fetch", fetchMock);
+    const q = "a&status=done#frag + 100%?";
+
+    const result = await getTool("paperclipListIssues").execute({ q });
+
+    expect(result.isError).not.toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url] = fetchMock.mock.calls[0] as [URL];
+    const parsed = new URL(String(url));
+    expect([...parsed.searchParams.entries()]).toEqual([["q", q]]);
+    expect(parsed.hash).toBe("");
+  });
+
   it("uses default agent id for checkout requests", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       mockJsonResponse({ id: "PAP-1135", status: "in_progress" }),

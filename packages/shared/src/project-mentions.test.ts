@@ -21,6 +21,23 @@ describe("project-mentions", () => {
     expect(extractProjectMentionIds(`[@Paperclip App](${href})`)).toEqual(["project-123"]);
   });
 
+  it("deduplicates project mentions by ID across labels and colors in first-seen order", () => {
+    const markdown = [
+      `[@Beta](${buildProjectMentionHref("project-b", "#336699")})`,
+      `[@Alpha](${buildProjectMentionHref("project-a", "#112233")})`,
+      `[@Beta renamed](${buildProjectMentionHref("project-b", "#ff0000")})`,
+      `[@Alpha without color](${buildProjectMentionHref("project-a")})`,
+    ].join(" ");
+    expect(extractProjectMentionIds(markdown)).toEqual(["project-b", "project-a"]);
+  });
+
+  it("accepts the color query alias and expands uppercase shorthand hex", () => {
+    expect(parseProjectMentionHref("project://project-123?color=ABC")).toEqual({
+      projectId: "project-123",
+      color: "#aabbcc",
+    });
+  });
+
   it("round-trips agent mentions with icon metadata", () => {
     const href = buildAgentMentionHref("agent-123", "code");
     expect(parseAgentMentionHref(href)).toEqual({

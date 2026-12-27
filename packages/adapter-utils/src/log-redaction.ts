@@ -14,15 +14,15 @@ function maskHomePathUserSegment(value: string) {
 
 const HOME_PATH_PATTERNS = [
   {
-    regex: /\/Users\/([^/\\\s]+)/g,
+    regex: /\/Users\/([^/\\\s"]+)/g,
     replace: (_match: string, user: string) => `/Users/${maskHomePathUserSegment(user)}`,
   },
   {
-    regex: /\/home\/([^/\\\s]+)/g,
+    regex: /\/home\/([^/\\\s"]+)/g,
     replace: (_match: string, user: string) => `/home/${maskHomePathUserSegment(user)}`,
   },
   {
-    regex: /([A-Za-z]:\\Users\\)([^\\/\s]+)/g,
+    regex: /([A-Za-z]:\\+Users\\+)([^\\/\s"]+)/g,
     replace: (_match: string, prefix: string, user: string) => `${prefix}${maskHomePathUserSegment(user)}`,
   },
 ] as const;

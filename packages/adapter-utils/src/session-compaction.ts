@@ -110,8 +110,8 @@ function readNumber(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) {
     return Math.max(0, Math.floor(value));
   }
-  if (typeof value !== "string") return undefined;
-  const parsed = Number(value.trim());
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const parsed = Number(value);
   return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : undefined;
 }
 

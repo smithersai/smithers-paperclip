@@ -22,5 +22,11 @@ defaults to `"openai"`. Pass `null` to detect an unknown biller.
 The package root can be type-checked without Node globals. Import Node-specific
 process helpers separately from `@paperclipai/adapter-utils/server-utils`.
 
+## Session compaction
+
+Leave a numeric threshold blank to inherit the adapter default. Use an explicit
+zero to disable that threshold. If a configuration previously relied on blank
+values disabling compaction, replace those values with zero.
+
 From the workspace root after `pnpm install`, run the tests with
 `pnpm --filter @paperclipai/adapter-utils exec vitest run`.

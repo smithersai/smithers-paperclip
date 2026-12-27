@@ -24,6 +24,7 @@ interface RunningProcess {
 interface SpawnTarget {
   command: string;
   args: string[];
+  windowsVerbatimArguments?: boolean;
 }
 
 type ChildProcessWithEvents = ChildProcess & {
@@ -601,7 +602,9 @@ async function resolveSpawnTarget(
     const commandLine = [quoteForCmd(executable), ...args.map(quoteForCmd)].join(" ");
     return {
       command: shell,
-      args: ["/d", "/s", "/c", commandLine],
+      // /s removes the outer quotes. Preserve the inner quotes around individual arguments.
+      args: ["/d", "/s", "/c", '"' + commandLine + '"'],
+      windowsVerbatimArguments: true,
     };
   }
 
@@ -1065,6 +1068,7 @@ export async function runChildProcess(
           cwd: opts.cwd,
           env: mergedEnv,
           shell: false,
+          windowsVerbatimArguments: target.windowsVerbatimArguments,
           stdio: [opts.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
         }) as ChildProcessWithEvents;
         const startedAt = new Date().toISOString();
@@ -1083,29 +1087,29 @@ export async function runChildProcess(
         let stderr = "";
         let logChain: Promise<void> = Promise.resolve();
 
+        let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
         const timeout =
           opts.timeoutSec > 0
             ? setTimeout(() => {
                 timedOut = true;
                 child.kill("SIGTERM");
-                setTimeout(() => {
-                  if (!child.killed) {
+                // child.killed means a signal was sent, even if the child ignored it.
+                forceKillTimer = setTimeout(() => {
+                  if (child.exitCode === null && child.signalCode === null) {
                     child.kill("SIGKILL");
                   }
                 }, Math.max(1, opts.graceSec) * 1000);
               }, opts.timeoutSec * 1000)
             : null;
 
-        child.stdout?.on("data", (chunk: unknown) => {
-          const text = String(chunk);
+        child.stdout?.setEncoding("utf8").on("data", (text: string) => {
           stdout = appendWithCap(stdout, text);
           logChain = logChain
             .then(() => opts.onLog("stdout", text))
             .catch((err) => onLogError(err, runId, "failed to append stdout log chunk"));
         });
 
-        child.stderr?.on("data", (chunk: unknown) => {
-          const text = String(chunk);
+        child.stderr?.setEncoding("utf8").on("data", (text: string) => {
           stderr = appendWithCap(stderr, text);
           logChain = logChain
             .then(() => opts.onLog("stderr", text))
@@ -1114,16 +1118,26 @@ export async function runChildProcess(
 
         const stdin = child.stdin;
         if (opts.stdin != null && stdin) {
+          // A child can exit before reading the prompt. Preserve its exit code and diagnostics.
+          stdin.on("error", (err: NodeJS.ErrnoException) => {
+            if (err.code !== "EPIPE" && err.code !== "ECONNRESET") {
+              onLogError(err, runId, "failed to write child stdin");
+            }
+          });
           void spawnPersistPromise.finally(() => {
             if (child.killed || stdin.destroyed) return;
-            stdin.write(opts.stdin as string);
-            stdin.end();
+            stdin.end(opts.stdin);
           });
         }
 
-        child.on("error", (err: Error) => {
+        const cleanup = () => {
           if (timeout) clearTimeout(timeout);
-          runningProcesses.delete(runId);
+          if (forceKillTimer) clearTimeout(forceKillTimer);
+          if (runningProcesses.get(runId)?.child === child) runningProcesses.delete(runId);
+        };
+
+        child.on("error", (err: Error) => {
+          cleanup();
           const errno = (err as NodeJS.ErrnoException).code;
           const pathValue = mergedEnv.PATH ?? mergedEnv.Path ?? "";
           const msg =
@@ -1134,8 +1148,7 @@ export async function runChildProcess(
         });
 
         child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
-          if (timeout) clearTimeout(timeout);
-          runningProcesses.delete(runId);
+          cleanup();
           void logChain.finally(() => {
             resolve({
               exitCode: code,

@@ -39,3 +39,28 @@ describe("project-mentions", () => {
     expect(extractSkillMentionIds(`[/release-changelog](${href})`)).toEqual(["skill-123"]);
   });
 });
+
+describe.each([
+  ["project", extractProjectMentionIds],
+  ["agent", extractAgentMentionIds],
+  ["skill", extractSkillMentionIds],
+] as const)("%s mention extraction", (scheme, extract) => {
+  it("recognizes nested and escaped brackets and keeps first-seen order", () => {
+    const text = [
+      `[@App [beta [one]]](${scheme}://first)`,
+      String.raw`[@App \[beta\]](${scheme}://second)`,
+      `[Duplicate](${scheme}://first)`,
+      `[Last](${scheme}://last)`,
+    ].join(" ");
+    expect(extract(text)).toEqual(["first", "second", "last"]);
+  });
+
+  it("ignores escaped openers and unmatched closing brackets", () => {
+    const text = String.raw`\[plain](${scheme}://plain) ](${scheme}://none) [ok](${scheme}://real)`;
+    expect(extract(text)).toEqual(["real"]);
+  });
+
+  it("keeps an inner link when an outer label is incomplete", () => {
+    expect(extract(`[unfinished [ok](${scheme}://real)`)).toEqual(["real"]);
+  });
+});

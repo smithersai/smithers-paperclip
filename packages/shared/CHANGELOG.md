@@ -1,5 +1,11 @@
 # @paperclipai/shared
 
+## Unreleased
+
+- Recognize mentions with bracketed labels and preserve missing routine variables.
+- Skip telemetry when state is unavailable, wait for active sends during flush, and recognize numeric CI build numbers.
+- Exclude compiled tests from the package.
+
 ## 0.3.1
 
 ### Patch Changes

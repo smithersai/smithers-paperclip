@@ -6,9 +6,6 @@ const HEX_COLOR_RE = /^[0-9a-f]{6}$/i;
 const HEX_COLOR_SHORT_RE = /^[0-9a-f]{3}$/i;
 const HEX_COLOR_WITH_HASH_RE = /^#[0-9a-f]{6}$/i;
 const HEX_COLOR_SHORT_WITH_HASH_RE = /^#[0-9a-f]{3}$/i;
-const PROJECT_MENTION_LINK_RE = /\[[^\]]*]\((project:\/\/[^)\s]+)\)/gi;
-const AGENT_MENTION_LINK_RE = /\[[^\]]*]\((agent:\/\/[^)\s]+)\)/gi;
-const SKILL_MENTION_LINK_RE = /\[[^\]]*]\((skill:\/\/[^)\s]+)\)/gi;
 const AGENT_ICON_NAME_RE = /^[a-z0-9-]+$/i;
 const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9-]*$/i;
 
@@ -141,40 +138,45 @@ export function parseSkillMentionHref(href: string): ParsedSkillMention | null {
   };
 }
 
-export function extractProjectMentionIds(markdown: string): string[] {
+function extractMentionIds(markdown: string, parseId: (href: string) => string | undefined): string[] {
   if (!markdown) return [];
   const ids = new Set<string>();
-  const re = new RegExp(PROJECT_MENTION_LINK_RE);
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(markdown)) !== null) {
-    const parsed = parseProjectMentionHref(match[1]);
-    if (parsed) ids.add(parsed.projectId);
+  const destination = /\(((?:project|agent|skill):\/\/[^)\s]+)\)/iy;
+  let depth = 0;
+  for (let i = 0; i < markdown.length; i++) {
+    if (markdown[i] === "\\") {
+      i++; // An escaped bracket is label text.
+      continue;
+    }
+    if (markdown[i] === "[") {
+      depth++;
+      continue;
+    }
+    if (markdown[i] !== "]" || depth === 0) continue;
+    depth--;
+    if (markdown[i + 1] !== "(") continue;
+
+    destination.lastIndex = i + 1;
+    const match = destination.exec(markdown);
+    if (!match) continue;
+    const id = parseId(match[1]);
+    if (id) ids.add(id);
+    i = destination.lastIndex - 1;
+    depth = 0; // A completed link cannot itself be part of another link label.
   }
   return [...ids];
+}
+
+export function extractProjectMentionIds(markdown: string): string[] {
+  return extractMentionIds(markdown, (href) => parseProjectMentionHref(href)?.projectId);
 }
 
 export function extractAgentMentionIds(markdown: string): string[] {
-  if (!markdown) return [];
-  const ids = new Set<string>();
-  const re = new RegExp(AGENT_MENTION_LINK_RE);
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(markdown)) !== null) {
-    const parsed = parseAgentMentionHref(match[1]);
-    if (parsed) ids.add(parsed.agentId);
-  }
-  return [...ids];
+  return extractMentionIds(markdown, (href) => parseAgentMentionHref(href)?.agentId);
 }
 
 export function extractSkillMentionIds(markdown: string): string[] {
-  if (!markdown) return [];
-  const ids = new Set<string>();
-  const re = new RegExp(SKILL_MENTION_LINK_RE);
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(markdown)) !== null) {
-    const parsed = parseSkillMentionHref(match[1]);
-    if (parsed) ids.add(parsed.skillId);
-  }
-  return [...ids];
+  return extractMentionIds(markdown, (href) => parseSkillMentionHref(href)?.skillId);
 }
 
 function normalizeAgentIcon(input: string | null | undefined): string | null {

@@ -15,12 +15,12 @@ export function trackCompanyImported(
   client: TelemetryClient,
   dims: { sourceType: string; sourceRef: string; isPrivate: boolean },
 ): void {
-  const ref = dims.isPrivate ? client.hashPrivateRef(dims.sourceRef) : dims.sourceRef;
-  client.track("company.imported", {
+  // Compute state-dependent dimensions only after the client has initialized.
+  client.track("company.imported", () => ({
     source_type: dims.sourceType,
-    source_ref: ref,
+    source_ref: dims.isPrivate ? client.hashPrivateRef(dims.sourceRef) : dims.sourceRef,
     source_ref_hashed: dims.isPrivate,
-  });
+  }));
 }
 
 export function trackProjectCreated(client: TelemetryClient): void {

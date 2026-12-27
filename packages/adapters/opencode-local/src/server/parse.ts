@@ -1,23 +1,5 @@
 import { asNumber, asString, parseJson, parseObject } from "@paperclipai/adapter-utils/server-utils";
-
-function errorText(value: unknown): string {
-  if (typeof value === "string") return value;
-  const rec = parseObject(value);
-  const message = asString(rec.message, "").trim();
-  if (message) return message;
-  const data = parseObject(rec.data);
-  const nestedMessage = asString(data.message, "").trim();
-  if (nestedMessage) return nestedMessage;
-  const name = asString(rec.name, "").trim();
-  if (name) return name;
-  const code = asString(rec.code, "").trim();
-  if (code) return code;
-  try {
-    return JSON.stringify(rec);
-  } catch {
-    return "";
-  }
-}
+import { terminalErrorText } from "../diagnostics.js";
 
 export function parseOpenCodeJsonl(stdout: string) {
   let sessionId: string | null = null;
@@ -60,21 +42,9 @@ export function parseOpenCodeJsonl(stdout: string) {
       continue;
     }
 
-    if (type === "tool_use") {
-      const part = parseObject(event.part);
-      const state = parseObject(part.state);
-      if (asString(state.status, "") === "error") {
-        const text = asString(state.error, "").trim();
-        if (text) errors.push(text);
-      }
-      continue;
-    }
-
-    if (type === "error") {
-      const text = errorText(event.error ?? event.message).trim();
-      if (text) errors.push(text);
-      continue;
-    }
+    // A tool failure can be recovered within a successful run. Only top-level
+    // error events indicate a run failure in the stream.
+    if (type === "error") errors.push(terminalErrorText(event));
   }
 
   return {
@@ -87,13 +57,13 @@ export function parseOpenCodeJsonl(stdout: string) {
 }
 
 export function isOpenCodeUnknownSessionError(stdout: string, stderr: string): boolean {
-  const haystack = `${stdout}\n${stderr}`
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join("\n");
-
-  return /unknown\s+session|session\b.*\bnot\s+found|resource\s+not\s+found:.*[\\/]session[\\/].*\.json|notfounderror|no session/i.test(
-    haystack,
+  // Only diagnostics can justify rerunning a prompt. A message or tool output can quote any error.
+  const missing = /\bunknown\s+session\b|\bsession(?:\s+(?:ses|s)_[\w-]+)?\s+not\s+found\b|resource\s+not\s+found:.*[\\/]session[\\/].*\.json|\bno session(?:\s+found\b|[.:! ]*$)/i;
+  return [stdout, stderr].some((output) =>
+    output.split(/\r?\n/).some((line) => {
+      const event = parseJson(line);
+      if (!event) return missing.test(line);
+      return event.type === "error" && missing.test(terminalErrorText(event));
+    }),
   );
 }

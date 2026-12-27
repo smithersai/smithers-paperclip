@@ -1,4 +1,5 @@
 import pc from "picocolors";
+import { asRecord, errorText, metadataText, terminalErrorText } from "../diagnostics.js";
 
 function safeJsonParse(text: string): unknown {
   try {
@@ -8,35 +9,12 @@ function safeJsonParse(text: string): unknown {
   }
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  return value as Record<string, unknown>;
-}
-
 function asString(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
 }
 
 function asNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function errorText(value: unknown): string {
-  if (typeof value === "string") return value;
-  const rec = asRecord(value);
-  if (!rec) return "";
-  const data = asRecord(rec.data);
-  const message =
-    asString(rec.message) ||
-    asString(data?.message) ||
-    asString(rec.name) ||
-    "";
-  if (message) return message;
-  try {
-    return JSON.stringify(rec);
-  } catch {
-    return "";
-  }
 }
 
 export function printOpenCodeStreamEvent(raw: string, _debug: boolean): void {
@@ -86,13 +64,13 @@ export function printOpenCodeStreamEvent(raw: string, _debug: boolean): void {
       const metaParts = [`status=${status}`];
       if (metadata) {
         for (const [key, value] of Object.entries(metadata)) {
-          if (value !== undefined && value !== null) metaParts.push(`${key}=${value}`);
+          if (value !== undefined && value !== null) metaParts.push(`${key}=${metadataText(value)}`);
         }
       }
       console.log((isError ? pc.red : pc.gray)(`tool_result ${metaParts.join(" ")}`));
     }
 
-    const output = (asString(state?.output) || asString(state?.error)).trim();
+    const output = (asString(state?.output) || errorText(state?.error)).trim();
     if (output) console.log((isError ? pc.red : pc.gray)(output));
     return;
   }
@@ -112,8 +90,7 @@ export function printOpenCodeStreamEvent(raw: string, _debug: boolean): void {
   }
 
   if (type === "error") {
-    const message = errorText(parsed.error ?? parsed.message);
-    if (message) console.log(pc.red(`error: ${message}`));
+    console.log(pc.red(`error: ${terminalErrorText(parsed)}`));
     return;
   }
 

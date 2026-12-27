@@ -93,3 +93,25 @@ describe("parseOpenCodeJsonl error handling", () => {
     expect(parseOpenCodeJsonl(stdout).errorMessage).toBe("model unavailable");
   });
 });
+
+describe("OpenCode retry diagnostics", () => {
+  it("ignores model output and recovered tool errors when deciding whether to rerun a prompt", () => {
+    const transcript = [
+      { type: "text", part: { text: "Session not found: example" } },
+      { type: "tool_use", part: { state: { status: "error", error: "unknown session id" } } },
+      { type: "error", error: { message: "model unavailable" } },
+    ].map((event) => JSON.stringify(event)).join("\n");
+    expect(isOpenCodeUnknownSessionError(transcript, "")).toBe(false);
+    expect(isOpenCodeUnknownSessionError(transcript, "unknown session id")).toBe(true);
+    const terminal = JSON.stringify({ type: "error", error: { data: { message: "Session not found: example" } } });
+    expect(isOpenCodeUnknownSessionError(transcript + "\n" + terminal, "")).toBe(true);
+  });
+
+  it("does not rerun for unrelated missing resources", () => {
+    const terminal = JSON.stringify({ type: "error", error: { name: "NotFoundError", message: "model not found" } });
+    expect(isOpenCodeUnknownSessionError(terminal, "")).toBe(false);
+    expect(isOpenCodeUnknownSessionError("", "session middleware not found")).toBe(false);
+    expect(isOpenCodeUnknownSessionError("", "no session limits configured")).toBe(false);
+    expect(isOpenCodeUnknownSessionError("", "Session ses_123 not found")).toBe(true);
+  });
+});

@@ -1,0 +1,73 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import type { AdapterExecutionContext, AdapterInvocationMeta } from "../adapter-utils/src/types.js";
+import type { runChildProcess } from "../adapter-utils/src/server-utils.js";
+
+export function sessionRetryContract(
+  load: () => Promise<{ execute: (ctx: AdapterExecutionContext) => Promise<unknown> }>,
+  run: typeof runChildProcess,
+) {
+  it.each([true, false])("rebuilds a fresh prompt after an unavailable session (wake=%s)", async (wake) => {
+    const home = await mkdtemp(join(tmpdir(), "adapter-resume-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    try {
+      vi.resetModules();
+      const { execute } = await load();
+      const attempts: AdapterInvocationMeta[] = [];
+      const base = { timedOut: false, pid: null, startedAt: null, signal: null };
+      const child = vi.mocked(run).mockReset();
+      child.mockResolvedValueOnce({
+        ...base,
+        exitCode: 1,
+        stderr: "Unknown session",
+        stdout: JSON.stringify({ type: "result", is_error: true, result: "Unknown session" }),
+      }).mockResolvedValueOnce({
+        ...base,
+        exitCode: 0,
+        stderr: "",
+        stdout: JSON.stringify({ type: "result", result: "done" }),
+      });
+
+      await execute({
+        runId: "fixture",
+        agent: { id: "a", companyId: "c", name: "test", adapterType: "local", adapterConfig: {} },
+        runtime: { sessionId: "stale", sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          command: process.execPath,
+          cwd: home,
+          env: { CODEX_HOME: home },
+          promptTemplate: "heartbeat {{agent.id}}",
+          bootstrapPromptTemplate: "bootstrap {{agent.id}}",
+        },
+        context: wake ? { paperclipWake: { issue: { id: "i1", title: "Retry fixture" } } } : {},
+        onLog: async () => {},
+        onMeta: async (meta) => { attempts.push(meta); },
+      });
+
+      expect(child).toHaveBeenCalledTimes(2);
+      expect(attempts).toHaveLength(2);
+      for (const [index, meta] of attempts.entries()) {
+        const [, , args, options] = child.mock.calls[index]!;
+        const prompt = options.stdin ?? args.at(-1);
+        const fresh = index === 1;
+        expect(args.includes("stale")).toBe(!fresh);
+        expect(meta.prompt).toBe(prompt);
+        expect(prompt?.includes("bootstrap a")).toBe(fresh);
+        expect(prompt?.includes("heartbeat a")).toBe(fresh || !wake);
+        expect(prompt?.includes("## Paperclip Resume Delta")).toBe(wake && !fresh);
+        expect(prompt?.includes("## Paperclip Wake Payload")).toBe(wake && fresh);
+        expect(meta.promptMetrics).toMatchObject({
+          promptChars: prompt?.length,
+          bootstrapPromptChars: fresh ? "bootstrap a".length : 0,
+          heartbeatPromptChars: fresh || !wake ? "heartbeat a".length : 0,
+        });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+}

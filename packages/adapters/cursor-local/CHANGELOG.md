@@ -1,5 +1,10 @@
 # @paperclipai/adapter-cursor-local
 
+## Unreleased
+
+- Rebuild the full prompt when a saved session is unavailable. The fresh
+  attempt receives the bootstrap and heartbeat templates and the full wake payload.
+
 ## 0.3.1
 
 ### Patch Changes

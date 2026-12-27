@@ -270,7 +270,8 @@ export function parsePiStdoutLine(line: string, ts: string): TranscriptEntry[] {
 
   if (type === "tool_execution_end") {
     const toolCallId = asString(parsed.toolCallId, `tool-${Date.now()}`);
-    const toolName = asString(parsed.toolName, "tool");
+    const pendingCall = pendingToolCalls.get(toolCallId);
+    const toolName = asString(parsed.toolName, pendingCall?.toolName || "tool");
     const result = parsed.result;
     const isError = parsed.isError === true;
     

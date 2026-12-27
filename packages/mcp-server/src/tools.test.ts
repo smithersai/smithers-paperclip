@@ -3,6 +3,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createPaperclipMcpServer } from "./index.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PaperclipApiClient } from "./client.js";
+import { readConfigFromEnv } from "./config.js";
 import { createToolDefinitions } from "./tools.js";
 
 function makeClient(companyId: string | null = "11111111-1111-1111-1111-111111111111") {
@@ -222,6 +223,25 @@ describe("paperclip MCP tools", () => {
       issueIds: ["44444444-4444-4444-4444-444444444444"],
     });
   });
+
+  it.each(["null", "false", "0", '""', "   ", undefined])(
+    "distinguishes a JSON scalar from an omitted body for %j",
+    async (jsonBody) => {
+      const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ ok: true }));
+      vi.stubGlobal("fetch", fetchMock);
+      const config = readConfigFromEnv({
+        PAPERCLIP_API_URL: " http://localhost:3100/api/// ",
+        PAPERCLIP_API_KEY: " test ",
+      });
+      const tool = getTool("paperclipApiRequest", new PaperclipApiClient(config));
+      await tool.execute({ method: "POST", path: "/example", jsonBody });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0] as [URL, RequestInit];
+      expect(String(url)).toBe("http://localhost:3100/api/example");
+      expect(init.body).toBe(jsonBody?.trim() || undefined);
+      expect(new Headers(init.headers).get("content-type")).toBe(jsonBody?.trim() ? "application/json" : null);
+    },
+  );
 
   it("rejects invalid generic request paths", async () => {
     vi.stubGlobal("fetch", vi.fn());

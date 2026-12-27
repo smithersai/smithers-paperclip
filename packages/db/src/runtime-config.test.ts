@@ -1,11 +1,18 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveDatabaseTarget } from "./runtime-config.js";
 
 const ORIGINAL_CWD = process.cwd();
 const ORIGINAL_ENV = { ...process.env };
+const directories: string[] = [];
+
+function makeTempDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-db-runtime-"));
+  directories.push(dir);
+  return dir;
+}
 
 function writeJson(filePath: string, value: unknown) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -17,8 +24,14 @@ function writeText(filePath: string, value: string) {
   fs.writeFileSync(filePath, value);
 }
 
+beforeEach(() => {
+  delete process.env.DATABASE_URL;
+  delete process.env.PAPERCLIP_CONFIG;
+});
+
 afterEach(() => {
   process.chdir(ORIGINAL_CWD);
+  for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   for (const key of Object.keys(process.env)) {
     if (!(key in ORIGINAL_ENV)) delete process.env[key];
   }
@@ -29,24 +42,32 @@ afterEach(() => {
 });
 
 describe("resolveDatabaseTarget", () => {
-  it("uses DATABASE_URL from process env first", () => {
-    process.env.DATABASE_URL = "postgres://env-user:env-pass@db.example.com:5432/paperclip";
-
-    const target = resolveDatabaseTarget();
-
-    expect(target).toMatchObject({
-      mode: "postgres",
-      connectionString: "postgres://env-user:env-pass@db.example.com:5432/paperclip",
-      source: "DATABASE_URL",
+  it("uses process, then file, then config values as higher-priority URLs become blank", () => {
+    const dir = makeTempDir();
+    const config = path.join(dir, "config.json");
+    const env = path.join(dir, ".env");
+    process.env.PAPERCLIP_CONFIG = config;
+    writeJson(config, { database: { mode: "postgres", connectionString: "postgres://config/db" } });
+    writeText(env, 'DATABASE_URL="postgres://file/db"\n');
+    process.env.DATABASE_URL = " postgres://process/db ";
+    expect(resolveDatabaseTarget()).toMatchObject({
+      mode: "postgres", connectionString: "postgres://process/db", source: "DATABASE_URL",
+    });
+    process.env.DATABASE_URL = "   ";
+    expect(resolveDatabaseTarget()).toMatchObject({
+      mode: "postgres", connectionString: "postgres://file/db", source: "paperclip-env",
+    });
+    writeText(env, 'DATABASE_URL="   "\n');
+    expect(resolveDatabaseTarget()).toMatchObject({
+      mode: "postgres", connectionString: "postgres://config/db", source: "config.database.connectionString",
     });
   });
 
   it("uses DATABASE_URL from repo-local .paperclip/.env", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-db-runtime-"));
+    const tempDir = makeTempDir();
     const projectDir = path.join(tempDir, "repo");
     fs.mkdirSync(projectDir, { recursive: true });
     process.chdir(projectDir);
-    delete process.env.PAPERCLIP_CONFIG;
     writeJson(path.join(projectDir, ".paperclip", "config.json"), {
       database: { mode: "embedded-postgres", embeddedPostgresPort: 54329 },
     });
@@ -65,7 +86,7 @@ describe("resolveDatabaseTarget", () => {
   });
 
   it("uses config postgres connection string when configured", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-db-runtime-"));
+    const tempDir = makeTempDir();
     const configPath = path.join(tempDir, "instance", "config.json");
     process.env.PAPERCLIP_CONFIG = configPath;
     writeJson(configPath, {
@@ -85,7 +106,7 @@ describe("resolveDatabaseTarget", () => {
   });
 
   it("falls back to embedded postgres settings from config", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-db-runtime-"));
+    const tempDir = makeTempDir();
     const configPath = path.join(tempDir, "instance", "config.json");
     process.env.PAPERCLIP_CONFIG = configPath;
     writeJson(configPath, {

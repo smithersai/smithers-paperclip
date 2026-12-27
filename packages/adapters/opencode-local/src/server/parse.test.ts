@@ -50,6 +50,26 @@ describe("parseOpenCodeJsonl", () => {
 });
 
 describe("parseOpenCodeJsonl cumulative accounting", () => {
+  it("counts only finished steps when unrelated events and malformed lines are interleaved", () => {
+    const part = { tokens: { input: 8, output: 3, reasoning: 2, cache: { read: 1 } }, cost: 0.004 };
+    const lines = [
+      JSON.stringify({ type: "text", part: { text: "first" } }),
+      JSON.stringify({ type: "step_finish", part }),
+      JSON.stringify({ type: "text", part: { text: "second" } }),
+      JSON.stringify({ type: "step_finish", part }),
+    ];
+    const noise = ["{", "null", "[]", JSON.stringify({ type: "step_start", part })];
+    for (const line of noise) {
+      for (let index = 0; index <= lines.length; index++) {
+        const input = [...lines.slice(0, index), line, ...lines.slice(index)];
+        const parsed = parseOpenCodeJsonl(input.join("\r\n"));
+        expect(parsed.summary).toBe("first\n\nsecond");
+        expect(parsed.usage).toEqual({ inputTokens: 16, cachedInputTokens: 2, outputTokens: 10 });
+        expect(parsed.costUsd).toBeCloseTo(0.008, 6);
+      }
+    }
+  });
+
   it("accumulates usage and cost across multiple finished steps", () => {
     const stdout = [
       JSON.stringify({

@@ -2,12 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { formatDatabaseBackupResult, runDatabaseBackup } from "./backup-lib.js";
+import { runningEmbeddedPostgresPort } from "./migration-runtime.js";
+import { resolveDatabaseTarget, type ResolvedDatabaseTarget } from "./runtime-config.js";
 
 type PartialConfig = {
   database?: {
-    mode?: "embedded-postgres" | "postgres";
-    connectionString?: string;
-    embeddedPostgresPort?: number;
     backup?: {
       dir?: string;
       retentionDays?: number;
@@ -35,18 +34,18 @@ function resolvePaperclipInstanceId(): string {
   return raw;
 }
 
-function resolveDefaultConfigPath(): string {
-  return path.resolve(resolvePaperclipHomeDir(), "instances", resolvePaperclipInstanceId(), "config.json");
-}
-
 function readConfig(configPath: string): PartialConfig | null {
   if (!existsSync(configPath)) return null;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(readFileSync(configPath, "utf8"));
-    return typeof parsed === "object" && parsed ? (parsed as PartialConfig) : null;
+    parsed = JSON.parse(readFileSync(configPath, "utf8"));
   } catch {
-    return null;
+    throw new Error(`Failed to parse config at ${configPath}`);
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid config at ${configPath}: expected a JSON object`);
+  }
+  return parsed as PartialConfig;
 }
 
 function asPositiveInt(value: unknown): number | null {
@@ -55,20 +54,9 @@ function asPositiveInt(value: unknown): number | null {
   return rounded > 0 ? rounded : null;
 }
 
-function resolveEmbeddedPort(config: PartialConfig | null): number {
-  return asPositiveInt(config?.database?.embeddedPostgresPort) ?? 54329;
-}
-
-function resolveConnectionString(config: PartialConfig | null): string {
-  const envUrl = process.env.DATABASE_URL?.trim();
-  if (envUrl) return envUrl;
-
-  if (config?.database?.mode === "postgres" && typeof config.database.connectionString === "string") {
-    const trimmed = config.database.connectionString.trim();
-    if (trimmed) return trimmed;
-  }
-
-  const port = resolveEmbeddedPort(config);
+function resolveConnectionString(target: ResolvedDatabaseTarget): string {
+  if (target.mode === "postgres") return target.connectionString;
+  const port = runningEmbeddedPostgresPort(target.dataDir, target.port) ?? target.port;
   return `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`;
 }
 
@@ -89,13 +77,13 @@ function resolveRetentionDays(config: PartialConfig | null): number {
 }
 
 async function main() {
-  const configPath = resolveDefaultConfigPath();
-  const config = readConfig(configPath);
-  const connectionString = resolveConnectionString(config);
+  const target = resolveDatabaseTarget();
+  const config = readConfig(target.configPath);
+  const connectionString = resolveConnectionString(target);
   const backupDir = resolveBackupDir(config);
   const retentionDays = resolveRetentionDays(config);
 
-  console.log(`Config path: ${configPath}`);
+  console.log(`Config path: ${target.configPath}`);
   console.log(`Backing up database to: ${backupDir}`);
   console.log(`Retention window: ${retentionDays} day(s)`);
 
@@ -105,6 +93,7 @@ async function main() {
       backupDir,
       retention: { dailyDays: retentionDays, weeklyWeeks: 4, monthlyMonths: 1 },
       filenamePrefix: "paperclip",
+      includeMigrationJournal: true,
     });
 
     console.log(`Backup saved: ${formatDatabaseBackupResult(result)}`);

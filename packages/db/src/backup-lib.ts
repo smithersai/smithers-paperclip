@@ -1,6 +1,5 @@
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import postgres from "postgres";
@@ -177,12 +176,10 @@ function formatBackupSize(sizeBytes: number): string {
 }
 
 function formatSqlLiteral(value: string): string {
-  const sanitized = value.replace(/\u0000/g, "");
-  let tag = "$paperclip$";
-  while (sanitized.includes(tag)) {
-    tag = `$paperclip_${Math.random().toString(36).slice(2, 8)}$`;
-  }
-  return `${tag}${sanitized}${tag}`;
+  // Keep each value on one physical line so even a literal statement
+  // breakpoint in user text cannot separate statements during restore.
+  const escaped = value.replaceAll("\\", "\\\\").replaceAll("'", "''").replaceAll("\r", "\\r").replaceAll("\n", "\\n");
+  return `E'${escaped}'`;
 }
 
 function normalizeTableNameSet(values: string[] | undefined): Set<string> {
@@ -223,14 +220,24 @@ function tableKey(schemaName: string, tableName: string): string {
   return `${schemaName}.${tableName}`;
 }
 
+// Legacy dumps may contain literal CR and CRLF inside quoted text. Split on LF only.
+async function* readLines(stream: AsyncIterable<string>): AsyncGenerator<string> {
+  let lineParts: string[] = [];
+  for await (const chunk of stream) {
+    const [head = "", ...rest] = chunk.split("\n");
+    lineParts.push(head);
+    for (const part of rest) {
+      yield lineParts.join("");
+      lineParts = [part];
+    }
+  }
+  yield lineParts.join("");
+}
+
 async function* readRestoreStatements(backupFile: string): AsyncGenerator<string> {
   const raw = createReadStream(backupFile);
   const stream = backupFile.endsWith(".gz") ? raw.pipe(createGunzip()) : raw;
   stream.setEncoding("utf8");
-  const reader = createInterface({
-    input: stream,
-    crlfDelay: Infinity,
-  });
   let statementLines: string[] = [];
 
   const flushStatement = () => {
@@ -240,8 +247,8 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
   };
 
   try {
-    for await (const line of reader) {
-      if (line === STATEMENT_BREAKPOINT) {
+    for await (const line of readLines(stream)) {
+      if (line === STATEMENT_BREAKPOINT || line === `${STATEMENT_BREAKPOINT}\r`) {
         const statement = flushStatement();
         if (statement.length > 0) {
           yield statement;
@@ -256,7 +263,6 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
       yield trailingStatement;
     }
   } finally {
-    reader.close();
     stream.destroy();
     raw.destroy();
   }
@@ -278,6 +284,7 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
 
   const writeChunk = async (chunk: string): Promise<void> => {
     if (streamError) throw streamError;
+    if (stream.destroyed) return;
     const canContinue = stream.write(chunk);
     if (!canContinue) {
       await new Promise<void>((resolve, reject) => {
@@ -289,12 +296,19 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
           cleanup();
           reject(error);
         };
+        // destroy() without an error emits only "close".
+        const handleClose = () => {
+          cleanup();
+          reject(streamError ?? new Error(`Backup file closed before it was written: ${filePath}`));
+        };
         const cleanup = () => {
           stream.off("drain", handleDrain);
           stream.off("error", handleError);
+          stream.off("close", handleClose);
         };
         stream.once("drain", handleDrain);
         stream.once("error", handleError);
+        stream.once("close", handleClose);
       });
     }
     if (streamError) throw streamError;
@@ -345,8 +359,12 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
       closed = true;
       bufferedLines = [];
       bufferedBytes = 0;
+      const closedStream = new Promise<void>((resolve) => {
+        if (stream.closed) resolve();
+        else stream.once("close", resolve);
+      });
       stream.destroy();
-      await pendingWrite.catch(() => {});
+      await Promise.all([closedStream, pendingWrite.catch(() => {})]);
       if (existsSync(filePath)) {
         try {
           unlinkSync(filePath);
@@ -365,14 +383,17 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const includeMigrationJournal = opts.includeMigrationJournal === true;
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
-  const sql = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+  const client = postgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
   mkdirSync(opts.backupDir, { recursive: true });
   const sqlFile = resolve(opts.backupDir, `${filenamePrefix}-${timestamp()}.sql`);
   const backupFile = `${sqlFile}.gz`;
   const writer = createBufferedTextFileWriter(sqlFile);
 
-  try {
-    await sql`SELECT 1`;
+  const writeSnapshot = async (sql: postgres.TransactionSql) => {
+    // Values are dumped as text; pin the formats that depend on server settings.
+    await sql.unsafe(
+      "SET LOCAL datestyle = 'ISO'; SET LOCAL intervalstyle = 'postgres'; SET LOCAL extra_float_digits = 3",
+    );
 
     const emit = (line: string) => writer.emit(line);
     const emitStatement = (statement: string) => {
@@ -699,21 +720,19 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         WHERE table_schema = ${schema_name} AND table_name = ${tablename}
         ORDER BY ordinal_position
       `;
-      const colNames = cols.map((c) => `"${c.column_name}"`).join(", ");
+      const colNames = cols.map((c) => quoteIdentifier(c.column_name)).join(", ");
 
       emit(`-- Data for: ${schema_name}.${tablename} (${count[0]!.n} rows)`);
 
-      const rows = await sql.unsafe(`SELECT * FROM ${qualifiedTableName}`).values();
+      // Let PostgreSQL render each value; driver-parsed values lose type information and precision.
+      const columnsAsText = cols.map((c) => `${quoteIdentifier(c.column_name)}::text`).join(", ");
+      const rows = await sql.unsafe(`SELECT ${columnsAsText} FROM ${qualifiedTableName}`).values();
       const nullifiedColumns = nullifiedColumnsByTable.get(tablename) ?? new Set<string>();
       for (const row of rows) {
         const values = row.map((rawValue: unknown, index) => {
           const columnName = cols[index]?.column_name;
           const val = columnName && nullifiedColumns.has(columnName) ? null : rawValue;
           if (val === null || val === undefined) return "NULL";
-          if (typeof val === "boolean") return val ? "true" : "false";
-          if (typeof val === "number") return String(val);
-          if (val instanceof Date) return formatSqlLiteral(val.toISOString());
-          if (typeof val === "object") return formatSqlLiteral(JSON.stringify(val));
           return formatSqlLiteral(String(val));
         });
         emitStatement(`INSERT INTO ${qualifiedTableName} (${colNames}) VALUES (${values.join(", ")});`);
@@ -741,7 +760,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     emitStatement("COMMIT;");
     emit("");
+  };
 
+  try {
+    // One pinned connection and one snapshot for both metadata and data.
+    await client.begin("isolation level repeatable read read only", writeSnapshot);
     await writer.close();
 
     // Compress the SQL file with gzip
@@ -768,7 +791,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     }
     throw error;
   } finally {
-    await sql.end();
+    await client.end();
   }
 }
 

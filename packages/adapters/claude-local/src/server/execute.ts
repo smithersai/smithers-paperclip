@@ -592,15 +592,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       } as Record<string, unknown>)
       : null;
     const clearSessionForMaxTurns = isClaudeMaxTurnsResult(parsed);
+    const processFailed = (proc.exitCode ?? 0) !== 0;
+    const fallbackError = processFailed ? `Claude exited with code ${proc.exitCode ?? -1}` : "Claude run failed";
 
     return {
       exitCode: proc.exitCode,
       signal: proc.signal,
       timedOut: false,
-      errorMessage:
-        (proc.exitCode ?? 0) === 0
-          ? null
-          : describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`,
+      errorMessage: processFailed || parsed.is_error === true ? describeClaudeFailure(parsed) ?? fallbackError : null,
       errorCode: loginMeta.requiresLogin ? "claude_auth_required" : null,
       errorMeta,
       usage,

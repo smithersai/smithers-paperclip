@@ -78,6 +78,20 @@ describe("parsePiJsonl", () => {
     expect(parsed.toolCalls[0].isError).toBe(false);
   });
 
+  it("keeps absent results nullable and preserves content from earlier events", () => {
+    const blocks = [{ type: "text", text: "found" }, { type: "text", text: " again" }];
+    const events = [
+      { type: "tool_execution_start", toolCallId: "a", toolName: "read" },
+      { type: "tool_execution_start", toolCallId: "b", toolName: "read" },
+      { type: "tool_execution_end", toolCallId: "a", result: blocks },
+      { type: "tool_execution_end", toolCallId: "b", isError: true },
+      { type: "turn_end", toolResults: [{ toolCallId: "a" }] },
+    ];
+    const parsed = parsePiJsonl(events.map((event) => JSON.stringify(event)).join("\n"));
+    expect(parsed.toolCalls[0].result).toBe(JSON.stringify(blocks));
+    expect(parsed.toolCalls[1]).toMatchObject({ result: null, isError: true });
+  });
+
   it("matches same-name tool executions by tool call ID", () => {
     const stdout = [
       JSON.stringify({

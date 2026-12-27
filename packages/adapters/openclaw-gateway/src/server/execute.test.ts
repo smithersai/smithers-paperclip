@@ -64,3 +64,27 @@ describe("resolveSessionKey fallback", () => {
     ).toBe("agent:meridian:triage");
   });
 });
+
+describe("session scope across repeated runs", () => {
+  it("reuses issue sessions and isolates run sessions across agents", () => {
+    const allKeys = new Set<string>();
+    for (const agentId of [null, "meridian", "atlas"]) {
+      const key = (strategy: "issue" | "run", runId: string, issueId: string) =>
+        resolveSessionKey({ strategy, configuredSessionKey: "triage", agentId, runId, issueId });
+      const issues = new Set<string>();
+      const runs = new Set<string>();
+      for (let run = 0; run < 32; run++) {
+        const runId = "run-" + run;
+        const issueId = "issue-" + (run % 4);
+        issues.add(key("issue", runId, issueId));
+        runs.add(key("run", runId, issueId));
+        expect(key("issue", runId, issueId)).toBe(key("issue", "retry", issueId));
+        expect(key("run", runId, issueId)).toBe(key("run", runId, "other"));
+      }
+      expect(issues.size).toBe(4);
+      expect(runs.size).toBe(32);
+      for (const session of [...issues, ...runs]) allKeys.add(session);
+    }
+    expect(allKeys.size).toBe(108);
+  });
+});

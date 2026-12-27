@@ -34,7 +34,7 @@ function contentType(filePath: string): string {
 }
 
 function normalizeFilePath(baseDir: string, reqPath: string): string {
-  const pathname = reqPath.split("?")[0] || "/";
+  const pathname = decodeURIComponent(reqPath.split("?")[0] || "/");
   const resolved = pathname === "/" ? "/index.js" : pathname;
   const absolute = path.resolve(baseDir, `.${resolved}`);
   const normalizedBase = `${path.resolve(baseDir)}${path.sep}`;
@@ -45,13 +45,11 @@ function normalizeFilePath(baseDir: string, reqPath: string): string {
 }
 
 function send404(res: ServerResponse) {
-  res.statusCode = 404;
-  res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.end(JSON.stringify({ error: "Not found" }));
+  sendJson(res, { error: "Not found" }, 404);
 }
 
-function sendJson(res: ServerResponse, value: unknown) {
-  res.statusCode = 200;
+function sendJson(res: ServerResponse, value: unknown, statusCode = 200) {
+  res.statusCode = statusCode;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.end(JSON.stringify(value));
 }
@@ -102,7 +100,7 @@ async function startUiWatcher(uiDir: string, onReload: (filePath: string) => voi
         const next = snapshotSignature(nextRows);
         if (next === previous) return;
         previous = next;
-        onReload("__snapshot__");
+        onReload(path.join(uiDir, "__snapshot__"));
       } catch {
         // Ignore transient read errors while bundlers are writing files.
       }
@@ -165,7 +163,17 @@ export async function startPluginDevServer(options: PluginDevServerOptions = {})
 
       res.statusCode = 200;
       res.setHeader("Content-Type", contentType(filePath));
-      createReadStream(filePath).pipe(res);
+      const stream = createReadStream(filePath);
+      stream.once("error", (error: NodeJS.ErrnoException) => {
+        if (res.headersSent) {
+          res.destroy();
+        } else if (error.code === "ENOENT") {
+          send404(res);
+        } else {
+          sendJson(res, { error: "Failed to read file" }, 500);
+        }
+      });
+      stream.pipe(res);
     } catch {
       send404(res);
     }
@@ -185,10 +193,15 @@ export async function startPluginDevServer(options: PluginDevServerOptions = {})
 
   const watcher = await startUiWatcher(uiDir, notifyReload);
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, host, () => resolve());
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, host, () => resolve());
+    });
+  } catch (error) {
+    watcher.close();
+    throw error;
+  }
 
   const address = server.address();
   const actualPort = address && typeof address === "object" ? (address as AddressInfo).port : port;

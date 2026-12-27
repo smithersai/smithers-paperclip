@@ -176,6 +176,19 @@ export interface PluginDetailTabProps {
   };
 }
 
+/** Props for a toolbar button on an entity page. */
+export interface PluginToolbarButtonProps {
+  context: PluginHostContext & {
+    entityId: string;
+    entityType: string;
+  };
+}
+
+/** Props for a global toolbar button in the company header. */
+export interface PluginGlobalToolbarButtonProps {
+  context: PluginHostContext;
+}
+
 /**
  * Props passed to a plugin sidebar component.
  *

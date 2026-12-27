@@ -881,6 +881,8 @@ const presets = createPluginBundlerPresets({ uiEntry: "src/ui/index.tsx" });
 // presets.rollup.worker / presets.rollup.manifest / presets.rollup.ui
 ```
 
+The esbuild and Rollup manifest presets bundle local imports and keep `@paperclipai/plugin-sdk` external.
+
 ## Local dev server (hot-reload events)
 
 ```bash
@@ -893,6 +895,8 @@ Or programmatically:
 import { startPluginDevServer } from "@paperclipai/plugin-sdk/dev-server";
 const server = await startPluginDevServer({ rootDir: process.cwd() });
 ```
+
+Each `reload` event includes `type`, `file` and `at`. The `file` field is relative to the UI directory. When the polling watcher detects a change, it sends `__snapshot__` in that field.
 
 Dev server endpoints:
 - `GET /__paperclip__/health` returns `{ ok, rootDir, uiDir }`

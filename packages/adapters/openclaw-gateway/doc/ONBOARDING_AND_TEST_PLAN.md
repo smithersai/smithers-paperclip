@@ -90,7 +90,9 @@ curl -fsS http://127.0.0.1:3100/api/health
 3. In `/new` OpenClaw session, OpenClaw can still create a Paperclip task.
 
 ## Manual Smoke Checklist
-Use [doc/OPENCLAW_ONBOARDING.md](../../../../doc/OPENCLAW_ONBOARDING.md) as the operator runbook.
+1. Follow the [onboarding flow](#current-product-flow) with a clean OpenClaw instance.
+2. Verify the gateway connection and pairing against the adapter's [authentication modes](../README.md#auth-modes) and [device authentication instructions](../README.md#device-auth).
+3. Run all three [functional checks](#4-functional-e2e-assertions) and record the resulting Paperclip tasks.
 
 ## Regression Gates
 Required before merge:

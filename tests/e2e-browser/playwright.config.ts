@@ -9,12 +9,16 @@ const runningAuthAccessControlSpec =
   process.argv.some((arg) => arg.includes("auth-access-control.spec.ts"))
   || process.env.PAPERCLIP_PLAYWRIGHT_AUTH_ACCESS_CONTROL === "1";
 const deploymentMode = runningAuthAccessControlSpec ? "authenticated" : "local_trusted";
-const reuseExistingServer = runningAuthAccessControlSpec ? false : !process.env.CI;
-const apiPort = Number(process.env.PAPERCLIP_E2E_API_PORT ?? (runningAuthAccessControlSpec ? "3310" : "3100"));
-const uiPort = Number(process.env.PAPERCLIP_E2E_UI_PORT ?? (runningAuthAccessControlSpec ? "5373" : "5173"));
-const instanceDir =
-  process.env.PAPERCLIP_E2E_INSTANCE_DIR
-  ?? (runningAuthAccessControlSpec ? ".paperclip-test-auth" : `.paperclip-test-${apiPort}`);
+function testPort(value: string | undefined, fallback: number) {
+  const port = Number(value ?? fallback);
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || port === 3100 || port === 5173) {
+    throw new Error("Use a dedicated browser test port outside the development ports");
+  }
+  return port;
+}
+const apiPort = testPort(process.env.PAPERCLIP_E2E_API_PORT, runningAuthAccessControlSpec ? 3310 : 3210);
+const uiPort = testPort(process.env.PAPERCLIP_E2E_UI_PORT, runningAuthAccessControlSpec ? 5373 : 5273);
+if (apiPort === uiPort) throw new Error("Browser test ports must be distinct");
 const apiBaseUrl = `http://localhost:${apiPort}`;
 const uiBaseUrl = `http://localhost:${uiPort}`;
 
@@ -37,15 +41,19 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: `cd ${JSON.stringify(serverDir)} && rm -rf ${instanceDir} && INSTANCE_DIR=${instanceDir} DEPLOYMENT_MODE=${deploymentMode} AUTH_RATE_LIMIT_MAX=200 PORT=${apiPort} bun src/index.ts`,
+      cwd: serverDir,
+      command: "bun --preload ../../tests/e2e-browser/isolated-instance.ts src/index.ts",
+      env: { DEPLOYMENT_MODE: deploymentMode, AUTH_RATE_LIMIT_MAX: "200", PORT: String(apiPort) },
       url: `${apiBaseUrl}/api/health`,
-      reuseExistingServer,
+      reuseExistingServer: false,
       timeout: 30_000,
     },
     {
-      command: `cd ${JSON.stringify(repoRoot)} && API_PROXY_TARGET=${JSON.stringify(apiBaseUrl)} UI_DEV_PORT=${uiPort} pnpm --filter @paperclipai/ui dev`,
+      cwd: repoRoot,
+      command: "pnpm --filter @paperclipai/ui dev",
+      env: { API_PROXY_TARGET: apiBaseUrl, UI_DEV_PORT: String(uiPort) },
       url: uiBaseUrl,
-      reuseExistingServer,
+      reuseExistingServer: false,
       timeout: 30_000,
     },
   ],

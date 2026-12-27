@@ -1,6 +1,5 @@
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
-
-const API_BASE = "http://localhost:3100/api";
+import { API_BASE } from "./helpers";
 
 type Company = {
   id: string;

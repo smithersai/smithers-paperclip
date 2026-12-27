@@ -12,10 +12,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { attachFailureDiagnostics } from "./helpers";
+import { API_BASE, UI_BASE, attachFailureDiagnostics } from "./helpers";
 
-const API_BASE = process.env.PAPERCLIP_E2E_API_BASE ?? "http://localhost:3100/api";
-const UI_BASE = process.env.PAPERCLIP_E2E_UI_BASE ?? "http://localhost:5173";
 const DEFAULT_PASSWORD = "AuthPassw0rd!";
 const TEMP_SERVER_START_TIMEOUT_MS = 20_000;
 

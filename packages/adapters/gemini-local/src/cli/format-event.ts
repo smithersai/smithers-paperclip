@@ -1,4 +1,5 @@
 import pc from "picocolors";
+import { isGeminiResultError, readGeminiTool, readGeminiUsage } from "../stream-json.js";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -93,15 +94,7 @@ function printTextMessage(prefix: string, colorize: (text: string) => string, me
 }
 
 function printUsage(parsed: Record<string, unknown>) {
-  const usage = asRecord(parsed.usage) ?? asRecord(parsed.usageMetadata);
-  const usageMetadata = asRecord(usage?.usageMetadata);
-  const source = usageMetadata ?? usage ?? {};
-  const input = asNumber(source.input_tokens, asNumber(source.inputTokens, asNumber(source.promptTokenCount)));
-  const output = asNumber(source.output_tokens, asNumber(source.outputTokens, asNumber(source.candidatesTokenCount)));
-  const cached = asNumber(
-    source.cached_input_tokens,
-    asNumber(source.cachedInputTokens, asNumber(source.cachedContentTokenCount)),
-  );
+  const { inputTokens: input, outputTokens: output, cachedInputTokens: cached } = readGeminiUsage(parsed);
   const cost = asNumber(parsed.total_cost_usd, asNumber(parsed.cost_usd, asNumber(parsed.cost)));
   console.log(pc.blue(`tokens: in=${input} out=${output} cached=${cached} cost=$${cost.toFixed(6)}`));
 }
@@ -112,16 +105,20 @@ export function printGeminiStreamEvent(raw: string, _debug: boolean): void {
 
   let parsed: Record<string, unknown> | null = null;
   try {
-    parsed = JSON.parse(line) as Record<string, unknown>;
+    parsed = asRecord(JSON.parse(line));
   } catch {
     console.log(line);
     return;
   }
 
+  if (!parsed) {
+    console.log(line);
+    return;
+  }
   const type = asString(parsed.type);
 
-  if (type === "system") {
-    const subtype = asString(parsed.subtype);
+  if (type === "system" || type === "init") {
+    const subtype = type === "init" ? "init" : asString(parsed.subtype);
     if (subtype === "init") {
       const sessionId =
         asString(parsed.session_id) ||
@@ -141,6 +138,28 @@ export function printGeminiStreamEvent(raw: string, _debug: boolean): void {
       return;
     }
     console.log(pc.blue(`system: ${subtype || "event"}`));
+    return;
+  }
+
+  if (
+    type === "message" &&
+    typeof parsed.content === "string" &&
+    (parsed.role === "user" || parsed.role === "assistant")
+  ) {
+    const color = parsed.role === "user" ? pc.gray : pc.green;
+    if (parsed.content) console.log(color(`${parsed.role}: ${parsed.content}`));
+    return;
+  }
+
+  const tool = readGeminiTool(parsed);
+  if (tool?.kind === "tool_call") {
+    console.log(pc.yellow(`tool_call: ${tool.name}`));
+    console.log(pc.gray(stringifyUnknown(tool.input)));
+    return;
+  }
+  if (tool?.kind === "tool_result") {
+    console.log((tool.isError ? pc.red : pc.cyan)(`tool_result${tool.isError ? " (error)" : ""}`));
+    if (tool.content) console.log((tool.isError ? pc.red : pc.gray)(tool.content));
     return;
   }
 
@@ -190,17 +209,22 @@ export function printGeminiStreamEvent(raw: string, _debug: boolean): void {
 
   if (type === "result") {
     printUsage(parsed);
-    const subtype = asString(parsed.subtype, "result");
-    const isError = parsed.is_error === true;
+    const subtype = asString(parsed.subtype, asString(parsed.status, "result"));
+    const isError = isGeminiResultError(parsed);
     if (subtype || isError) {
       console.log((isError ? pc.red : pc.blue)(`result: subtype=${subtype} is_error=${isError ? "true" : "false"}`));
+    }
+    if (isError) {
+      const detail = errorText(parsed.error ?? parsed.message ?? parsed.result);
+      if (detail) console.log(pc.red(detail));
     }
     return;
   }
 
   if (type === "error") {
     const text = errorText(parsed.error ?? parsed.message ?? parsed.detail);
-    if (text) console.log(pc.red(`error: ${text}`));
+    if (parsed.severity === "warning") console.log(pc.yellow(`warning: ${text}`));
+    else if (text) console.log(pc.red(`error: ${text}`));
     return;
   }
 

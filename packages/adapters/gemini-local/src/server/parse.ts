@@ -1,4 +1,5 @@
 import { asNumber, asString, parseJson, parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { isGeminiResultError, readGeminiUsage } from "../stream-json.js";
 
 function collectMessageText(message: unknown): string[] {
   if (typeof message === "string") {
@@ -50,31 +51,10 @@ function asErrorText(value: unknown): string {
   }
 }
 
-function accumulateUsage(
-  target: { inputTokens: number; cachedInputTokens: number; outputTokens: number },
-  usageRaw: unknown,
-) {
-  const usage = parseObject(usageRaw);
-  const usageMetadata = parseObject(usage.usageMetadata);
-  const source = Object.keys(usageMetadata).length > 0 ? usageMetadata : usage;
-
-  target.inputTokens += asNumber(
-    source.input_tokens,
-    asNumber(source.inputTokens, asNumber(source.promptTokenCount, 0)),
-  );
-  target.cachedInputTokens += asNumber(
-    source.cached_input_tokens,
-    asNumber(source.cachedInputTokens, asNumber(source.cachedContentTokenCount, 0)),
-  );
-  target.outputTokens += asNumber(
-    source.output_tokens,
-    asNumber(source.outputTokens, asNumber(source.candidatesTokenCount, 0)),
-  );
-}
-
 export function parseGeminiJsonl(stdout: string) {
   let sessionId: string | null = null;
   const messages: string[] = [];
+  let inDelta = false;
   let errorMessage: string | null = null;
   let costUsd: number | null = null;
   let resultEvent: Record<string, unknown> | null = null;
@@ -84,6 +64,18 @@ export function parseGeminiJsonl(stdout: string) {
     cachedInputTokens: 0,
     outputTokens: 0,
   };
+
+  function accumulateUsage(event: Record<string, unknown>) {
+    const { aggregate, ...tokens } = readGeminiUsage(event);
+    if (aggregate) {
+      // Final stream stats already include every step.
+      Object.assign(usage, tokens);
+    } else {
+      usage.inputTokens += tokens.inputTokens;
+      usage.outputTokens += tokens.outputTokens;
+      usage.cachedInputTokens += tokens.cachedInputTokens;
+    }
+  }
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -96,6 +88,25 @@ export function parseGeminiJsonl(stdout: string) {
     if (foundSessionId) sessionId = foundSessionId;
 
     const type = asString(event.type, "").trim();
+
+    if (type === "error" && event.severity === "warning") continue;
+    if (type === "message" && event.role === "assistant" && event.delta === true) {
+      // Delta boundaries can fall inside words or isolate a single space.
+      const text = asString(event.content, "");
+      if (text) {
+        if (inDelta) messages[messages.length - 1] += text;
+        else messages.push(text);
+        inDelta = true;
+      }
+      continue;
+    }
+    inDelta = false;
+
+    if (type === "message") {
+      const text = asString(event.content, "").trim();
+      if (event.role === "assistant" && text) messages.push(text);
+      continue;
+    }
 
     if (type === "assistant") {
       messages.push(...collectMessageText(event.message));
@@ -123,17 +134,16 @@ export function parseGeminiJsonl(stdout: string) {
 
     if (type === "result") {
       resultEvent = event;
-      accumulateUsage(usage, event.usage ?? event.usageMetadata);
+      accumulateUsage(event);
       const resultText =
         asString(event.result, "").trim() ||
         asString(event.text, "").trim() ||
         asString(event.response, "").trim();
       if (resultText && messages.length === 0) messages.push(resultText);
       costUsd = asNumber(event.total_cost_usd, asNumber(event.cost_usd, asNumber(event.cost, costUsd ?? 0))) || costUsd;
-      const isError = event.is_error === true || asString(event.subtype, "").toLowerCase() === "error";
-      if (isError) {
-        const text = asErrorText(event.error ?? event.message ?? event.result).trim();
-        if (text) errorMessage = text;
+      if (isGeminiResultError(event)) {
+        const text = asErrorText(event.error ?? event.message ?? event.result ?? "").trim();
+        errorMessage = text || errorMessage || "Gemini run failed";
       }
       continue;
     }
@@ -161,7 +171,7 @@ export function parseGeminiJsonl(stdout: string) {
     }
 
     if (type === "step_finish" || event.usage || event.usageMetadata) {
-      accumulateUsage(usage, event.usage ?? event.usageMetadata);
+      accumulateUsage(event);
       costUsd = asNumber(event.total_cost_usd, asNumber(event.cost_usd, asNumber(event.cost, costUsd ?? 0))) || costUsd;
       continue;
     }

@@ -253,7 +253,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
   let currentConfig: Record<string, unknown> = {};
 
   // Plugin handler registrations (populated during setup())
-  const eventHandlers: EventRegistration[] = [];
+  const eventHandlers = new Set<EventRegistration>();
   const jobHandlers = new Map<string, (job: PluginJobContext) => Promise<void>>();
   const launcherRegistrations = new Map<string, PluginLauncherRegistration>();
   const dataHandlers = new Map<string, (params: Record<string, unknown>) => Promise<unknown>>();
@@ -386,7 +386,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             if (!maybeFn) throw new Error("Event handler function is required");
             registration = { name, filter: filterOrFn, fn: maybeFn };
           }
-          eventHandlers.push(registration);
+          eventHandlers.add(registration);
           // Register subscription on the host so events are forwarded to this worker
           void callHost("events.subscribe", { eventPattern: name, filter: registration.filter ?? null }).catch((err) => {
             notifyHost("log", {
@@ -395,8 +395,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             });
           });
           return () => {
-            const idx = eventHandlers.indexOf(registration);
-            if (idx !== -1) eventHandlers.splice(idx, 1);
+            eventHandlers.delete(registration);
           };
         },
 
@@ -972,7 +971,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
   async function handleOnEvent(params: OnEventParams): Promise<void> {
     const event = params.event;
 
-    for (const registration of eventHandlers) {
+    for (const registration of [...eventHandlers]) {
+      // New listeners start with the next event. Respect removals during dispatch.
+      if (!eventHandlers.has(registration)) continue;
       // Check event type match
       const exactMatch = registration.name === event.eventType;
       const wildcardPluginAll =

@@ -1,6 +1,44 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { parseJson, runChildProcess } from "./server-utils.js";
+import {
+  normalizePaperclipWakePayload,
+  parseJson,
+  renderPaperclipWakePrompt,
+  runChildProcess,
+  stringifyPaperclipWakePayload,
+} from "./server-utils.js";
+
+it("preserves reviewer actions and nonblank comments through serialization and prompt rendering", () => {
+  const wake = {
+    executionStage: {
+      wakeRole: " Reviewer ",
+      currentParticipant: { type: " AGENT ", agentId: " agent-1 " },
+      allowedActions: [" approve ", "", 42, "request_changes"],
+    },
+    comments: [
+      { id: "ignored", body: "   " },
+      { id: " comment-1 ", body: "Please review" },
+    ],
+  };
+  const normalized = normalizePaperclipWakePayload(wake);
+  expect(normalized).toMatchObject({
+    executionStage: {
+      wakeRole: "reviewer",
+      currentParticipant: { type: "agent", agentId: "agent-1", userId: null },
+      allowedActions: ["approve", "request_changes"],
+    },
+    comments: [{ id: "comment-1", body: "Please review" }],
+    includedCount: 1,
+  });
+  expect(JSON.parse(stringifyPaperclipWakePayload(wake)!)).toEqual(normalized);
+  for (const resumedSession of [true, false]) {
+    const prompt = renderPaperclipWakePrompt(wake, { resumedSession });
+    expect(prompt).toContain("execution participant: agent agent-1");
+    expect(prompt).toContain("allowed actions: approve, request_changes");
+    expect(prompt).toContain("Please review");
+    expect(prompt).not.toContain("ignored");
+  }
+});
 
 describe("parseJson", () => {
   it("returns only records for adapter event lines", () => {

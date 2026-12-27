@@ -142,7 +142,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
   const sessions = new Map<string, AgentSession>();
   const sessionEventCallbacks = new Map<string, (event: AgentSessionEvent) => void>();
 
-  const events: EventRegistration[] = [];
+  const events = new Set<EventRegistration>();
   const jobs = new Map<string, (job: PluginJobContext) => Promise<void>>();
   const launchers = new Map<string, PluginLauncherRegistration>();
   const dataHandlers = new Map<string, (params: Record<string, unknown>) => Promise<unknown>>();
@@ -166,10 +166,9 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           if (!maybeFn) throw new Error("event handler is required");
           registration = { name, filter: filterOrFn, fn: maybeFn };
         }
-        events.push(registration);
+        events.add(registration);
         return () => {
-          const idx = events.indexOf(registration);
-          if (idx !== -1) events.splice(idx, 1);
+          events.delete(registration);
         };
       },
       async emit(name, companyId, payload) {
@@ -679,7 +678,9 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         payload,
       };
 
-      for (const handler of events) {
+      for (const handler of [...events]) {
+        // New listeners start with the next event. Respect removals during dispatch.
+        if (!events.has(handler)) continue;
         const exactMatch = handler.name === event.eventType;
         const wildcardPluginAll = handler.name === "plugin.*" && String(event.eventType).startsWith("plugin.");
         const wildcardPluginOne = String(handler.name).endsWith(".*")

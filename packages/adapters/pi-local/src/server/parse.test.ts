@@ -78,6 +78,55 @@ describe("parsePiJsonl", () => {
     expect(parsed.toolCalls[0].isError).toBe(false);
   });
 
+  it("matches same-name tool executions by tool call ID", () => {
+    const stdout = [
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "tool_1",
+        toolName: "read",
+        args: { path: "/first.txt" },
+      }),
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "tool_2",
+        toolName: "read",
+        args: { path: "/second.txt" },
+      }),
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "tool_2",
+        toolName: "read",
+        result: "second contents",
+        isError: true,
+      }),
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "tool_1",
+        toolName: "read",
+        result: "first contents",
+        isError: false,
+      }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.toolCalls).toEqual([
+      {
+        toolCallId: "tool_1",
+        toolName: "read",
+        args: { path: "/first.txt" },
+        result: "first contents",
+        isError: false,
+      },
+      {
+        toolCallId: "tool_2",
+        toolName: "read",
+        args: { path: "/second.txt" },
+        result: "second contents",
+        isError: true,
+      },
+    ]);
+  });
+
   it("handles errors in tool execution", () => {
     const stdout = [
       JSON.stringify({

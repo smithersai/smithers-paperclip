@@ -316,7 +316,12 @@ function extractUsageError(text: string): string | null {
   return null;
 }
 
+function isResetLine(line: string): boolean {
+  return normalizeForLabelSearch(line).startsWith("resets");
+}
+
 function percentFromLine(line: string): number | null {
+  if (isResetLine(line)) return null;
   const match = line.match(/([0-9]{1,3}(?:\.[0-9]+)?)\s*%/i);
   if (!match) return null;
   const rawValue = Number(match[1]);
@@ -370,7 +375,7 @@ function formatClaudeCliDetail(label: string, lines: string[]): string | null {
     return firstLine;
   }
 
-  const resetLine = lines.find((line) => /^resets/i.test(line) || normalizeForLabelSearch(line).startsWith("resets"));
+  const resetLine = lines.find(isResetLine);
   if (!resetLine) return null;
   return resetLine
     .replace(/^Resets/i, "Resets ")

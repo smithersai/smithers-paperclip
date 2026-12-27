@@ -122,11 +122,12 @@ function resolveInstalledEntryTarget(
   return { targetPath: fullPath, kind: "file" };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function parseObject(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return {};
-  }
-  return value as Record<string, unknown>;
+  return isRecord(value) ? value : {};
 }
 
 export function asString(value: unknown, fallback: string): string {
@@ -147,7 +148,8 @@ export function asStringArray(value: unknown): string[] {
 
 export function parseJson(value: string): Record<string, unknown> | null {
   try {
-    return JSON.parse(value) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(value);
+    return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
   }

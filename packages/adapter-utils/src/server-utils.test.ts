@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { runChildProcess } from "./server-utils.js";
+import { parseJson, runChildProcess } from "./server-utils.js";
+
+describe("parseJson", () => {
+  it("returns only records for adapter event lines", () => {
+    expect(parseJson('{"data":[1,2]}')).toEqual({ data: [1, 2] });
+    for (const line of ["[]", "[1]", "false", "42", '"message"', "null", "{"]) {
+      expect(parseJson(line), line).toBeNull();
+    }
+  });
+});
 
 describe("runChildProcess", () => {
   it("waits for onSpawn before sending stdin to the child", async () => {

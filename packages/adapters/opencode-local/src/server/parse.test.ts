@@ -49,6 +49,36 @@ describe("parseOpenCodeJsonl", () => {
   });
 });
 
+describe("parseOpenCodeJsonl cumulative accounting", () => {
+  it("accumulates usage and cost across multiple finished steps", () => {
+    const stdout = [
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          tokens: { input: 10, output: 4, reasoning: 2, cache: { read: 3 } },
+          cost: 0.001,
+        },
+      }),
+      "not valid JSON",
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          tokens: { input: 20, output: 5, reasoning: 1, cache: { read: 7 } },
+          cost: 0.002,
+        },
+      }),
+    ].join("\n");
+
+    const parsed = parseOpenCodeJsonl(stdout);
+    expect(parsed.usage).toEqual({
+      inputTokens: 30,
+      cachedInputTokens: 10,
+      outputTokens: 12,
+    });
+    expect(parsed.costUsd).toBeCloseTo(0.003, 6);
+  });
+});
+
 describe("parseOpenCodeJsonl error handling", () => {
   it("uses the nested error message when the top-level message is blank", () => {
     const stdout = JSON.stringify({

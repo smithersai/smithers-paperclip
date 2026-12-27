@@ -89,7 +89,8 @@ export function createPluginBundlerPresets(input: PluginBundlerPresetInput = {})
   const esbuildManifest: EsbuildLikeOptions = {
     entryPoints: [manifestEntry],
     outdir,
-    bundle: false,
+    bundle: true,
+    external: ["@paperclipai/plugin-sdk"],
     format: "esm",
     platform: "node",
     target: "node20",

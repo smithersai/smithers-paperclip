@@ -3,7 +3,6 @@
   "compilerOptions": {
     "outDir": "dist",
     "rootDir": "..",
-    "baseUrl": ".",
     "paths": {
       "@paperclipai/server": ["./src/types/paperclip-server-shim.d.ts"]
     }

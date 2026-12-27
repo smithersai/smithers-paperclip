@@ -163,7 +163,11 @@ describe("Workflow Foundation", () => {
     } catch (error) {
       expect(error).toBeInstanceOf(WorkflowRunServiceError);
       const code = (error as WorkflowRunServiceError).code;
-      expect(["RUN_EXISTS", "RUN_ACTIVE", "RUN_NOT_ACTIVE", "HTTP_409"]).toContain(code);
+      if (code === "CONFLICT") {
+        expect((error as WorkflowRunServiceError).message).toBe(`Run ${run.id} is already active`);
+      } else {
+        expect(["RUN_EXISTS", "RUN_ACTIVE", "RUN_NOT_ACTIVE", "HTTP_409"]).toContain(code);
+      }
     }
 
     const after = db

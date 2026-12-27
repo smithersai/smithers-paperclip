@@ -38,3 +38,12 @@ describe("legacy agent config helpers", () => {
     ).toBe(true);
   });
 });
+
+it("hides the deprecated field when an edit form has an array cwd", () => {
+  expect(
+    shouldShowLegacyWorkingDirectoryField({
+      isCreate: false,
+      adapterConfig: { cwd: ["/tmp/workspace"] },
+    }),
+  ).toBe(false);
+});

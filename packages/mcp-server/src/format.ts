@@ -1,6 +1,7 @@
 import { PaperclipApiError } from "./client.js";
 
-type McpTextResponse = {
+export type McpTextResponse = {
+  isError?: boolean;
   content: Array<{ type: "text"; text: string }>;
 };
 
@@ -16,16 +17,14 @@ export function formatTextResponse(value: unknown): McpTextResponse {
 }
 
 export function formatErrorResponse(error: unknown): McpTextResponse {
-  if (error instanceof PaperclipApiError) {
-    return formatTextResponse({
-      error: error.message,
-      status: error.status,
-      method: error.method,
-      path: error.path,
-      body: error.body,
-    });
-  }
-  return formatTextResponse({
-    error: error instanceof Error ? error.message : String(error),
-  });
+  const details = error instanceof PaperclipApiError
+    ? {
+        error: error.message,
+        status: error.status,
+        method: error.method,
+        path: error.path,
+        body: error.body,
+      }
+    : { error: error instanceof Error ? error.message : String(error) };
+  return { ...formatTextResponse(details), isError: true };
 }

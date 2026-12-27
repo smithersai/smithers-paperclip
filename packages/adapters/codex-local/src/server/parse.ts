@@ -19,7 +19,7 @@ export function parseCodexJsonl(stdout: string) {
 
     const type = asString(event.type, "");
     if (type === "thread.started") {
-      sessionId = asString(event.thread_id, sessionId ?? "") || sessionId;
+      sessionId = asString(event.thread_id, "").trim() || sessionId;
       continue;
     }
 

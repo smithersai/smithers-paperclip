@@ -3,6 +3,7 @@ import type { TelemetryConfig } from "./types.js";
 const CI_ENV_VARS = ["CI", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "GITHUB_ACTIONS", "GITLAB_CI"];
 
 function isCI(): boolean {
+  if (/^\d+$/.test(process.env.BUILD_NUMBER?.trim() ?? "")) return true;
   return CI_ENV_VARS.some((key) => process.env[key] === "true" || process.env[key] === "1");
 }
 

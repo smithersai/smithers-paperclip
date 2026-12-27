@@ -102,7 +102,7 @@ runWorker(plugin, import.meta.url);
 
 **Context (`ctx`) in setup:** `config`, `events`, `jobs`, `launchers`, `http`, `secrets`, `activity`, `state`, `entities`, `projects`, `companies`, `issues`, `agents`, `goals`, `data`, `actions`, `streams`, `tools`, `metrics`, `logger`, `manifest`. Worker-side host APIs are capability-gated; declare capabilities in the manifest.
 
-**Agents:** `ctx.agents.invoke(agentId, companyId, opts)` for one-shot invocation. `ctx.agents.sessions` for two-way chat: `create`, `list`, `sendMessage` (with streaming `onEvent` callback), `close`. See the [Plugin Authoring Guide](../../doc/plugins/PLUGIN_AUTHORING_GUIDE.md#agent-sessions-two-way-chat) for details.
+**Agents:** `ctx.agents.invoke(agentId, companyId, opts)` for one-shot invocation. `ctx.agents.sessions` for two-way chat: `create`, `list`, `sendMessage` (with streaming `onEvent` callback), `close`. See [Agent sessions](#agent-sessions-two-way-chat) for details.
 
 **Jobs:** Declare in `manifest.jobs` with `jobKey`, `displayName`, `schedule` (cron). Register handler with `ctx.jobs.register(jobKey, fn)`. **Webhooks:** Declare in `manifest.webhooks` with `endpointKey`; handle in `onWebhook(input)`. **State:** `ctx.state.get/set/delete(scopeKey)`; scope kinds: `instance`, `company`, `project`, `project_workspace`, `agent`, `issue`, `goal`, `run`.
 
@@ -858,8 +858,18 @@ import manifest from "../src/manifest.js";
 
 const harness = createTestHarness({ manifest });
 await plugin.definition.setup(harness.ctx);
-await harness.emit("issue.created", { issueId: "iss_1" }, { entityId: "iss_1", entityType: "issue" });
+await harness.emit("issue.created", { issueId: "iss_1" }, {
+  companyId: "company_1",
+  entityId: "iss_1",
+  entityType: "issue",
+});
 ```
+
+Pass event metadata in the third argument. A subscription filtered to `company_1` receives this event even though its payload has no company ID. The harness uses the payload's `companyId` only when the envelope omits it, then defaults to `"test-company"`.
+
+For a project or agent event, set `entityType` to `"project"` or `"agent"` and pass its `entityId`. The corresponding filter checks that ID. For other entities, such as issues, the filters check `payload.projectId` and `payload.agentId`.
+
+Run the harness tests from the workspace root with `pnpm --filter @paperclipai/plugin-sdk exec vitest run`.
 
 ## Bundler presets
 
@@ -870,6 +880,8 @@ const presets = createPluginBundlerPresets({ uiEntry: "src/ui/index.tsx" });
 // presets.esbuild.worker / presets.esbuild.manifest / presets.esbuild.ui
 // presets.rollup.worker / presets.rollup.manifest / presets.rollup.ui
 ```
+
+The esbuild and Rollup manifest presets bundle local imports and keep `@paperclipai/plugin-sdk` external.
 
 ## Local dev server (hot-reload events)
 
@@ -883,6 +895,8 @@ Or programmatically:
 import { startPluginDevServer } from "@paperclipai/plugin-sdk/dev-server";
 const server = await startPluginDevServer({ rootDir: process.cwd() });
 ```
+
+Each `reload` event includes `type`, `file` and `at`. The `file` field is relative to the UI directory. When the polling watcher detects a change, it sends `__snapshot__` in that field.
 
 Dev server endpoints:
 - `GET /__paperclip__/health` returns `{ ok, rootDir, uiDir }`

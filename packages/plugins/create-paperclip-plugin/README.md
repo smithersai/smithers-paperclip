@@ -2,8 +2,11 @@
 
 Scaffolding tool for creating new Paperclip plugins.
 
+An installed CLI, including `npx`, needs `--sdk-path` pointing to the plugin SDK in a local Paperclip checkout. Run from the directory where you want the plugin or pass `--output` to choose its parent directory.
+
 ```bash
-npx @paperclipai/create-paperclip-plugin my-plugin
+npx @paperclipai/create-paperclip-plugin my-plugin \
+  --sdk-path /absolute/path/to/paperclip/packages/plugins/sdk
 ```
 
 Or with options:
@@ -14,13 +17,15 @@ npx @paperclipai/create-paperclip-plugin @acme/my-plugin \
   --category connector \
   --display-name "Acme Connector" \
   --description "Syncs Acme data into Paperclip" \
-  --author "Acme Inc"
+  --author "Acme Inc" \
+  --sdk-path /absolute/path/to/paperclip/packages/plugins/sdk
 ```
 
-Supported templates: `default`, `connector`, `workspace`  
-Supported categories: `connector`, `workspace`, `automation`, `ui`
+All templates generate the same starter files. `default` and `connector` use the `connector` category. The `workspace` template defaults to the `workspace` category. An explicit `--category` overrides either default.
 
-Generates:
+The available categories are `connector`, `workspace`, `automation` and `ui`.
+
+The generated project includes
 - typed manifest + worker entrypoint
 - example UI widget using the supported `@paperclipai/plugin-sdk/ui` hooks
 - test file using `@paperclipai/plugin-sdk/testing`
@@ -29,17 +34,20 @@ Generates:
 
 The scaffold intentionally uses plain React elements rather than host-provided UI kit components, because the current plugin runtime does not ship a stable shared component library yet.
 
-Inside this repo, the generated package uses `@paperclipai/plugin-sdk` via `workspace:*`.
+The CLI built inside the Paperclip checkout finds its sibling SDK automatically. For an in-repository plugin, use a workspace directory such as `packages/plugins/examples`. The project uses `@paperclipai/plugin-sdk` via `workspace:*`.
 
-Outside this repo, the scaffold snapshots `@paperclipai/plugin-sdk` from your local Paperclip checkout into a `.paperclip-sdk/` tarball and points the generated package at that local file by default. You can override the SDK source explicitly:
+```bash
+node packages/plugins/create-paperclip-plugin/dist/index.js my-plugin \
+  --output packages/plugins/examples
+```
+
+For an output directory outside the checkout, the CLI runs `pnpm build` and `pnpm pack` for `@paperclipai/shared` and `@paperclipai/plugin-sdk`. Install the checkout's dependencies first. The generated project points to local tarballs under `.paperclip-sdk/`. A failed pack leaves the destination available for a retry.
 
 ```bash
 node packages/plugins/create-paperclip-plugin/dist/index.js @acme/my-plugin \
   --output /absolute/path/to/plugins \
   --sdk-path /absolute/path/to/paperclip/packages/plugins/sdk
 ```
-
-That gives you an outside-repo local development path before the SDK is published to npm.
 
 ## Workflow after scaffolding
 

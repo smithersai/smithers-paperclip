@@ -11,7 +11,8 @@ const BATCH_SIZE = 50;
 const SEND_TIMEOUT_MS = 5_000;
 
 export class TelemetryClient {
-  private queue: TelemetryEvent[] = [];
+  private readonly queue: TelemetryEvent[] = [];
+  private readonly inFlight = new Set<Promise<void>>();
   private readonly config: TelemetryConfig;
   private readonly stateFactory: () => TelemetryState;
   private readonly version: string;
@@ -24,26 +25,43 @@ export class TelemetryClient {
     this.version = version;
   }
 
-  track(eventName: TelemetryEventName, dimensions?: Record<string, string | number | boolean>): void {
+  track(
+    eventName: TelemetryEventName,
+    dimensions?: TelemetryEvent["dimensions"] | (() => TelemetryEvent["dimensions"]),
+  ): void {
     if (!this.config.enabled) return;
-    this.getState(); // ensure state is initialised (side-effect: creates state file on first call)
+    let eventDimensions: TelemetryEvent["dimensions"];
+    try {
+      this.getState();
+      eventDimensions = typeof dimensions === "function" ? dimensions() : dimensions ?? {};
+    } catch {
+      // State or dimensions unavailable. Drop this event and try again next time.
+      return;
+    }
 
     this.queue.push({
       name: eventName,
       occurredAt: new Date().toISOString(),
-      dimensions: dimensions ?? {},
+      dimensions: eventDimensions,
     });
 
-    if (this.queue.length >= BATCH_SIZE) {
-      void this.flush();
-    }
+    if (this.queue.length >= BATCH_SIZE) this.sendQueuedEvents();
   }
 
   async flush(): Promise<void> {
-    if (!this.config.enabled || this.queue.length === 0) return;
+    this.sendQueuedEvents();
+    // An automatic flush may already have emptied the queue before shutdown.
+    await Promise.all(this.inFlight);
+  }
 
-    const events = this.queue.splice(0);
-    const state = this.getState();
+  private sendQueuedEvents(): void {
+    if (!this.config.enabled || !this.state || this.queue.length === 0) return;
+    const request = this.send(this.queue.splice(0), this.state);
+    this.inFlight.add(request);
+    void request.finally(() => this.inFlight.delete(request));
+  }
+
+  private async send(events: TelemetryEvent[], state: TelemetryState): Promise<void> {
     const endpoint = this.config.endpoint ?? DEFAULT_ENDPOINT;
     const app = this.config.app ?? "paperclip";
     const schemaVersion = this.config.schemaVersion ?? "1";

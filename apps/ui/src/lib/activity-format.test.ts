@@ -57,4 +57,53 @@ describe("activity formatting", () => {
     expect(formatActivityVerb("issue.reviewers_updated", details, { agentMap })).toBe("updated reviewers on");
     expect(formatIssueActivityAction("issue.reviewers_updated", details, { agentMap })).toBe("updated reviewers");
   });
+
+  it("humanizes underscore-separated status values in issue update verbs", () => {
+    expect(
+      formatActivityVerb("issue.updated", {
+        status: "in_progress",
+        _previous: { status: "not_yet_started" },
+      }),
+    ).toBe("changed status from not yet started to in progress on");
+    expect(formatActivityVerb("issue.updated", { status: "in_review" })).toBe("changed status to in review on");
+  });
+
+  it("humanizes underscore-separated priority values in issue update verbs", () => {
+    expect(
+      formatActivityVerb("issue.updated", {
+        priority: "very_high",
+        _previous: { priority: "not_set" },
+      }),
+    ).toBe("changed priority from not set to very high on");
+    expect(formatActivityVerb("issue.updated", { priority: "very_high" })).toBe("changed priority to very high on");
+  });
+
+  it("combines every changed issue field into one issue activity action", () => {
+    const details = {
+      description: "New description",
+      title: "New title",
+      assigneeAgentId: "agent-reviewer",
+      priority: "very_high",
+      status: "in_progress",
+      _previous: { status: "in_review", priority: "not_set" },
+    };
+
+    expect(formatIssueActivityAction("issue.updated", details)).toBe(
+      "changed the status from in review to in progress, " +
+        "changed the priority from not set to very high, " +
+        "assigned the issue, updated the title, updated the description",
+    );
+  });
+
+  it("reports cleared assignees as unassigned within a combined issue activity action", () => {
+    const details = {
+      status: "in_review",
+      assigneeAgentId: null,
+      assigneeUserId: null,
+    };
+
+    expect(formatIssueActivityAction("issue.updated", details)).toBe(
+      "changed the status to in review, unassigned the issue",
+    );
+  });
 });

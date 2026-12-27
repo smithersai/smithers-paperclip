@@ -80,6 +80,19 @@ pnpm dev
 
 Data persists by default in `.paperclip/instances/default`.
 
+## Browser test isolation
+
+Run `pnpm e2e` from the repository root. Browser tests reset companies and
+must use their own servers. The default test API and UI ports are 3210 and
+5273. The separate authenticated mode uses 3310 and 5373. A busy port stops
+the run. Use `PAPERCLIP_E2E_API_PORT` and `PAPERCLIP_E2E_UI_PORT` to choose
+other dedicated ports.
+
+The server creates a fresh `paperclip-browser-*` instance under the system
+temporary directory. Set `PAPERCLIP_E2E_INSTANCE_DIR` to choose its parent
+directory. Existing directories are never cleared. The instance remains
+available after the run for inspection.
+
 ## Docker Run
 
 ```bash

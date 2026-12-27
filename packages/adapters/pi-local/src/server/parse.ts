@@ -126,7 +126,9 @@ export function parsePiJsonl(stdout: string): ParsedPiOutput {
           // Find matching tool call by toolCallId
           const existingCall = result.toolCalls.find((tc) => tc.toolCallId === toolCallId);
           if (existingCall) {
-            existingCall.result = typeof content === "string" ? content : JSON.stringify(content);
+            if (content !== undefined) {
+              existingCall.result = typeof content === "string" ? content : JSON.stringify(content);
+            }
             existingCall.isError = isError;
           }
         }
@@ -187,7 +189,9 @@ export function parsePiJsonl(stdout: string): ParsedPiOutput {
       // Find the tool call by toolCallId (not toolName, to handle multiple calls to same tool)
       const existingCall = result.toolCalls.find((tc) => tc.toolCallId === toolCallId);
       if (existingCall) {
-        existingCall.result = typeof toolResult === "string" ? toolResult : JSON.stringify(toolResult);
+        if (toolResult !== undefined) {
+          existingCall.result = typeof toolResult === "string" ? toolResult : JSON.stringify(toolResult);
+        }
         existingCall.isError = isError;
       }
       currentToolCall = null;

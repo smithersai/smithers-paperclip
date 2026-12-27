@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { api, attachFailureDiagnostics, createAgent, createCompany, createIssue } from "./helpers";
+import { API_BASE, api, attachFailureDiagnostics, createAgent, createCompany, createIssue } from "./helpers";
 
 type Agent = {
   id: string;
@@ -162,7 +162,7 @@ test("comment is required for execution decisions", async () => {
 
   await markDoneAndWaitForReview(company.id, issue.id, reviewer.id);
 
-  const noComment = await fetch(`http://localhost:3100/api/companies/${company.id}/issues/${issue.id}/execution-decisions`, {
+  const noComment = await fetch(`${API_BASE}/companies/${company.id}/issues/${issue.id}/execution-decisions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -185,7 +185,7 @@ test("non-participant cannot advance the active signoff stage", async () => {
 
   await markDoneAndWaitForReview(company.id, issue.id, reviewer.id);
 
-  const denied = await fetch(`http://localhost:3100/api/companies/${company.id}/issues/${issue.id}/execution-decisions`, {
+  const denied = await fetch(`${API_BASE}/companies/${company.id}/issues/${issue.id}/execution-decisions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({

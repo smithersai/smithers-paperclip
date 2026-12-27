@@ -6,3 +6,27 @@ packages:
   - apps/server
   - apps/ui
   - cli
+
+allowBuilds:
+  '@embedded-postgres/darwin-arm64@19.0.0-beta.20': true
+  '@embedded-postgres/darwin-x64@19.0.0-beta.20': true
+  '@embedded-postgres/linux-arm64@19.0.0-beta.20': true
+  '@embedded-postgres/linux-arm@19.0.0-beta.20': true
+  '@embedded-postgres/linux-ia32@19.0.0-beta.20': true
+  '@embedded-postgres/linux-ppc64@19.0.0-beta.20': true
+  '@embedded-postgres/linux-x64@19.0.0-beta.20': true
+  '@embedded-postgres/windows-x64@19.0.0-beta.20': true
+  '@smthrs/jj-darwin-arm64@0.33.0': false
+  '@smthrs/jj-darwin-x64@0.33.0': false
+  '@smthrs/jj-linux-arm64@0.33.0': false
+  '@smthrs/jj-linux-x64@0.33.0': false
+  '@smthrs/jj-win32-x64@0.33.0': false
+  'esbuild@0.18.20 || 0.25.12 || 0.28.2': false
+  'es5-ext@0.10.64': false
+  'msgpackr-extract@3.0.4': false
+
+# 0.12.23 imports tapClientLookup and tapClientResource from the legacy store.
+overrides:
+  '@assistant-ui/core': 0.1.13
+  '@assistant-ui/store': 0.2.6
+  '@assistant-ui/tap': 0.5.7

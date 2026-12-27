@@ -1,6 +1,13 @@
 import type { Page, TestInfo } from "@playwright/test";
 
-export const API_BASE = process.env.PAPERCLIP_E2E_API_BASE ?? "http://localhost:3100/api";
+function requireTestBase(name: string): string {
+  const base = process.env[name];
+  if (!base) throw new Error("Use the browser suite Playwright config to start isolated servers");
+  return base;
+}
+
+export const API_BASE = requireTestBase("PAPERCLIP_E2E_API_BASE");
+export const UI_BASE = requireTestBase("PAPERCLIP_E2E_UI_BASE");
 
 // ─── Types ───────────────────────────────────────────────────────────
 export type Company = { id: string; name: string; issuePrefix: string };

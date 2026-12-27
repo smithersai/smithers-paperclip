@@ -30,6 +30,49 @@ describe("PaperclipApiClient", () => {
     expect(headers["content-type"]).toBe("application/json");
   });
 
+  it("returns null for HTTP 204 without reading the response body", async () => {
+    const response = new Response(null, { status: 204 });
+    const jsonSpy = vi.spyOn(response, "json");
+    const textSpy = vi.spyOn(response, "text");
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(response);
+    const client = new PaperclipApiClient({ apiBase: "http://localhost:3100" });
+
+    const result = await client.get("/api/test");
+
+    expect(result).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(jsonSpy).not.toHaveBeenCalled();
+    expect(textSpy).not.toHaveBeenCalled();
+  });
+
+  it("returns null for a successful response containing exactly three spaces", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("   ", { status: 200 }),
+    );
+    const client = new PaperclipApiClient({ apiBase: "http://localhost:3100" });
+
+    const result = await client.get("/api/test");
+
+    expect(result).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves query strings when joining paths to an API base with a path prefix", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    const client = new PaperclipApiClient({ apiBase: "http://localhost:3100/paperclip/" });
+
+    const result = await client.get("/api/companies?limit=2&offset=4");
+
+    expect(result).toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://localhost:3100/paperclip/api/companies?limit=2&offset=4",
+      expect.objectContaining({ method: "GET" }),
+    );
+  });
+
   it("returns null on ignoreNotFound", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ error: "Not found" }), { status: 404 }),

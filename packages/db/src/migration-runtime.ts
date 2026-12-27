@@ -51,6 +51,13 @@ function readPidFilePort(postmasterPidFile: string): number | null {
   }
 }
 
+/** Discover an existing cluster without initializing it or creating a database. */
+export function runningEmbeddedPostgresPort(dataDir: string, preferredPort: number): number | null {
+  const pidFile = path.resolve(dataDir, "postmaster.pid");
+  if (!readRunningPostmasterPid(pidFile)) return null;
+  return readPidFilePort(pidFile) ?? preferredPort;
+}
+
 async function isPortInUse(port: number): Promise<boolean> {
   return await new Promise((resolve) => {
     const server = createServer();
@@ -95,12 +102,11 @@ async function ensureEmbeddedPostgresConnection(
   const selectedPort = await findAvailablePort(preferredPort);
   const postmasterPidFile = path.resolve(dataDir, "postmaster.pid");
   const pgVersionFile = path.resolve(dataDir, "PG_VERSION");
-  const runningPid = readRunningPostmasterPid(postmasterPidFile);
-  const runningPort = readPidFilePort(postmasterPidFile);
+  const runningPort = runningEmbeddedPostgresPort(dataDir, preferredPort);
   const preferredAdminConnectionString = `postgres://paperclip:paperclip@127.0.0.1:${preferredPort}/postgres`;
   const logBuffer = createEmbeddedPostgresLogBuffer();
 
-  if (!runningPid && existsSync(pgVersionFile)) {
+  if (runningPort === null && existsSync(pgVersionFile)) {
     try {
       const actualDataDir = await getPostgresDataDirectory(preferredAdminConnectionString);
       const matchesDataDir =
@@ -123,8 +129,8 @@ async function ensureEmbeddedPostgresConnection(
     }
   }
 
-  if (runningPid) {
-    const port = runningPort ?? preferredPort;
+  if (runningPort !== null) {
+    const port = runningPort;
     const adminConnectionString = `postgres://paperclip:paperclip@127.0.0.1:${port}/postgres`;
     await ensurePostgresDatabase(adminConnectionString, "paperclip");
     return {

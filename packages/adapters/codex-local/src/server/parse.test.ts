@@ -27,6 +27,32 @@ describe("parseCodexJsonl", () => {
       errorMessage: "resume failed",
     });
   });
+
+  it("ignores blank replacement IDs without discarding a valid thread", () => {
+    const blank = JSON.stringify({ type: "thread.started", thread_id: "   " });
+    const started = JSON.stringify({ type: "thread.started", thread_id: "thread_1" });
+    expect(parseCodexJsonl(blank).sessionId).toBeNull();
+    expect(parseCodexJsonl([started, blank].join("\n")).sessionId).toBe("thread_1");
+  });
+
+  it("joins completed assistant messages in event order and skips other item types", () => {
+    const stdout = [
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "agent_message", text: "First response" },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "reasoning", text: "Internal reasoning" },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "agent_message", text: "Second response" },
+      }),
+    ].join("\n");
+
+    expect(parseCodexJsonl(stdout).summary).toBe("First response\n\nSecond response");
+  });
 });
 
 describe("isCodexUnknownSessionError", () => {
@@ -46,5 +72,24 @@ describe("isCodexUnknownSessionError", () => {
 
   it("does not classify unrelated Codex failures as stale sessions", () => {
     expect(isCodexUnknownSessionError("", "model overloaded")).toBe(false);
+  });
+});
+
+it("preserves omitted token counts when a later turn reports zero output tokens", () => {
+  const stdout = [
+    JSON.stringify({
+      type: "turn.completed",
+      usage: { input_tokens: 10, cached_input_tokens: 2, output_tokens: 4 },
+    }),
+    JSON.stringify({
+      type: "turn.completed",
+      usage: { output_tokens: 0 },
+    }),
+  ].join("\n");
+
+  expect(parseCodexJsonl(stdout).usage).toEqual({
+    inputTokens: 10,
+    cachedInputTokens: 2,
+    outputTokens: 0,
   });
 });

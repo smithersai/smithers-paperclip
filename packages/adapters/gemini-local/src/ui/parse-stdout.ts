@@ -1,4 +1,5 @@
 import type { TranscriptEntry } from "@paperclipai/adapter-utils";
+import { isGeminiResultError, readGeminiTool, readGeminiUsage } from "../stream-json.js";
 
 function safeJsonParse(text: string): unknown {
   try {
@@ -194,20 +195,6 @@ function readSessionId(parsed: Record<string, unknown>): string {
   );
 }
 
-function readUsage(parsed: Record<string, unknown>) {
-  const usage = asRecord(parsed.usage) ?? asRecord(parsed.usageMetadata);
-  const usageMetadata = asRecord(usage?.usageMetadata);
-  const source = usageMetadata ?? usage ?? {};
-  return {
-    inputTokens: asNumber(source.input_tokens, asNumber(source.inputTokens, asNumber(source.promptTokenCount))),
-    outputTokens: asNumber(source.output_tokens, asNumber(source.outputTokens, asNumber(source.candidatesTokenCount))),
-    cachedTokens: asNumber(
-      source.cached_input_tokens,
-      asNumber(source.cachedInputTokens, asNumber(source.cachedContentTokenCount)),
-    ),
-  };
-}
-
 export function parseGeminiStdoutLine(line: string, ts: string): TranscriptEntry[] {
   const parsed = asRecord(safeJsonParse(line));
   if (!parsed) {
@@ -216,8 +203,8 @@ export function parseGeminiStdoutLine(line: string, ts: string): TranscriptEntry
 
   const type = asString(parsed.type);
 
-  if (type === "system") {
-    const subtype = asString(parsed.subtype);
+  if (type === "system" || type === "init") {
+    const subtype = type === "init" ? "init" : asString(parsed.subtype);
     if (subtype === "init") {
       const sessionId = readSessionId(parsed);
       return [{ kind: "init", ts, model: asString(parsed.model, "gemini"), sessionId }];
@@ -228,6 +215,19 @@ export function parseGeminiStdoutLine(line: string, ts: string): TranscriptEntry
     }
     return [{ kind: "system", ts, text: `system: ${subtype || "event"}` }];
   }
+
+  if (type === "message" && typeof parsed.content === "string") {
+    const text = parsed.content;
+    if (parsed.role === "assistant" && parsed.delta === true) {
+      return text ? [{ kind: "assistant", ts, text, delta: true }] : [];
+    }
+    if (parsed.role === "user" || parsed.role === "assistant") {
+      return collectTextEntries(text, ts, parsed.role);
+    }
+  }
+
+  const tool = readGeminiTool(parsed);
+  if (tool) return [{ ...tool, ts }];
 
   if (type === "assistant") {
     return parseAssistantMessage(parsed.message, ts);
@@ -247,8 +247,9 @@ export function parseGeminiStdoutLine(line: string, ts: string): TranscriptEntry
   }
 
   if (type === "result") {
-    const usage = readUsage(parsed);
-    const errors = parsed.is_error === true
+    const usage = readGeminiUsage(parsed);
+    const isError = isGeminiResultError(parsed);
+    const errors = isError
       ? [errorText(parsed.error ?? parsed.message ?? parsed.result)].filter(Boolean)
       : [];
     return [{
@@ -257,16 +258,17 @@ export function parseGeminiStdoutLine(line: string, ts: string): TranscriptEntry
       text: asString(parsed.result) || asString(parsed.text) || asString(parsed.response),
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
-      cachedTokens: usage.cachedTokens,
+      cachedTokens: usage.cachedInputTokens,
       costUsd: asNumber(parsed.total_cost_usd, asNumber(parsed.cost_usd, asNumber(parsed.cost))),
-      subtype: asString(parsed.subtype, "result"),
-      isError: parsed.is_error === true,
+      subtype: asString(parsed.subtype, asString(parsed.status, "result")),
+      isError,
       errors,
     }];
   }
 
   if (type === "error") {
     const text = errorText(parsed.error ?? parsed.message ?? parsed.detail);
+    if (parsed.severity === "warning") return [{ kind: "system", ts, text: `warning: ${text}` }];
     return [{ kind: "stderr", ts, text: text || "error" }];
   }
 

@@ -302,28 +302,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     context,
   };
   const renderedSystemPromptExtension = renderTemplate(systemPromptExtension, templateData);
-  const renderedBootstrapPrompt =
-    !canResumeSession && bootstrapPromptTemplate.trim().length > 0
-      ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
-      : "";
-  const wakePrompt = renderPaperclipWakePrompt(context.paperclipWake, { resumedSession: canResumeSession });
-  const shouldUseResumeDeltaPrompt = canResumeSession && wakePrompt.length > 0;
-  const renderedHeartbeatPrompt = shouldUseResumeDeltaPrompt ? "" : renderTemplate(promptTemplate, templateData);
-  const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
-  const userPrompt = joinPromptSections([
-    renderedBootstrapPrompt,
-    wakePrompt,
-    sessionHandoffNote,
-    renderedHeartbeatPrompt,
-  ]);
-  const promptMetrics = {
-    systemPromptChars: renderedSystemPromptExtension.length,
-    promptChars: userPrompt.length,
-    bootstrapPromptChars: renderedBootstrapPrompt.length,
-    wakePromptChars: wakePrompt.length,
-    sessionHandoffChars: sessionHandoffNote.length,
-    heartbeatPromptChars: renderedHeartbeatPrompt.length,
-  };
 
   const commandNotes = (() => {
     if (!resolvedInstructionsFilePath) return [] as string[];
@@ -338,7 +316,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     ];
   })();
 
-  const buildArgs = (sessionFile: string): string[] => {
+  const buildArgs = (sessionFile: string, userPrompt: string): string[] => {
     const args: string[] = [];
     
     // Use JSON mode for structured output with print mode (non-interactive)
@@ -366,8 +344,31 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     return args;
   };
 
-  const runAttempt = async (sessionFile: string) => {
-    const args = buildArgs(sessionFile);
+  const runAttempt = async (sessionFile: string, resumedSession: boolean) => {
+    const renderedBootstrapPrompt =
+      !resumedSession && bootstrapPromptTemplate.trim().length > 0
+        ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
+        : "";
+    const wakePrompt = renderPaperclipWakePrompt(context.paperclipWake, { resumedSession });
+    const shouldUseResumeDeltaPrompt = resumedSession && wakePrompt.length > 0;
+    const renderedHeartbeatPrompt = shouldUseResumeDeltaPrompt ? "" : renderTemplate(promptTemplate, templateData);
+    const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
+    const userPrompt = joinPromptSections([
+      renderedBootstrapPrompt,
+      wakePrompt,
+      sessionHandoffNote,
+      renderedHeartbeatPrompt,
+    ]);
+    const promptMetrics = {
+      systemPromptChars: renderedSystemPromptExtension.length,
+      promptChars: userPrompt.length,
+      bootstrapPromptChars: renderedBootstrapPrompt.length,
+      wakePromptChars: wakePrompt.length,
+      sessionHandoffChars: sessionHandoffNote.length,
+      heartbeatPromptChars: renderedHeartbeatPrompt.length,
+    };
+
+    const args = buildArgs(sessionFile, userPrompt);
     if (onMeta) {
       await onMeta({
         adapterType: "pi_local",
@@ -421,6 +422,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     
     return {
       proc,
+      sessionFile,
       rawStderr: proc.stderr,
       parsed: parsePiJsonl(proc.stdout),
     };
@@ -429,10 +431,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const toResult = (
     attempt: {
       proc: { exitCode: number | null; signal: string | null; timedOut: boolean; stdout: string; stderr: string };
+      sessionFile: string;
       rawStderr: string;
       parsed: ReturnType<typeof parsePiJsonl>;
     },
-    clearSessionOnMissingSession = false,
+    isRetry = false,
   ): AdapterExecutionResult => {
     if (attempt.proc.timedOut) {
       return {
@@ -440,19 +443,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         signal: attempt.proc.signal,
         timedOut: true,
         errorMessage: `Timed out after ${timeoutSec}s`,
-        clearSession: clearSessionOnMissingSession,
+        clearSession: isRetry,
       };
     }
-
-    const resolvedSessionId = clearSessionOnMissingSession ? null : sessionPath;
-    const resolvedSessionParams = resolvedSessionId
-      ? { sessionId: resolvedSessionId, cwd }
-      : null;
 
     const stderrLine = firstNonEmptyLine(attempt.proc.stderr);
     const rawExitCode = attempt.proc.exitCode;
     const parsedError = attempt.parsed.errors.find((error) => error.trim().length > 0) ?? "";
     const effectiveExitCode = (rawExitCode ?? 0) === 0 && parsedError ? 1 : rawExitCode;
+    const resolvedSessionId = isRetry && effectiveExitCode !== 0 ? null : attempt.sessionFile;
+    const resolvedSessionParams = resolvedSessionId
+      ? { sessionId: resolvedSessionId, cwd }
+      : null;
+
     const fallbackErrorMessage = parsedError || stderrLine || `Pi exited with code ${rawExitCode ?? -1}`;
 
     return {
@@ -478,11 +481,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         stderr: attempt.proc.stderr,
       },
       summary: attempt.parsed.finalMessage ?? attempt.parsed.messages.join("\n\n").trim(),
-      clearSession: Boolean(clearSessionOnMissingSession),
+      clearSession: !resolvedSessionId,
     };
   };
 
-  const initial = await runAttempt(sessionPath);
+  const initial = await runAttempt(sessionPath, canResumeSession);
   const initialFailed =
     !initial.proc.timedOut && ((initial.proc.exitCode ?? 0) !== 0 || initial.parsed.errors.length > 0);
   
@@ -503,7 +506,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         throw err;
       }
     }
-    const retry = await runAttempt(newSessionPath);
+    const retry = await runAttempt(newSessionPath, false);
     return toResult(retry, true);
   }
 

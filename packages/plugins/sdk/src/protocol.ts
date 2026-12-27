@@ -971,13 +971,18 @@ export const MESSAGE_DELIMITER = "\n" as const;
 
 /**
  * Serialize a JSON-RPC message to a newline-delimited string for transmission
- * over stdio.
+ * over stdio. A void success needs an explicit null result on the wire
+ * because JSON omits properties whose value is undefined.
  *
  * @param message - Any JSON-RPC message (request, response, or notification)
  * @returns The JSON string terminated with a newline
  */
 export function serializeMessage(message: JsonRpcMessage): string {
-  return JSON.stringify(message) + MESSAGE_DELIMITER;
+  const wireMessage =
+    "result" in message && message.result === undefined && message.error === undefined
+      ? { ...message, result: null }
+      : message;
+  return JSON.stringify(wireMessage) + MESSAGE_DELIMITER;
 }
 
 /**

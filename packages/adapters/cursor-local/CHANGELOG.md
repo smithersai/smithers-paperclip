@@ -1,5 +1,11 @@
 # @paperclipai/adapter-cursor-local
 
+## Unreleased
+
+- Clear the unavailable session when a fresh retry returns no replacement ID.
+- Rebuild the full prompt when a saved session is unavailable. The fresh
+  attempt receives the bootstrap and heartbeat templates and the full wake payload.
+
 ## 0.3.1
 
 ### Patch Changes

@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
+import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
+import { companies, documentRevisions, documents } from "./schema/index.js";
 import {
   applyPendingMigrations,
   inspectMigrations,
@@ -179,6 +181,23 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
 
       const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
       try {
+        // Emulate a replay after the columns were added but before the backfill.
+        const db = drizzle(sql);
+        const [company] = await db.insert(companies).values({ name: "Revision replay" }).returning();
+        const [document] = await db.insert(documents).values({
+          companyId: company.id,
+          title: "Current",
+          format: "html",
+          latestBody: "Latest",
+        }).returning();
+        const revision = { companyId: company.id, documentId: document.id };
+        await db.insert(documentRevisions).values([
+          { ...revision, revisionNumber: 1, body: "Original", title: "Original", format: "text" },
+          { ...revision, revisionNumber: 2, body: "Latest" },
+        ]);
+        await sql`ALTER TABLE document_revisions ALTER COLUMN format DROP NOT NULL`;
+        await sql`UPDATE document_revisions SET format = NULL WHERE document_id = ${document.id} AND revision_number = 2`;
+
         const smoothSentinelsHash = await migrationHash("0046_smooth_sentinels.sql");
 
         await sql.unsafe(
@@ -235,6 +254,15 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
           }),
         ]);
         expect(columns[0]?.column_default).toContain("'markdown'");
+        expect(documentRevisions.format.notNull).toBe(true);
+        expect(documentRevisions.format.default).toBe("markdown");
+        const revisions = await verifySql`
+          SELECT title, format FROM document_revisions ORDER BY revision_number
+        `;
+        expect(revisions).toEqual([
+          { title: "Original", format: "text" },
+          { title: "Current", format: "html" },
+        ]);
       } finally {
         await verifySql.end();
       }

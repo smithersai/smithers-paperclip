@@ -1,23 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
-  MemoryService,
-  RagService,
-  createMemoryLayer,
-  createMemoryStore,
-  createRagPipeline,
-  createRagTool,
-  createSqliteVectorStore,
-  namespaceToString,
-  type MemoryNamespace,
-  type RetrievalResult,
-} from "smthrs";
+import { namespaceToString, type MemoryNamespace } from "smthrs";
 import { getSqlite } from "../domain/db/client.js";
-
-type MemoryRuntime = {
-  db: any;
-  vectorStore: ReturnType<typeof createSqliteVectorStore>;
-  defaultRagTool: ReturnType<typeof createRagTool>;
-};
 
 export type AgentMemoryFact = {
   namespace: string;
@@ -56,9 +39,6 @@ type RawVectorRow = {
 const EMBEDDING_DIMENSIONS = 128;
 const MAX_PROMPT_FACTS = 12;
 const MAX_PROMPT_MEMORY_CHARS = 800;
-
-let runtime: MemoryRuntime | null = null;
-let runtimeDb: any = null;
 
 export function agentMemoryNamespace(companyId: string, agentId: string): MemoryNamespace {
   return { kind: "agent", id: `${companyId}:${agentId}` };
@@ -100,20 +80,7 @@ export async function setAgentMemoryFact(
   value: unknown,
 ): Promise<AgentMemoryFact> {
   const ns = agentMemoryNamespace(companyId, agentId);
-  getMemoryRuntime();
-  setFactSync(ns, key, value);
-  await indexAgentMemoryDocument(ns, {
-    id: stableDocumentId(namespaceToString(ns), "fact", key),
-    content: `${key}: ${formatMemoryValue(value)}`,
-    metadata: {
-      kind: "working_fact",
-      namespace: namespaceToString(ns),
-      key,
-      companyId,
-      agentId,
-    },
-  });
-
+  setFactSync(ns, key, value, { companyId, agentId });
   const fact = getFactSync(ns, key);
   if (!fact) {
     throw new Error(`Memory fact was not stored: ${key}`);
@@ -159,16 +126,7 @@ export async function searchAgentMemory(
   topK = 5,
 ): Promise<AgentMemorySearchResult[]> {
   const ns = agentMemoryNamespace(companyId, agentId);
-  const runtime = getMemoryRuntime();
-  const pipeline = createRagPipeline({
-    vectorStore: runtime.vectorStore,
-    embeddingModel: localEmbeddingModel,
-    namespace: memoryVectorNamespace(ns),
-    topK,
-    chunkOptions: { strategy: "recursive", size: 1200, overlap: 120 },
-  });
-  const results = await pipeline.retrieve(query, { topK });
-  return normalizeSearchResults(results, query, ns, topK);
+  return searchAgentMemorySync(ns, query, topK);
 }
 
 export function recallHeartbeatMemoryForPrompt(
@@ -317,37 +275,6 @@ export function rememberHeartbeatExecution(args: {
   });
 }
 
-function getMemoryRuntime(): MemoryRuntime {
-  const db = ensureMemorySchema(getSqlite());
-  if (runtime && runtimeDb === db) return runtime;
-
-  const vectorStore = createSqliteVectorStore(db);
-  const defaultPipeline = createRagPipeline({
-    vectorStore,
-    embeddingModel: localEmbeddingModel,
-    namespace: "memory:global:default",
-    topK: 5,
-  });
-
-  runtime = {
-    db,
-    vectorStore,
-    defaultRagTool: createRagTool(defaultPipeline, {
-      name: "agent_memory_search",
-      description: "Search remembered agent context",
-      defaultTopK: 5,
-    }),
-  };
-  runtimeDb = db;
-
-  void MemoryService;
-  void RagService;
-  void createMemoryLayer;
-  void createMemoryStore;
-
-  return runtime;
-}
-
 function ensureMemorySchema(db: any): any {
   db.exec(`
     CREATE TABLE IF NOT EXISTS _smithers_memory_facts (
@@ -398,40 +325,14 @@ function ensureMemorySchema(db: any): any {
   return db;
 }
 
-async function indexAgentMemoryDocument(
-  ns: MemoryNamespace,
-  document: {
-    id: string;
-    content: string;
-    metadata: Record<string, unknown>;
-  },
-): Promise<void> {
-  const runtime = getMemoryRuntime();
-  const pipeline = createRagPipeline({
-    vectorStore: runtime.vectorStore,
-    embeddingModel: localEmbeddingModel,
-    namespace: memoryVectorNamespace(ns),
-    topK: 5,
-    chunkOptions: { strategy: "recursive", size: 1200, overlap: 120 },
-  });
-  await pipeline.ingest([
-    {
-      id: document.id,
-      content: document.content,
-      metadata: document.metadata,
-      format: "text",
-    },
-  ]);
-}
-
 function normalizeSearchResults(
-  results: RetrievalResult[],
+  results: AgentMemorySearchResult[],
   query: string,
   ns: MemoryNamespace,
   topK: number,
 ): AgentMemorySearchResult[] {
   const normalized = results.map((result) => ({
-    content: result.chunk.content,
+    content: result.content,
     score: Number.isFinite(result.score) ? result.score : 0,
     metadata: (result.metadata ?? {}) as Record<string, unknown>,
   }));
@@ -479,17 +380,7 @@ function searchAgentMemorySync(
     .sort((a, b) => b.score - a.score)
     .slice(0, topK);
 
-  return normalizeSearchResults(results.map((result) => ({
-    chunk: {
-      id: "",
-      documentId: "",
-      content: result.content,
-      index: 0,
-      metadata: result.metadata,
-    },
-    score: result.score,
-    metadata: result.metadata,
-  })), query, ns, topK);
+  return normalizeSearchResults(results, query, ns, topK);
 }
 
 function listFactsSync(ns: MemoryNamespace): AgentMemoryFact[] {
@@ -517,7 +408,12 @@ function getFactSync(ns: MemoryNamespace, key: string): AgentMemoryFact | null {
   return row ? serializeFact(row) : null;
 }
 
-function setFactSync(ns: MemoryNamespace, key: string, value: unknown): void {
+function setFactSync(
+  ns: MemoryNamespace,
+  key: string,
+  value: unknown,
+  owner?: { companyId: string; agentId: string },
+): void {
   const db = ensureMemorySchema(getSqlite());
   const now = Date.now();
   db.prepare(
@@ -535,10 +431,34 @@ function setFactSync(ns: MemoryNamespace, key: string, value: unknown): void {
     content: `${key}: ${formatMemoryValue(value)}`,
     metadata: {
       kind: "working_fact",
+      ...owner,
       namespace: namespaceToString(ns),
       key,
     },
   });
+}
+
+// Preserve the existing 1,200-character window and 120-character overlap.
+// Prefer paragraph, line and word breaks before falling back to a hard cut.
+function* semanticChunks(text: string) {
+  const size = 1200;
+  const overlap = 120;
+  let start = 0;
+  while (start + size < text.length) {
+    let end = start + size;
+    for (const separator of ["\n\n", "\n", " "]) {
+      const boundary = text.lastIndexOf(separator, end - separator.length);
+      if (boundary > start + size / 2) {
+        end = boundary + separator.length;
+        break;
+      }
+    }
+    if (/[\uDC00-\uDFFF]/.test(text[end])) end--;
+    yield text.slice(start, end);
+    start = end - overlap;
+    if (/[\uDC00-\uDFFF]/.test(text[start])) start--;
+  }
+  yield text.slice(start);
 }
 
 function upsertSemanticDocumentSync(
@@ -550,22 +470,35 @@ function upsertSemanticDocumentSync(
     metadata: Record<string, unknown>;
   },
 ): void {
-  const chunkId = createHash("sha256").update(`${document.id}:0`).digest("hex").slice(0, 16);
-  db.prepare(
+  const namespace = memoryVectorNamespace(ns);
+  const insert = db.prepare(
     `INSERT OR REPLACE INTO _smithers_vectors
       (id, namespace, content, embedding, dimensions, metadata_json, document_id, chunk_index, created_at_ms)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    chunkId,
-    memoryVectorNamespace(ns),
-    document.content,
-    floatArrayToBlob(embedText(document.content)),
-    EMBEDDING_DIMENSIONS,
-    JSON.stringify(document.metadata),
-    document.id,
-    0,
-    Date.now(),
   );
+  const metadata = JSON.stringify(document.metadata);
+  const now = Date.now();
+  const replace = db.transaction(() => {
+    db.prepare("DELETE FROM _smithers_vectors WHERE namespace = ? AND document_id = ?")
+      .run(namespace, document.id);
+    let index = 0;
+    for (const content of semanticChunks(document.content)) {
+      const chunkId = createHash("sha256").update(`${document.id}:${index}`).digest("hex").slice(0, 16);
+      insert.run(
+        chunkId,
+        namespace,
+        content,
+        floatArrayToBlob(embedText(content)),
+        EMBEDDING_DIMENSIONS,
+        metadata,
+        document.id,
+        index,
+        now,
+      );
+      index++;
+    }
+  });
+  replace();
 }
 
 function ensureThreadSync(
@@ -673,23 +606,6 @@ function extractFactsFromOutput(output: string): Array<{ key: string; value: str
   }
   return facts.slice(0, 10);
 }
-
-const localEmbeddingModel = {
-  specificationVersion: "v3" as const,
-  provider: "paperclip-local",
-  modelId: "hashing-bow-v1",
-  maxEmbeddingsPerCall: 64,
-  supportsParallelCalls: true,
-  async doEmbed(options: { values: string[] }) {
-    return {
-      embeddings: options.values.map(embedText),
-      usage: {
-        tokens: options.values.reduce((sum, value) => sum + Math.max(1, Math.ceil(value.length / 4)), 0),
-      },
-      warnings: [],
-    };
-  },
-};
 
 function embedText(value: string): number[] {
   const vector = new Array<number>(EMBEDDING_DIMENSIONS).fill(0);

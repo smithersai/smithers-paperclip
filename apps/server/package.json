@@ -21,8 +21,9 @@
   "dependencies": {
     "@paperclipai/shared": "workspace:*",
     "drizzle-orm": "^0.45.4",
-    "hono": "^5.0.3",
-    "smthrs": "^0.35.0",
+    "effect": "4.0.0-beta.102",
+    "hono": "^4.12.12",
+    "smthrs": "^0.33.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

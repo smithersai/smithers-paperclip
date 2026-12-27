@@ -79,6 +79,8 @@ export type {
   PluginPageProps,
   PluginWidgetProps,
   PluginDetailTabProps,
+  PluginToolbarButtonProps,
+  PluginGlobalToolbarButtonProps,
   PluginSidebarProps,
   PluginProjectSidebarItemProps,
   PluginCommentAnnotationProps,

@@ -1,5 +1,11 @@
 # @paperclipai/adapter-utils
 
+## Unreleased
+
+- Escalate child process timeouts after the grace period, handle early stdin closure and preserve UTF-8 output across chunks.
+- Keep quoted arguments intact when starting Windows command wrappers.
+- Treat blank numeric compaction settings as unset and preserve JSON quoting when masking home paths.
+
 ## 0.3.1
 
 ### Patch Changes

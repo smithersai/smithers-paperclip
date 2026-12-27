@@ -83,7 +83,7 @@ export function interpolateRoutineTemplate(
   if (template == null) return null;
   if (!values || Object.keys(values).length === 0) return template;
   return template.replace(ROUTINE_VARIABLE_MATCHER, (match, rawName: string) => {
-    if (!(rawName in values)) return match;
+    if (!Object.hasOwn(values, rawName)) return match;
     return stringifyRoutineVariableValue(values[rawName]);
   });
 }

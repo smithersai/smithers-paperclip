@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { allowsEvent } from "./event-filter.js";
 import type {
   PaperclipPluginManifestV1,
   PluginCapability,
@@ -94,14 +95,6 @@ function stateMapKey(input: ScopeKey): string {
   return `${normalized.scopeKind}|${normalized.scopeId ?? ""}|${normalized.namespace}|${normalized.stateKey}`;
 }
 
-function allowsEvent(filter: EventFilter | undefined, event: PluginEvent): boolean {
-  if (!filter) return true;
-  if (filter.companyId && filter.companyId !== String((event.payload as Record<string, unknown> | undefined)?.companyId ?? "")) return false;
-  if (filter.projectId && filter.projectId !== String((event.payload as Record<string, unknown> | undefined)?.projectId ?? "")) return false;
-  if (filter.agentId && filter.agentId !== String((event.payload as Record<string, unknown> | undefined)?.agentId ?? "")) return false;
-  return true;
-}
-
 function requireCapability(manifest: PaperclipPluginManifestV1, allowed: Set<PluginCapability>, capability: PluginCapability) {
   if (allowed.has(capability)) return;
   throw new Error(`Plugin '${manifest.id}' is missing required capability '${capability}' in test harness`);
@@ -149,7 +142,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
   const sessions = new Map<string, AgentSession>();
   const sessionEventCallbacks = new Map<string, (event: AgentSessionEvent) => void>();
 
-  const events: EventRegistration[] = [];
+  const events = new Set<EventRegistration>();
   const jobs = new Map<string, (job: PluginJobContext) => Promise<void>>();
   const launchers = new Map<string, PluginLauncherRegistration>();
   const dataHandlers = new Map<string, (params: Record<string, unknown>) => Promise<unknown>>();
@@ -173,10 +166,9 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           if (!maybeFn) throw new Error("event handler is required");
           registration = { name, filter: filterOrFn, fn: maybeFn };
         }
-        events.push(registration);
+        events.add(registration);
         return () => {
-          const idx = events.indexOf(registration);
-          if (idx !== -1) events.splice(idx, 1);
+          events.delete(registration);
         };
       },
       async emit(name, companyId, payload) {
@@ -676,7 +668,8 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       const event: PluginEvent = {
         eventId: base?.eventId ?? randomUUID(),
         eventType,
-        companyId: base?.companyId ?? "test-company",
+        // Older fixtures supply the company only in the payload.
+        companyId: base?.companyId ?? String((payload as { companyId?: unknown } | null)?.companyId ?? "test-company"),
         occurredAt: base?.occurredAt ?? new Date().toISOString(),
         actorId: base?.actorId,
         actorType: base?.actorType,
@@ -685,13 +678,15 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         payload,
       };
 
-      for (const handler of events) {
+      for (const handler of [...events]) {
+        // New listeners start with the next event. Respect removals during dispatch.
+        if (!events.has(handler)) continue;
         const exactMatch = handler.name === event.eventType;
         const wildcardPluginAll = handler.name === "plugin.*" && String(event.eventType).startsWith("plugin.");
         const wildcardPluginOne = String(handler.name).endsWith(".*")
           && String(event.eventType).startsWith(String(handler.name).slice(0, -1));
         if (!exactMatch && !wildcardPluginAll && !wildcardPluginOne) continue;
-        if (!allowsEvent(handler.filter, event)) continue;
+        if (handler.filter && !allowsEvent(handler.filter, event)) continue;
         await handler.fn(event);
       }
     },

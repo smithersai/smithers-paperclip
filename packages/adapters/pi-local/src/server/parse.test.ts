@@ -78,6 +78,69 @@ describe("parsePiJsonl", () => {
     expect(parsed.toolCalls[0].isError).toBe(false);
   });
 
+  it("keeps absent results nullable and preserves content from earlier events", () => {
+    const blocks = [{ type: "text", text: "found" }, { type: "text", text: " again" }];
+    const events = [
+      { type: "tool_execution_start", toolCallId: "a", toolName: "read" },
+      { type: "tool_execution_start", toolCallId: "b", toolName: "read" },
+      { type: "tool_execution_end", toolCallId: "a", result: blocks },
+      { type: "tool_execution_end", toolCallId: "b", isError: true },
+      { type: "turn_end", toolResults: [{ toolCallId: "a" }] },
+    ];
+    const parsed = parsePiJsonl(events.map((event) => JSON.stringify(event)).join("\n"));
+    expect(parsed.toolCalls[0].result).toBe(JSON.stringify(blocks));
+    expect(parsed.toolCalls[1]).toMatchObject({ result: null, isError: true });
+  });
+
+  it("matches same-name tool executions by tool call ID", () => {
+    const stdout = [
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "tool_1",
+        toolName: "read",
+        args: { path: "/first.txt" },
+      }),
+      JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: "tool_2",
+        toolName: "read",
+        args: { path: "/second.txt" },
+      }),
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "tool_2",
+        toolName: "read",
+        result: "second contents",
+        isError: true,
+      }),
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "tool_1",
+        toolName: "read",
+        result: "first contents",
+        isError: false,
+      }),
+    ].join("\n");
+
+    const parsed = parsePiJsonl(stdout);
+    expect(parsed.toolCalls).toEqual([
+      {
+        toolCallId: "tool_1",
+        toolName: "read",
+        args: { path: "/first.txt" },
+        result: "first contents",
+        isError: false,
+      },
+      {
+        toolCallId: "tool_2",
+        toolName: "read",
+        args: { path: "/second.txt" },
+        result: "second contents",
+        isError: true,
+      },
+    ]);
+  });
+
   it("handles errors in tool execution", () => {
     const stdout = [
       JSON.stringify({

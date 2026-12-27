@@ -68,23 +68,32 @@ describe("resolveConfig", () => {
 
   it("loads deployment values from runtime.env when process env is unset", () => {
     const workspace = mkdtempSync(join(tmpdir(), "paperclip-config-runtime-env-"));
-    const instanceDir = join(workspace, "instance");
-    writeRuntimeEnv(instanceDir, {
-      DEPLOYMENT_MODE: "authenticated",
-      EXPOSURE: "public",
-      PORT: "4201",
-      STORAGE_PROVIDER: "local",
-      SECRET_PROVIDER: "local",
-    });
+    try {
+      const instanceDir = join(workspace, "instance");
+      writeRuntimeEnv(instanceDir, {
+        DEPLOYMENT_MODE: "authenticated",
+        EXPOSURE: "public",
+        PORT: "4201",
+        STORAGE_PROVIDER: "local",
+        SECRET_PROVIDER: "local",
+      });
 
-    const config = resolveConfig({
-      INSTANCE_DIR: instanceDir,
-    });
+      const config = resolveConfig({
+        INSTANCE_DIR: instanceDir,
+      });
 
-    expect(config.deploymentMode).toBe("authenticated");
-    expect(config.exposure).toBe("public");
-    expect(config.port).toBe(4201);
+      expect(config.deploymentMode).toBe("authenticated");
+      expect(config.exposure).toBe("public");
+      expect(config.port).toBe(4201);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+});
 
-    rmSync(workspace, { recursive: true, force: true });
+describe("resolveConfig boolean values", () => {
+  it("accepts trimmed, case-insensitive telemetry values", () => {
+    expect(resolveConfig({ TELEMETRY: " YES " }).telemetry).toBe(true);
+    expect(resolveConfig({ TELEMETRY: " OFF " }).telemetry).toBe(false);
   });
 });

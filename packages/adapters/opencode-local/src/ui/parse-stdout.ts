@@ -1,4 +1,5 @@
 import type { TranscriptEntry } from "@paperclipai/adapter-utils";
+import { asRecord, errorText, metadataText, terminalErrorText } from "../diagnostics.js";
 
 function safeJsonParse(text: string): unknown {
   try {
@@ -8,35 +9,12 @@ function safeJsonParse(text: string): unknown {
   }
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  return value as Record<string, unknown>;
-}
-
 function asString(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
 }
 
 function asNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function errorText(value: unknown): string {
-  if (typeof value === "string") return value;
-  const rec = asRecord(value);
-  if (!rec) return "";
-  const data = asRecord(rec.data);
-  const msg =
-    asString(rec.message) ||
-    asString(data?.message) ||
-    asString(rec.name) ||
-    "";
-  if (msg) return msg;
-  try {
-    return JSON.stringify(rec);
-  } catch {
-    return "";
-  }
 }
 
 function parseToolUse(parsed: Record<string, unknown>, ts: string): TranscriptEntry[] {
@@ -59,7 +37,7 @@ function parseToolUse(parsed: Record<string, unknown>, ts: string): TranscriptEn
 
   const rawOutput =
     asString(state?.output) ||
-    asString(state?.error) ||
+    errorText(state?.error) ||
     asString(part.title) ||
     `${toolName} ${status}`;
 
@@ -67,7 +45,7 @@ function parseToolUse(parsed: Record<string, unknown>, ts: string): TranscriptEn
   const headerParts: string[] = [`status: ${status}`];
   if (metadata) {
     for (const [key, value] of Object.entries(metadata)) {
-      if (value !== undefined && value !== null) headerParts.push(`${key}: ${value}`);
+      if (value !== undefined && value !== null) headerParts.push(`${key}: ${metadataText(value)}`);
     }
   }
   const content = `${headerParts.join("\n")}\n\n${rawOutput}`.trim();
@@ -144,8 +122,7 @@ export function parseOpenCodeStdoutLine(line: string, ts: string): TranscriptEnt
   }
 
   if (type === "error") {
-    const text = errorText(parsed.error ?? parsed.message);
-    return [{ kind: "stderr", ts, text: text || line }];
+    return [{ kind: "stderr", ts, text: terminalErrorText(parsed) }];
   }
 
   return [{ kind: "stdout", ts, text: line }];

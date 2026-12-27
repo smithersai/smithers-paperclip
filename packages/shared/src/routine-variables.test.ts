@@ -74,3 +74,9 @@ describe("routine variable helpers", () => {
     ).toBe(`Report for ${builtins.date} on paperclip`);
   });
 });
+
+it("leaves missing names visible even when they exist on the prototype", () => {
+  const template = "Use {{constructor}} and {{toString}}";
+  expect(interpolateRoutineTemplate(template, { repo: "x" })).toBe(template);
+  expect(interpolateRoutineTemplate(template, { constructor: "A", toString: "B" })).toBe("Use A and B");
+});

@@ -8,4 +8,7 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => ({
   runChildProcess: vi.fn(),
 }));
 
-sessionRetryContract(() => import("../src/server/execute.js"), runChildProcess);
+sessionRetryContract(() => import("../src/server/execute.js"), runChildProcess, {
+  id: "thread-2",
+  event: { type: "thread.started", thread_id: "thread-2" },
+});

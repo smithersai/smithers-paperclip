@@ -8,8 +8,14 @@ import type { runChildProcess } from "../adapter-utils/src/server-utils.js";
 export function sessionRetryContract(
   load: () => Promise<{ execute: (ctx: AdapterExecutionContext) => Promise<unknown> }>,
   run: typeof runChildProcess,
+  replacement?: { id: string; event: Record<string, unknown> },
 ) {
-  it.each([true, false])("rebuilds a fresh prompt after an unavailable session (wake=%s)", async (wake) => {
+  it.each([
+    { wake: true, retryExitCode: 0, newSession: null },
+    { wake: false, retryExitCode: 0, newSession: null },
+    { wake: true, retryExitCode: 1, newSession: null },
+    ...(replacement ? [{ wake: true, retryExitCode: 0, newSession: replacement }] : []),
+  ])("rebuilds the prompt and updates the session for %o", async ({ wake, retryExitCode, newSession }) => {
     const home = await mkdtemp(join(tmpdir(), "adapter-resume-"));
     vi.stubEnv("HOME", home);
     vi.stubEnv("USERPROFILE", home);
@@ -26,12 +32,12 @@ export function sessionRetryContract(
         stdout: JSON.stringify({ type: "result", is_error: true, result: "Unknown session" }),
       }).mockResolvedValueOnce({
         ...base,
-        exitCode: 0,
-        stderr: "",
-        stdout: JSON.stringify({ type: "result", result: "done" }),
+        exitCode: retryExitCode,
+        stderr: retryExitCode ? "retry failed" : "",
+        stdout: JSON.stringify(newSession?.event ?? { type: "result", result: retryExitCode ? "retry failed" : "done" }),
       });
 
-      await execute({
+      const result = await execute({
         runId: "fixture",
         agent: { id: "a", companyId: "c", name: "test", adapterType: "local", adapterConfig: {} },
         runtime: { sessionId: "stale", sessionParams: null, sessionDisplayId: null, taskKey: null },
@@ -65,6 +71,21 @@ export function sessionRetryContract(
           heartbeatPromptChars: fresh || !wake ? "heartbeat a".length : 0,
         });
       }
+      // Pi creates the replacement session file itself. Other adapters need an ID from stdout.
+      let sessionId = newSession?.id ?? null;
+      if (attempts[1]!.adapterType === "pi_local" && retryExitCode === 0) {
+        const args = child.mock.calls[1]![2];
+        expect(args).toContain("--session");
+        sessionId = args[args.indexOf("--session") + 1]!;
+        expect(sessionId).toMatch(/\.jsonl$/);
+      }
+      expect(result).toMatchObject({
+        exitCode: retryExitCode,
+        sessionId,
+        sessionDisplayId: sessionId,
+        sessionParams: sessionId ? { sessionId, cwd: home } : null,
+        clearSession: !sessionId,
+      });
     } finally {
       vi.unstubAllEnvs();
       await rm(home, { recursive: true, force: true });

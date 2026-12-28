@@ -422,6 +422,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     
     return {
       proc,
+      sessionFile,
       rawStderr: proc.stderr,
       parsed: parsePiJsonl(proc.stdout),
     };
@@ -430,10 +431,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const toResult = (
     attempt: {
       proc: { exitCode: number | null; signal: string | null; timedOut: boolean; stdout: string; stderr: string };
+      sessionFile: string;
       rawStderr: string;
       parsed: ReturnType<typeof parsePiJsonl>;
     },
-    clearSessionOnMissingSession = false,
+    isRetry = false,
   ): AdapterExecutionResult => {
     if (attempt.proc.timedOut) {
       return {
@@ -441,19 +443,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         signal: attempt.proc.signal,
         timedOut: true,
         errorMessage: `Timed out after ${timeoutSec}s`,
-        clearSession: clearSessionOnMissingSession,
+        clearSession: isRetry,
       };
     }
-
-    const resolvedSessionId = clearSessionOnMissingSession ? null : sessionPath;
-    const resolvedSessionParams = resolvedSessionId
-      ? { sessionId: resolvedSessionId, cwd }
-      : null;
 
     const stderrLine = firstNonEmptyLine(attempt.proc.stderr);
     const rawExitCode = attempt.proc.exitCode;
     const parsedError = attempt.parsed.errors.find((error) => error.trim().length > 0) ?? "";
     const effectiveExitCode = (rawExitCode ?? 0) === 0 && parsedError ? 1 : rawExitCode;
+    const resolvedSessionId = isRetry && effectiveExitCode !== 0 ? null : attempt.sessionFile;
+    const resolvedSessionParams = resolvedSessionId
+      ? { sessionId: resolvedSessionId, cwd }
+      : null;
+
     const fallbackErrorMessage = parsedError || stderrLine || `Pi exited with code ${rawExitCode ?? -1}`;
 
     return {
@@ -479,7 +481,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         stderr: attempt.proc.stderr,
       },
       summary: attempt.parsed.finalMessage ?? attempt.parsed.messages.join("\n\n").trim(),
-      clearSession: Boolean(clearSessionOnMissingSession),
+      clearSession: !resolvedSessionId,
     };
   };
 

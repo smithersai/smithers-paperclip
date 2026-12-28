@@ -28,6 +28,13 @@ describe("parseCodexJsonl", () => {
     });
   });
 
+  it("ignores blank replacement IDs without discarding a valid thread", () => {
+    const blank = JSON.stringify({ type: "thread.started", thread_id: "   " });
+    const started = JSON.stringify({ type: "thread.started", thread_id: "thread_1" });
+    expect(parseCodexJsonl(blank).sessionId).toBeNull();
+    expect(parseCodexJsonl([started, blank].join("\n")).sessionId).toBe("thread_1");
+  });
+
   it("joins completed assistant messages in event order and skips other item types", () => {
     const stdout = [
       JSON.stringify({

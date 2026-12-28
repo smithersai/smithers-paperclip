@@ -8,4 +8,7 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => ({
   runChildProcess: vi.fn(),
 }));
 
-sessionRetryContract(() => import("../src/server/execute.js"), runChildProcess);
+sessionRetryContract(() => import("../src/server/execute.js"), runChildProcess, {
+  id: "chat-2",
+  event: { type: "result", session_id: "chat-2", result: "done" },
+});

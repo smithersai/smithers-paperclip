@@ -1,21 +1,19 @@
 import { describe, it, test, expect, beforeAll, afterAll } from "vitest";
 import { setupTestApp, type TestContext } from "./helpers.js";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const serverDir = fileURLToPath(new URL("../../server", import.meta.url));
-const testDbPath = fileURLToPath(new URL("../../server/.paperclip-test/paperclip.db", import.meta.url));
-const defaultDbPath = fileURLToPath(new URL("../../server/.paperclip/paperclip.db", import.meta.url));
-
-function activeDbPath() {
-  return existsSync(testDbPath) ? testDbPath : defaultDbPath;
-}
+// Child processes and the HTTP fixture must observe the same database.
+let testDbPath: string;
 
 function runDbJson<T>(script: string, env: Record<string, string> = {}): T {
   const output = execFileSync("bun", ["-e", script], {
     cwd: serverDir,
-    env: { ...process.env, DB_PATH: activeDbPath(), ...env },
+    env: { ...process.env, DB_PATH: testDbPath, ...env },
   });
   return JSON.parse(output.toString("utf8")) as T;
 }
@@ -129,11 +127,18 @@ describe("Issue Relations", () => {
   let ctx: TestContext;
 
   beforeAll(async () => {
-    ctx = await setupTestApp();
+    const instanceDir = mkdtempSync(join(tmpdir(), "paperclip-relations-"));
+    testDbPath = join(instanceDir, "paperclip.db");
+    try {
+      ctx = await setupTestApp({ instanceDir }, testDbPath);
+    } catch (error) {
+      rmSync(instanceDir, { recursive: true, force: true });
+      throw error;
+    }
   });
 
   afterAll(() => {
-    ctx.cleanup();
+    ctx?.cleanup();
   });
 
   let companyId: string;

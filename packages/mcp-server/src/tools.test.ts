@@ -6,13 +6,13 @@ import { PaperclipApiClient } from "./client.js";
 import { readConfigFromEnv } from "./config.js";
 import { createToolDefinitions } from "./tools.js";
 
-function makeClient(companyId: string | null = "11111111-1111-1111-1111-111111111111") {
+function makeClient(companyId: string | null = "11111111-1111-4111-8111-111111111111") {
   return new PaperclipApiClient({
     apiUrl: "http://localhost:3100/api",
     apiKey: "token-123",
     companyId,
-    agentId: "22222222-2222-2222-2222-222222222222",
-    runId: "33333333-3333-3333-3333-333333333333",
+    agentId: "22222222-2222-4222-8222-222222222222",
+    runId: "33333333-3333-4333-8333-333333333333",
   });
 }
 
@@ -91,7 +91,7 @@ describe("paperclip MCP tools", () => {
     const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ status: "pending" }));
     vi.stubGlobal("fetch", fetchMock);
     const result = await getTool("paperclipApprovalDecision").execute({
-      approvalId: "33333333-3333-3333-3333-333333333333", action: "resubmit", payloadJson,
+      approvalId: "33333333-3333-4333-8333-333333333333", action: "resubmit", payloadJson,
     });
     expect(result.isError).not.toBe(true);
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(expected);
@@ -101,7 +101,7 @@ describe("paperclip MCP tools", () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     const result = await getTool("paperclipApprovalDecision").execute({
-      approvalId: "33333333-3333-3333-3333-333333333333", action: "resubmit", payloadJson: "null",
+      approvalId: "33333333-3333-4333-8333-333333333333", action: "resubmit", payloadJson: "null",
     });
     expect(result.isError).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
@@ -111,13 +111,13 @@ describe("paperclip MCP tools", () => {
     const fetchMock = vi.fn().mockImplementation(async () => mockJsonResponse({}));
     vi.stubGlobal("fetch", fetchMock);
     const tool = getTool("paperclipGetProject");
-    const id = "44444444-4444-4444-4444-444444444444";
+    const id = "44444444-4444-4444-8444-444444444444";
     await tool.execute({ projectId: "demo" });
     await tool.execute({ projectId: "demo", companyId: id });
     await tool.execute({ projectId: id });
     await getTool("paperclipGetProject", makeClient(null)).execute({ projectId: "demo" });
     expect(fetchMock.mock.calls.map(([url]) => url.search)).toEqual([
-      "?companyId=11111111-1111-1111-1111-111111111111", `?companyId=${id}`, "", "",
+      "?companyId=11111111-1111-4111-8111-111111111111", `?companyId=${id}`, "", "",
     ]);
   });
 
@@ -139,7 +139,7 @@ describe("paperclip MCP tools", () => {
     expect(init.method).toBe("PATCH");
     expect((init.headers as Record<string, string>)["Authorization"]).toBe("Bearer token-123");
     expect((init.headers as Record<string, string>)["X-Paperclip-Run-Id"]).toBe(
-      "33333333-3333-3333-3333-333333333333",
+      "33333333-3333-4333-8333-333333333333",
     );
   });
 
@@ -155,7 +155,7 @@ describe("paperclip MCP tools", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url] = fetchMock.mock.calls[0] as [string];
     expect(String(url)).toBe(
-      "http://localhost:3100/api/companies/11111111-1111-1111-1111-111111111111/issues",
+      "http://localhost:3100/api/companies/11111111-1111-4111-8111-111111111111/issues",
     );
     expect(response.content[0]?.text).toContain("issue-1");
   });
@@ -217,7 +217,7 @@ describe("paperclip MCP tools", () => {
 
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(String(init.body))).toEqual({
-      agentId: "22222222-2222-2222-2222-222222222222",
+      agentId: "22222222-2222-4222-8222-222222222222",
       expectedStatuses: ["todo", "backlog", "blocked"],
     });
   });
@@ -242,6 +242,18 @@ describe("paperclip MCP tools", () => {
     });
   });
 
+  it("rejects invalid UUID variants before sending an approval request", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await getTool("paperclipCreateApproval").execute({
+      type: "hire_agent",
+      payload: { branch: "test" },
+      issueIds: ["44444444-4444-4444-4444-444444444444"],
+    });
+    expect(result.isError).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("creates approvals with the expected company-scoped payload", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       mockJsonResponse({ id: "approval-1" }),
@@ -252,19 +264,19 @@ describe("paperclip MCP tools", () => {
     await tool.execute({
       type: "hire_agent",
       payload: { branch: "pap-1167" },
-      issueIds: ["44444444-4444-4444-4444-444444444444"],
+      issueIds: ["44444444-4444-4444-8444-444444444444"],
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(String(url)).toBe(
-      "http://localhost:3100/api/companies/11111111-1111-1111-1111-111111111111/approvals",
+      "http://localhost:3100/api/companies/11111111-1111-4111-8111-111111111111/approvals",
     );
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({
       type: "hire_agent",
       payload: { branch: "pap-1167" },
-      issueIds: ["44444444-4444-4444-4444-444444444444"],
+      issueIds: ["44444444-4444-4444-8444-444444444444"],
     });
   });
 

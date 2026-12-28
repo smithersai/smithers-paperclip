@@ -169,7 +169,19 @@ describe("Approvals", () => {
     expect(body.status).toBe("approved");
   });
 
-  it("approve again is idempotent (returns error since already approved)", async () => {
+  it("returns the same decision on an identical approval retry", async () => {
+    const res = await ctx.request.post(
+      `/api/companies/${companyId}/approvals/${approvalId}/approve`,
+      { data: { note: "Approved - go ahead!" } },
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.id).toBe(approvalId);
+    expect(body.status).toBe("approved");
+    expect(body.decisionNote).toBe("Approved - go ahead!");
+  });
+
+  it("cannot overwrite an approved decision with a different note", async () => {
     const res = await ctx.request.post(
       `/api/companies/${companyId}/approvals/${approvalId}/approve`,
       {
@@ -180,6 +192,13 @@ describe("Approvals", () => {
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error.code).toBe("INVALID_STATE");
+  });
+
+  it("preserves the first note after a conflicting approval", async () => {
+    const res = await ctx.request.get(`/api/companies/${companyId}/approvals/${approvalId}`);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.decisionNote).toBe("Approved - go ahead!");
   });
 
   it("cannot reject an approved approval", async () => {

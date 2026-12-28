@@ -1,3 +1,4 @@
+import { Effect } from "effect";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { Hono } from "hono";
 import { Database } from "bun:sqlite";
 import type { SmithersEvent } from "smthrs";
 import type { ServerConfig } from "../../config.js";
-import { initDatabase, closeDatabase } from "../../domain/db/client.js";
+import { initDatabase, closeDatabase, type AppDatabase } from "../../domain/db/client.js";
 import { migrateDatabase } from "../../domain/db/migrate.js";
 
 type TestIds = {
@@ -36,7 +37,7 @@ export async function main() {
 
     const directEvents: SmithersEvent[] = [];
     const directRunId = "heartbeat-direct-run";
-    const directResult = await runWorkflow(workflow, {
+    const directResult = await Effect.runPromise(runWorkflow(workflow, {
       runId: directRunId,
       input: {
         companyId: ids.companyId,
@@ -49,7 +50,7 @@ export async function main() {
       logDir: null,
       rootDir: workspace,
       onProgress: (event: SmithersEvent) => directEvents.push(event),
-    });
+    }));
 
     assert(directResult.status === "finished", `Direct workflow status was ${directResult.status}`);
     assertFinishedNodes(directEvents, ["preflight", "checkout", "execute", "postprocess"]);
@@ -133,7 +134,7 @@ export async function main() {
   }
 }
 
-function seedBaseRecords(db: Database): TestIds {
+function seedBaseRecords(db: AppDatabase): TestIds {
   const now = Math.floor(Date.now() / 1000);
   const ids = {
     companyId: "company-heartbeat-test",
@@ -172,7 +173,7 @@ function seedBaseRecords(db: Database): TestIds {
   return ids;
 }
 
-function seedIssue(db: Database, ids: TestIds, issueId: string, issueNumber: number) {
+function seedIssue(db: AppDatabase, ids: TestIds, issueId: string, issueNumber: number) {
   const now = Math.floor(Date.now() / 1000);
   db.prepare(`
     INSERT INTO issues
@@ -190,7 +191,7 @@ function seedIssue(db: Database, ids: TestIds, issueId: string, issueNumber: num
   );
 }
 
-function assertRunSucceeded(db: Database, runId: string, issueId: string) {
+function assertRunSucceeded(db: AppDatabase, runId: string, issueId: string) {
   const run = db.prepare("SELECT * FROM heartbeat_runs WHERE id = ?").get(runId) as any;
   assert(run?.status === "succeeded", `Run ${runId} status was ${run?.status ?? "missing"}`);
   assert(run.input_tokens === 11, `Run ${runId} input_tokens was ${run.input_tokens}`);

@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=26.15.1"
   },
-  "packageManager": "pnpm@9.15.4",
+  "packageManager": "pnpm@12.30.1",
   "scripts": {
     "dev": "concurrently -n api,ui -c blue,green \"cd apps/server && bun src/index.ts\" \"pnpm --filter @paperclipai/ui dev\"",
     "build": "pnpm typecheck && pnpm -r build",
@@ -20,7 +20,7 @@
     "test:release-smoke": "npx playwright test --config=tests/release-smoke/playwright.config.ts --reporter=list",
     "smoke": "pnpm test:release-smoke",
     "smoke:docker-auth": "npx playwright test --config=tests/release-smoke/playwright.config.ts tests/release-smoke/docker-auth-onboarding.spec.ts --reporter=list",
-    "e2e": "npx playwright test --config=tests/e2e-browser/playwright.config.ts --reporter=list",
+    "e2e": "node scripts/run-browser-tests.mjs",
     "e2e:headed": "npx playwright test --config=tests/e2e-browser/playwright.config.ts --headed",
     "release:gate": "pnpm test:matrix && pnpm typecheck && pnpm test:unit && pnpm test:integration && pnpm test:workflow && pnpm test:ui && CI=1 pnpm e2e && pnpm build && if [ \"${RELEASE_WITH_DOCKER:-0}\" = \"1\" ]; then CI=1 pnpm smoke:docker-auth; fi",
     "release:gate:docker": "RELEASE_WITH_DOCKER=1 pnpm release:gate",
@@ -30,9 +30,9 @@
     "clean": "rm -rf apps/server/.paperclip apps/server/.paperclip-test apps/server/dist apps/ui/ui/dist"
   },
   "devDependencies": {
-    "@playwright/test": "^1.59.1",
-    "concurrently": "^9.2.1",
-    "typescript": "^5.7.3",
-    "vitest": "^3.0.5"
+    "@playwright/test": "^1.66.1",
+    "concurrently": "^10.1.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }

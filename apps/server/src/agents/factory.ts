@@ -4,14 +4,20 @@ import { spawn } from "node:child_process";
 import { access, constants as fsConstants, stat } from "node:fs/promises";
 import { join } from "node:path";
 
-type AgentGenerateArgs = {
-  prompt?: string;
-  messages?: Array<{ content?: unknown }>;
-  abortSignal?: AbortSignal;
-  timeout?: { totalMs?: number };
-  onStdout?: (text: string) => void;
-  onStderr?: (text: string) => void;
-};
+type AgentGenerateArgs = NonNullable<Parameters<AgentLike["generate"]>[0]>;
+
+function agentPrompt(args: AgentGenerateArgs): string {
+  if (typeof args.prompt === "string") return args.prompt;
+  if (!Array.isArray(args.messages)) return "";
+  return args.messages.map((message) => String(message?.content ?? "")).join("\n");
+}
+
+function agentTimeout(args: AgentGenerateArgs, fallback: number): number {
+  const value = args.timeout;
+  return value && typeof value === "object" && "totalMs" in value
+    ? numberConfig(value.totalMs, fallback)
+    : fallback;
+}
 
 export type RuntimeModelInfo = {
   id: string;
@@ -386,12 +392,7 @@ class TestMockAgent implements AgentLike {
     this.config = config;
   }
 
-  async generate(args: {
-    prompt?: string;
-    messages?: Array<{ content?: unknown }>;
-    abortSignal?: AbortSignal;
-    onStdout?: (text: string) => void;
-  }) {
+  async generate(args: AgentGenerateArgs = {}) {
     const delayMs = numberConfig(this.config.delayMs, 0);
     if (delayMs > 0) {
       await new Promise((resolve, reject) => {
@@ -407,10 +408,7 @@ class TestMockAgent implements AgentLike {
       });
     }
 
-    const prompt =
-      args.prompt ??
-      args.messages?.map((message) => String(message.content ?? "")).join("\n") ??
-      "";
+    const prompt = agentPrompt(args);
     const output = {
       output: stringConfig(this.config.output, `Test mock agent executed ${this.id}`),
       inputTokens: numberConfig(this.config.inputTokens, Math.max(1, Math.ceil(prompt.length / 4))),
@@ -467,16 +465,13 @@ class ProcessAgent implements AgentLike {
     this.sessionId = nullableStringConfig(config.sessionId, `process-session-${id}`);
   }
 
-  async generate(args: AgentGenerateArgs) {
-    const prompt =
-      args.prompt ??
-      args.messages?.map((message) => String(message.content ?? "")).join("\n") ??
-      "";
+  async generate(args: AgentGenerateArgs = {}) {
+    const prompt = agentPrompt(args);
     const result = await this.runCommand({
       abortSignal: args.abortSignal,
       onStdout: args.onStdout,
       onStderr: args.onStderr,
-      timeoutMs: numberConfig(args.timeout?.totalMs, this.timeoutMs),
+      timeoutMs: agentTimeout(args, this.timeoutMs),
     });
     const outputText = result.stdout;
     const error = result.error;
@@ -648,13 +643,10 @@ class HttpAgent implements AgentLike {
     this.includeMessages = booleanConfig(config.includeMessages, true);
   }
 
-  async generate(args: AgentGenerateArgs) {
-    const prompt =
-      args.prompt ??
-      args.messages?.map((message) => String(message.content ?? "")).join("\n") ??
-      "";
+  async generate(args: AgentGenerateArgs = {}) {
+    const prompt = agentPrompt(args);
 
-    const timeoutMs = numberConfig(args.timeout?.totalMs, this.timeoutMs);
+    const timeoutMs = agentTimeout(args, this.timeoutMs);
     const controller = new AbortController();
     const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
     const abortForward = () => controller.abort();

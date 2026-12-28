@@ -15,7 +15,7 @@ import { formatErrorResponse, formatTextResponse, type McpTextResponse } from ".
 export interface ToolDefinition {
   name: string;
   description: string;
-  schema: z.AnyZodObject;
+  schema: z.ZodObject;
   execute: (input: Record<string, unknown>) => Promise<McpTextResponse>;
 }
 

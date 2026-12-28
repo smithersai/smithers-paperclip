@@ -8,6 +8,8 @@ const serverDir = resolve(repoRoot, "apps/server");
 const runningAuthAccessControlSpec =
   process.argv.some((arg) => arg.includes("auth-access-control.spec.ts"))
   || process.env.PAPERCLIP_PLAYWRIGHT_AUTH_ACCESS_CONTROL === "1";
+// The worker process loads the config again without the parent CLI arguments.
+if (runningAuthAccessControlSpec) process.env.PAPERCLIP_PLAYWRIGHT_AUTH_ACCESS_CONTROL = "1";
 const deploymentMode = runningAuthAccessControlSpec ? "authenticated" : "local_trusted";
 function testPort(value: string | undefined, fallback: number) {
   const port = Number(value ?? fallback);
@@ -29,6 +31,7 @@ export default defineConfig({
   // Keep discovery scoped to the primary browser-e2e suite in this repository.
   testDir: resolve(repoRoot, "tests/e2e-browser"),
   testMatch: "**/*.spec.ts",
+  testIgnore: process.env.PAPERCLIP_PLAYWRIGHT_AUTH_ACCESS_CONTROL === "0" ? "**/auth-access-control.spec.ts" : [],
   timeout: 60_000,
   expect: { timeout: 10_000 },
   fullyParallel: false,

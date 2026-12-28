@@ -15,7 +15,7 @@ export type SqliteStatement = {
   [key: string]: any;
 };
 
-export type AppDatabase = {
+type SqliteDriver = {
   prepare: (sql: string) => SqliteStatement;
   exec: (sql: string) => any;
   transaction?: <TArgs extends any[], TResult>(
@@ -25,7 +25,9 @@ export type AppDatabase = {
   [key: string]: any;
 };
 
-type DatabaseConstructor = new (path: string) => AppDatabase;
+export type AppDatabase = SqliteDriver & Required<Pick<SqliteDriver, "transaction">>;
+
+type DatabaseConstructor = new (path: string) => SqliteDriver;
 
 function resolveDatabaseConstructor(): DatabaseConstructor {
   const require = createRequire(import.meta.url);
@@ -71,8 +73,9 @@ export function initDatabase(opts: DbOptions): AppDatabase {
     mkdirSync(dirname(opts.path), { recursive: true });
   }
 
-  _db = new Database(opts.path);
-  ensureTransactionApi(_db);
+  const db = new Database(opts.path);
+  ensureTransactionApi(db);
+  _db = db;
 
   // Performance pragmas
   _db.exec("PRAGMA journal_mode = WAL");
@@ -83,7 +86,7 @@ export function initDatabase(opts: DbOptions): AppDatabase {
   return _db;
 }
 
-function ensureTransactionApi(db: AppDatabase): void {
+function ensureTransactionApi(db: SqliteDriver): asserts db is AppDatabase {
   if (typeof db.transaction === "function") {
     return;
   }

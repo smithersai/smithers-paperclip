@@ -1,3 +1,4 @@
+import { Effect } from "effect";
 /**
  * Plugin sandbox executor.
  *
@@ -371,12 +372,12 @@ export async function executePluginTool(input: ExecutePluginToolInput): Promise<
     capabilities: input.plugin.capabilities,
   };
 
-  const run = await runWorkflow(pluginSandboxWorkflow, {
+  const run = await Effect.runPromise(runWorkflow(pluginSandboxWorkflow, {
     input: sandboxInput,
     runId: `plugin:${input.plugin.id}:${input.tool.name}:${randomUUID()}`,
     rootDir: input.plugin.packagePath,
     maxConcurrency: 1,
-  });
+  }));
 
   if (run.status !== "finished") {
     throw new PluginExecutionError(`Sandbox run ended with status ${run.status}`);

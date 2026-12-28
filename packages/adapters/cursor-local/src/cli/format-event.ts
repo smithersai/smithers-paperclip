@@ -201,8 +201,12 @@ export function printCursorStreamEvent(raw: string, _debug: boolean): void {
 
   let parsed: Record<string, unknown> | null = null;
   try {
-    parsed = JSON.parse(line) as Record<string, unknown>;
+    parsed = asRecord(JSON.parse(line));
   } catch {
+    console.log(line);
+    return;
+  }
+  if (!parsed) {
     console.log(line);
     return;
   }

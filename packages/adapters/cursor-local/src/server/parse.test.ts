@@ -18,6 +18,7 @@ describe("parseCursorJsonl", () => {
           usage: { inputTokens: 14, cachedInputTokens: 3, outputTokens: 5 },
           costUsd: 0.15,
           errorMessage: null,
+          resultIsError: false,
         });
       }
     }

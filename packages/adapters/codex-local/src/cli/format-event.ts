@@ -72,6 +72,21 @@ function printItemCompleted(item: Record<string, unknown>): boolean {
 
   if (itemType === "tool_use") {
     const name = asString(item.name, "unknown");
+    const status = asString(item.status);
+    const isError =
+      item.is_error === true ||
+      status === "failed" ||
+      status === "errored" ||
+      status === "error" ||
+      status === "cancelled";
+    if (isError) {
+      const text = [item.content, item.output, item.result, item.error, item.message]
+        .map((value) => errorText(value))
+        .find(Boolean);
+      console.log(pc.red(`tool_result: ${name} (error)`));
+      if (text) console.log(pc.red(text));
+      return true;
+    }
     console.log(pc.yellow(`tool_call: ${name}`));
     if (item.input !== undefined) {
       try {
@@ -145,8 +160,11 @@ export function printCodexStreamEvent(raw: string, _debug: boolean): void {
 
   let parsed: Record<string, unknown> | null = null;
   try {
-    parsed = JSON.parse(line) as Record<string, unknown>;
+    parsed = asRecord(JSON.parse(line));
   } catch {
+    parsed = null;
+  }
+  if (!parsed) {
     console.log(line);
     return;
   }

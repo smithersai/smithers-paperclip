@@ -16,6 +16,7 @@ import {
 } from "./middleware/request-guards.js";
 import { rateLimitSensitiveRoutes } from "./middleware/rate-limit.js";
 import { requestLogger } from "./middleware/request-logger.js";
+import { handleApiError } from "./error-handler.js";
 import type { AppEnv } from "./types.js";
 
 // Route factories
@@ -75,20 +76,7 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   app.use("*", agentMutationScopeGuard());
 
   // Unhandled async errors used to bubble default responses with internal messages.
-  app.onError((error, c) => {
-    const message = error instanceof Error ? error.message : String(error);
-    const isBadRequest =
-      error instanceof SyntaxError || /json|body|parse|invalid request/i.test(message);
-    return c.json(
-      {
-        error: {
-          code: isBadRequest ? "BAD_REQUEST" : "INTERNAL_ERROR",
-          message: isBadRequest ? "Invalid request body" : "Internal server error",
-        },
-      },
-      isBadRequest ? 400 : 500,
-    );
-  });
+  app.onError(handleApiError);
 
   app.route("/metrics", metricsRoutes());
 

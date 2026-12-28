@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import type { AgentCapabilityRegistry, AgentLike } from "smthrs";
 import { spawn } from "node:child_process";
 import { access, constants as fsConstants, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 
 type AgentGenerateArgs = NonNullable<Parameters<AgentLike["generate"]>[0]>;
 
@@ -85,6 +85,7 @@ export type RuntimeDiagnostics = {
 };
 
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
+const PROCESS_KILL_GRACE_MS = 1_000;
 const require = createRequire(import.meta.url);
 
 type SmithersBuiltins = {
@@ -461,7 +462,7 @@ class ProcessAgent implements AgentLike {
       ...(runtimeContext?.env ?? {}),
       ...stringRecordConfig(config.env),
     };
-    this.timeoutMs = numberConfig(config.timeoutMs, DEFAULT_TIMEOUT_MS);
+    this.timeoutMs = configuredTimeoutMs(config, DEFAULT_TIMEOUT_MS);
     this.sessionId = nullableStringConfig(config.sessionId, `process-session-${id}`);
   }
 
@@ -523,6 +524,7 @@ class ProcessAgent implements AgentLike {
       const stderrChunks: Buffer[] = [];
       let settled = false;
       let timedOut = false;
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
 
       const child = spawn(this.command, this.args, {
         cwd: this.cwd,
@@ -559,6 +561,18 @@ class ProcessAgent implements AgentLike {
           ? setTimeout(() => {
               timedOut = true;
               child.kill("SIGTERM");
+              // Settle here rather than on "close": the child may ignore SIGTERM, and
+              // descendants can keep its output pipes open after it exits.
+              killTimer = setTimeout(() => {
+                child.kill("SIGKILL");
+                child.stdout?.destroy();
+                child.stderr?.destroy();
+                finish({
+                  exitCode: child.exitCode,
+                  signal: child.signalCode,
+                  error: `Process timed out after ${args.timeoutMs}ms`,
+                });
+              }, PROCESS_KILL_GRACE_MS);
             }, args.timeoutMs)
           : null;
 
@@ -584,6 +598,7 @@ class ProcessAgent implements AgentLike {
         });
       });
       child.once("close", (code, signal) => {
+        if (killTimer) clearTimeout(killTimer);
         const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
         const error = timedOut
           ? `Process timed out after ${args.timeoutMs}ms`
@@ -628,7 +643,7 @@ class HttpAgent implements AgentLike {
     this.method = (stringConfig(config.method, "POST") || "POST").toUpperCase();
     this.headers = {
       "content-type": "application/json",
-      ...stringRecordConfig(config.headers),
+      ...stringRecordConfig(parseJsonMaybe(config.headers)),
     };
     const resolvedEnv = {
       ...process.env,
@@ -638,7 +653,7 @@ class HttpAgent implements AgentLike {
     if (resolvedEnv.AUTHORIZATION && !this.headers.Authorization) {
       this.headers.Authorization = resolvedEnv.AUTHORIZATION;
     }
-    this.timeoutMs = numberConfig(config.timeoutMs, 30_000);
+    this.timeoutMs = configuredTimeoutMs(config, 30_000);
     this.sessionId = nullableStringConfig(config.sessionId, null);
     this.includeMessages = booleanConfig(config.includeMessages, true);
   }
@@ -651,6 +666,7 @@ class HttpAgent implements AgentLike {
     const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
     const abortForward = () => controller.abort();
     args.abortSignal?.addEventListener("abort", abortForward, { once: true });
+    if (args.abortSignal?.aborted) abortForward();
 
     try {
       const payload: Record<string, unknown> = {
@@ -711,7 +727,9 @@ class HttpAgent implements AgentLike {
     } catch (error) {
       const message =
         error instanceof Error && error.name === "AbortError"
-          ? `HTTP runtime timed out after ${timeoutMs}ms`
+          ? args.abortSignal?.aborted
+            ? "HTTP runtime aborted"
+            : `HTTP runtime timed out after ${timeoutMs}ms`
           : error instanceof Error
             ? error.message
             : String(error);
@@ -742,6 +760,11 @@ class HttpAgent implements AgentLike {
 
 function numberConfig(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function configuredTimeoutMs(config: Record<string, unknown>, fallback: number): number {
+  const timeoutSec = numberConfig(config.timeoutSec, 0);
+  return numberConfig(config.timeoutMs, timeoutSec > 0 ? Math.round(timeoutSec * 1000) : fallback);
 }
 
 function stringConfig(value: unknown, fallback: string): string {
@@ -807,11 +830,15 @@ function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentT
   return "pass";
 }
 
-async function commandExists(command: string, env?: Record<string, string | undefined>): Promise<boolean> {
+async function commandExists(
+  command: string,
+  env?: Record<string, string | undefined>,
+  cwd = process.cwd(),
+): Promise<boolean> {
   if (!command) return false;
   if (command.includes("/")) {
     try {
-      await access(command, fsConstants.X_OK);
+      await access(resolvePath(cwd, command), fsConstants.X_OK);
       return true;
     } catch {
       return false;
@@ -1287,7 +1314,7 @@ export async function testRuntimeEnvironment(
         level: "info",
         message: `Configured command: ${command}`,
       });
-      const exists = await commandExists(command, env);
+      const exists = await commandExists(command, env, cwd ?? undefined);
       checks.push(
         exists
           ? {
@@ -1422,14 +1449,5 @@ export function fromAgentRecord(
   const normalized = normalizeRuntimeType(agent.runtimeType);
   const target = canonicalRuntimeTarget(normalized);
 
-  try {
-    return buildSmithersAgent(target, agent.name, config, runtimeContext);
-  } catch {
-    return buildSmithersAgent("claude_local", agent.name, {
-      ...config,
-      systemPrompt:
-        runtimeSystemPrompt(config, agent.name) ||
-        `You are an AI agent named ${agent.name}. Runtime type: ${agent.runtimeType}`,
-    }, runtimeContext);
-  }
+  return buildSmithersAgent(target, agent.name, config, runtimeContext);
 }

@@ -36,7 +36,8 @@ function parseBooleanEnv(varName: string, value: string | undefined, defaultValu
 
 function parsePort(value: string | undefined): number {
   if (!value) return 3100;
-  const port = Number.parseInt(value, 10);
+  const trimmed = value.trim();
+  const port = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("PORT must be an integer between 1 and 65535");
   }

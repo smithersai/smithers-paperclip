@@ -203,7 +203,19 @@ export function secondsToWindowLabel(
   return `${Math.round(hours / 24)}d`;
 }
 
-/** fetch with an abort-based timeout so a hanging provider api doesn't block the response indefinitely */
+/** Label a quota window by its reported duration, using the fallback when none is reported. */
+function quotaWindowLabel(seconds: number | null | undefined, fallback: string): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return fallback;
+  const hours = Math.max(1, Math.round(seconds / 3600));
+  if (hours <= 24) return `${hours}h limit`;
+  const days = Math.round(hours / 24);
+  return days === 7 ? "Weekly limit" : `${days}d limit`;
+}
+
+/**
+ * fetch with an abort-based timeout so a hanging provider api doesn't block the response indefinitely.
+ * The deadline also covers reading the response body, so the timer stays armed after headers arrive.
+ */
 export async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -211,10 +223,12 @@ export async function fetchWithTimeout(
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
+  timer.unref();
   try {
     return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
+  } catch (error) {
     clearTimeout(timer);
+    throw error;
   }
 }
 
@@ -241,7 +255,7 @@ export async function fetchCodexQuota(
   if (rateLimit?.primary_window != null) {
     const w = rateLimit.primary_window;
     windows.push({
-      label: "5h limit",
+      label: quotaWindowLabel(w.limit_window_seconds, "5h limit"),
       usedPercent: normalizeCodexUsedPercent(w.used_percent),
       resetsAt:
         typeof w.reset_at === "number"
@@ -254,7 +268,7 @@ export async function fetchCodexQuota(
   if (rateLimit?.secondary_window != null) {
     const w = rateLimit.secondary_window;
     windows.push({
-      label: "Weekly limit",
+      label: quotaWindowLabel(w.limit_window_seconds, "Weekly limit"),
       usedPercent: normalizeCodexUsedPercent(w.used_percent),
       resetsAt:
         typeof w.reset_at === "number"
@@ -324,10 +338,15 @@ function unixSecondsToIso(value: number | null | undefined): string | null {
   return new Date(value * 1000).toISOString();
 }
 
-function buildCodexRpcWindow(label: string, window: CodexRpcWindow | null | undefined): QuotaWindow | null {
+function buildCodexRpcWindow(
+  prefix: string,
+  fallbackLabel: string,
+  window: CodexRpcWindow | null | undefined,
+): QuotaWindow | null {
   if (!window) return null;
+  const durationSeconds = window.windowDurationMins == null ? null : window.windowDurationMins * 60;
   return {
-    label,
+    label: `${prefix}${quotaWindowLabel(durationSeconds, fallbackLabel)}`,
     usedPercent: normalizeCodexUsedPercent(window.usedPercent),
     resetsAt: unixSecondsToIso(window.resetsAt),
     valueLabel: null,
@@ -372,9 +391,9 @@ export function mapCodexRpcQuota(result: CodexRpcRateLimitsResult, account?: Cod
       limitId === "codex"
         ? ""
         : `${limit.limitName ?? limitId} · `;
-    const primary = buildCodexRpcWindow(`${prefix}5h limit`, limit.primary);
+    const primary = buildCodexRpcWindow(prefix, "5h limit", limit.primary);
     if (primary) windows.push(primary);
-    const secondary = buildCodexRpcWindow(`${prefix}Weekly limit`, limit.secondary);
+    const secondary = buildCodexRpcWindow(prefix, "Weekly limit", limit.secondary);
     if (secondary) windows.push(secondary);
     if (limitId === "codex" && limit.credits && limit.credits.unlimited !== true) {
       windows.push({
@@ -406,6 +425,11 @@ type PendingRequest = {
   timer: NodeJS.Timeout;
 };
 
+function rpcErrorMessage(error: unknown): string {
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" && message.trim() ? message.trim() : JSON.stringify(error);
+}
+
 class CodexRpcClient {
   private proc = spawn(
     "codex",
@@ -417,6 +441,7 @@ class CodexRpcClient {
   private buffer = "";
   private pending = new Map<number, PendingRequest>();
   private stderr = "";
+  private failure: Error | null = null;
 
   constructor() {
     this.proc.stdout.setEncoding("utf8");
@@ -426,19 +451,22 @@ class CodexRpcClient {
       this.stderr += chunk;
     });
     this.proc.on("exit", () => {
-      for (const request of this.pending.values()) {
-        clearTimeout(request.timer);
-        request.reject(new Error(this.stderr.trim() || "codex app-server closed unexpectedly"));
-      }
-      this.pending.clear();
+      this.fail(new Error(this.stderr.trim() || "codex app-server closed unexpectedly"));
     });
-    this.proc.on("error", (err: Error) => {
-      for (const request of this.pending.values()) {
-        clearTimeout(request.timer);
-        request.reject(err);
-      }
-      this.pending.clear();
+    this.proc.on("error", (err: Error) => this.fail(err));
+    // Without a listener, an EPIPE on stdin would be an uncaught exception in the host.
+    this.proc.stdin.on("error", (err: Error) => {
+      this.fail(new Error(this.stderr.trim() || `codex app-server stdin error: ${err.message}`));
     });
+  }
+
+  private fail(error: Error) {
+    this.failure ??= error;
+    for (const request of this.pending.values()) {
+      clearTimeout(request.timer);
+      request.reject(error);
+    }
+    this.pending.clear();
   }
 
   private onStdout(chunk: string) {
@@ -461,7 +489,11 @@ class CodexRpcClient {
       if (!pending) continue;
       this.pending.delete(id);
       clearTimeout(pending.timer);
-      pending.resolve(parsed);
+      if (parsed.error != null) {
+        pending.reject(new Error(rpcErrorMessage(parsed.error)));
+      } else {
+        pending.resolve(parsed);
+      }
     }
   }
 
@@ -469,6 +501,10 @@ class CodexRpcClient {
     const id = this.nextId++;
     const payload = JSON.stringify({ id, method, params }) + "\n";
     return new Promise<Record<string, unknown>>((resolve, reject) => {
+      if (this.failure) {
+        reject(this.failure);
+        return;
+      }
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`codex app-server timed out on ${method}`));

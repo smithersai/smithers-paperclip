@@ -535,7 +535,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       stderr: proc.stderr,
     });
     const errorMeta =
-      loginMeta.loginUrl != null
+      loginMeta.requiresLogin && loginMeta.loginUrl != null
         ? {
             loginUrl: loginMeta.loginUrl,
           }
@@ -635,7 +635,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       return toAdapterResult(retry, { fallbackSessionId: null, clearSessionOnMissingSession: true });
     }
 
-    return toAdapterResult(initial, { fallbackSessionId: runtimeSessionId || runtime.sessionId });
+    return toAdapterResult(initial, { fallbackSessionId: sessionId });
   } finally {
     fs.rm(skillsDir, { recursive: true, force: true }).catch(() => {});
   }

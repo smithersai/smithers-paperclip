@@ -119,13 +119,37 @@ export function extractClaudeLoginUrl(text: string): string | null {
   return match[0]?.replace(/[\])}.!,?;:'\"]+$/g, "") ?? null;
 }
 
+/** True when the CLI reported a completed turn, so its text is an answer rather than a failure message. */
+function isClaudeSuccessResult(parsed: Record<string, unknown> | null): boolean {
+  if (!parsed) return false;
+  return (
+    asString(parsed.subtype, "").trim().toLowerCase() === "success" &&
+    parsed.is_error !== true &&
+    extractClaudeErrorMessages(parsed).length === 0
+  );
+}
+
+/** Drop conversation events: tool output and assistant prose are not CLI diagnostics. */
+function withoutConversationEvents(stdout: string): string {
+  return stdout
+    .split(/\r?\n/)
+    .filter((line) => {
+      const type = asString(parseJson(line.trim())?.type, "");
+      return type !== "assistant" && type !== "user";
+    })
+    .join("\n");
+}
+
 export function detectClaudeLoginRequired(input: {
   parsed: Record<string, unknown> | null;
   stdout: string;
   stderr: string;
 }): { requiresLogin: boolean; loginUrl: string | null } {
+  if (isClaudeSuccessResult(input.parsed)) return { requiresLogin: false, loginUrl: null };
+
+  const stdout = withoutConversationEvents(input.stdout);
   const resultText = asString(input.parsed?.result, "").trim();
-  const messages = [resultText, ...extractClaudeErrorMessages(input.parsed ?? {}), input.stdout, input.stderr]
+  const messages = [resultText, ...extractClaudeErrorMessages(input.parsed ?? {}), stdout, input.stderr]
     .join("\n")
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -134,7 +158,7 @@ export function detectClaudeLoginRequired(input: {
   const requiresLogin = messages.some((line) => CLAUDE_AUTH_REQUIRED_RE.test(line));
   return {
     requiresLogin,
-    loginUrl: extractClaudeLoginUrl([input.stdout, input.stderr].join("\n")),
+    loginUrl: extractClaudeLoginUrl([stdout, input.stderr].join("\n")),
   };
 }
 
@@ -162,6 +186,8 @@ export function isClaudeMaxTurnsResult(parsed: Record<string, unknown> | null | 
 
   const stopReason = asString(parsed.stop_reason, "").trim().toLowerCase();
   if (stopReason === "max_turns") return true;
+
+  if (isClaudeSuccessResult(parsed)) return false;
 
   const resultText = asString(parsed.result, "").trim();
   return /max(?:imum)?\s+turns?/i.test(resultText);

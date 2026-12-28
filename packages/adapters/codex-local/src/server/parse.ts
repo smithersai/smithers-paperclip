@@ -61,12 +61,20 @@ export function parseCodexJsonl(stdout: string) {
   };
 }
 
+/**
+ * With --json, command output and assistant text arrive as JSONL events on stdout.
+ * Only error events and plain-text diagnostics describe the CLI's own failure.
+ */
+function isDiagnosticStdoutLine(line: string): boolean {
+  const event = parseJson(line);
+  if (!event) return true;
+  const type = asString(event.type, "");
+  return type === "error" || type === "turn.failed";
+}
+
 export function isCodexUnknownSessionError(stdout: string, stderr: string): boolean {
-  const haystack = `${stdout}\n${stderr}`
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join("\n");
+  const toLines = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const haystack = [...toLines(stdout).filter(isDiagnosticStdoutLine), ...toLines(stderr)].join("\n");
   return /unknown (session|thread)|session .* not found|thread .* not found|conversation .* not found|missing rollout path for thread|state db missing rollout path|no rollout found for thread id/i.test(
     haystack,
   );

@@ -42,13 +42,18 @@ export function printClaudeStreamEvent(raw: string, debug: boolean): void {
   const line = raw.trim();
   if (!line) return;
 
-  let parsed: Record<string, unknown> | null = null;
+  let value: unknown;
   try {
-    parsed = JSON.parse(line) as Record<string, unknown>;
+    value = JSON.parse(line);
   } catch {
     console.log(line);
     return;
   }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    console.log(line);
+    return;
+  }
+  const parsed = value as Record<string, unknown>;
 
   const type = typeof parsed.type === "string" ? parsed.type : "";
 

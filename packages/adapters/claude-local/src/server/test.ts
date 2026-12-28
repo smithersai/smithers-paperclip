@@ -96,13 +96,11 @@ export async function testEnvironment(
     });
   }
 
+  // Match execute(): adapter config env overrides the host environment.
   const hasBedrock =
-    env.CLAUDE_CODE_USE_BEDROCK === "1" ||
-    env.CLAUDE_CODE_USE_BEDROCK === "true" ||
-    process.env.CLAUDE_CODE_USE_BEDROCK === "1" ||
-    process.env.CLAUDE_CODE_USE_BEDROCK === "true" ||
-    isNonEmpty(env.ANTHROPIC_BEDROCK_BASE_URL) ||
-    isNonEmpty(process.env.ANTHROPIC_BEDROCK_BASE_URL);
+    runtimeEnv.CLAUDE_CODE_USE_BEDROCK === "1" ||
+    runtimeEnv.CLAUDE_CODE_USE_BEDROCK === "true" ||
+    isNonEmpty(runtimeEnv.ANTHROPIC_BEDROCK_BASE_URL);
 
   const configApiKey = env.ANTHROPIC_API_KEY;
   const hostApiKey = process.env.ANTHROPIC_API_KEY;

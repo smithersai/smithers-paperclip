@@ -26,6 +26,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { DEFAULT_CURSOR_LOCAL_MODEL } from "../index.js";
 import { parseCursorJsonl, isCursorUnknownSessionError } from "./parse.js";
+import { resolveCursorSkillsHome } from "./skills.js";
 import { normalizeCursorStreamLine } from "../shared/stream.js";
 import { hasCursorTrustBypassArg } from "../shared/trust.js";
 
@@ -67,7 +68,7 @@ function resolveProviderFromModel(model: string): string | null {
   if (!trimmed) return null;
   const slash = trimmed.indexOf("/");
   if (slash > 0) return trimmed.slice(0, slash);
-  if (trimmed.includes("sonnet") || trimmed.includes("claude")) return "anthropic";
+  if (trimmed.includes("sonnet") || trimmed.includes("opus") || trimmed.includes("claude")) return "anthropic";
   if (trimmed.startsWith("gpt") || trimmed.startsWith("o")) return "openai";
   return null;
 }
@@ -191,6 +192,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const desiredCursorSkillNames = resolvePaperclipDesiredSkillNames(config, cursorSkillEntries);
   await ensureCursorSkillsInjected(onLog, {
     skillsEntries: cursorSkillEntries.filter((entry) => desiredCursorSkillNames.includes(entry.key)),
+    skillsHome: resolveCursorSkillsHome(config),
   });
 
   const envConfig = parseObject(config.env);
@@ -496,17 +498,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       : null;
     const parsedError = typeof attempt.parsed.errorMessage === "string" ? attempt.parsed.errorMessage.trim() : "";
     const stderrLine = firstNonEmptyLine(attempt.proc.stderr);
+    const exitedCleanly = (attempt.proc.exitCode ?? 0) === 0;
     const fallbackErrorMessage =
       parsedError ||
       stderrLine ||
-      `Cursor exited with code ${attempt.proc.exitCode ?? -1}`;
+      (exitedCleanly ? "Cursor reported a failed result" : `Cursor exited with code ${attempt.proc.exitCode ?? -1}`);
 
     return {
       exitCode: attempt.proc.exitCode,
       signal: attempt.proc.signal,
       timedOut: false,
       errorMessage:
-        (attempt.proc.exitCode ?? 0) === 0
+        exitedCleanly && !attempt.parsed.resultIsError
           ? null
           : fallbackErrorMessage,
       usage: attempt.parsed.usage,

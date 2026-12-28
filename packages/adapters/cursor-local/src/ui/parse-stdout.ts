@@ -360,6 +360,7 @@ export function parseCursorStdoutLine(line: string, ts: string): TranscriptEntry
         kind: "tool_call",
         ts,
         name: toolName,
+        toolUseId,
         input,
       },
     ];

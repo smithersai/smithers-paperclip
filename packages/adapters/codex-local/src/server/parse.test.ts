@@ -73,6 +73,27 @@ describe("isCodexUnknownSessionError", () => {
   it("does not classify unrelated Codex failures as stale sessions", () => {
     expect(isCodexUnknownSessionError("", "model overloaded")).toBe(false);
   });
+
+  it("ignores stale-session wording inside command output and assistant text", () => {
+    const stdout = [
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "command_execution", aggregated_output: "session abc not found" },
+      }),
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "thread abc not found" } }),
+      JSON.stringify({ type: "turn.failed", error: { message: "model overloaded" } }),
+    ].join("\n");
+
+    expect(isCodexUnknownSessionError(stdout, "")).toBe(false);
+  });
+
+  it("detects stale sessions reported through JSONL error events", () => {
+    const error = JSON.stringify({ type: "error", message: "no rollout found for thread id abc" });
+    const failed = JSON.stringify({ type: "turn.failed", error: { message: "session abc not found" } });
+
+    expect(isCodexUnknownSessionError(error, "")).toBe(true);
+    expect(isCodexUnknownSessionError(failed, "")).toBe(true);
+  });
 });
 
 it("preserves omitted token counts when a later turn reports zero output tokens", () => {

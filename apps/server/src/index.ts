@@ -253,15 +253,16 @@ async function startMcpMode() {
   process.stdin.on("end", shutdown);
 }
 
+// Must be initialized before the entry-point call below, which reads them synchronously.
+const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
+const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
+
 if (import.meta.main) {
   main({ registerSignalHandlers: true }).catch((err) => {
     console.error("[paperclip-smithers] fatal:", err);
     process.exit(1);
   });
 }
-
-const TRUE_VALUES = new Set(["1", "true", "yes", "on"]);
-const FALSE_VALUES = new Set(["0", "false", "no", "off"]);
 
 function parseBooleanEnv(varName: string, value: string | undefined, defaultValue: boolean): boolean {
   if (value === undefined) return defaultValue;

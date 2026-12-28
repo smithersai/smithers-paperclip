@@ -10,6 +10,7 @@ function asErrorText(value: unknown): string {
     asString(rec.code, "") ||
     asString(rec.detail, "");
   if (message) return message;
+  if (Object.keys(rec).length === 0) return "";
   try {
     return JSON.stringify(rec);
   } catch {
@@ -53,6 +54,7 @@ export function parseCursorJsonl(stdout: string) {
   let sessionId: string | null = null;
   const messages: string[] = [];
   let errorMessage: string | null = null;
+  let resultIsError = false;
   let totalCostUsd = 0;
   const usage = {
     inputTokens: 0,
@@ -93,7 +95,9 @@ export function parseCursorJsonl(stdout: string) {
       );
       totalCostUsd += asNumber(event.total_cost_usd, asNumber(event.cost_usd, asNumber(event.cost, 0)));
 
-      const isError = event.is_error === true || asString(event.subtype, "").toLowerCase() === "error";
+      const subtype = asString(event.subtype, "").trim().toLowerCase();
+      const isError = event.is_error === true || subtype === "error" || subtype === "failed";
+      resultIsError = isError;
       const resultText = asString(event.result, "").trim();
       if (resultText && messages.length === 0) {
         messages.push(resultText);
@@ -146,12 +150,20 @@ export function parseCursorJsonl(stdout: string) {
     usage,
     costUsd: totalCostUsd > 0 ? totalCostUsd : null,
     errorMessage,
+    resultIsError,
   };
 }
 
+// Assistant and tool content can quote session errors, so only match error events and plain CLI output.
+function sessionDiagnosticFromStdoutLine(rawLine: string): string {
+  const line = normalizeCursorStreamLine(rawLine).line;
+  if (parseJson(line)) return parseCursorJsonl(line).errorMessage ?? "";
+  // Fragments of truncated JSON events may also contain quoted content.
+  return /^\{|\}$/.test(line) ? "" : line;
+}
+
 export function isCursorUnknownSessionError(stdout: string, stderr: string): boolean {
-  const haystack = `${stdout}\n${stderr}`
-    .split(/\r?\n/)
+  const haystack = [...stdout.split(/\r?\n/).map(sessionDiagnosticFromStdoutLine), ...stderr.split(/\r?\n/)]
     .map((line) => line.trim())
     .filter(Boolean)
     .join("\n");

@@ -146,7 +146,11 @@ export async function testEnvironment(
       detail: `Detected in ${source}.`,
     });
   } else {
-    const cursorHome = isNonEmpty(env.CURSOR_HOME) ? env.CURSOR_HOME : undefined;
+    const cursorHome = isNonEmpty(env.CURSOR_HOME)
+      ? env.CURSOR_HOME
+      : isNonEmpty(env.HOME)
+        ? path.join(path.resolve(env.HOME.trim()), ".cursor")
+        : undefined;
     const cursorAuth = await readCursorAuthInfo(cursorHome).catch(() => null);
     if (cursorAuth) {
       checks.push({

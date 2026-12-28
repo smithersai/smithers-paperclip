@@ -517,7 +517,7 @@ test("3. invite-based onboarding creates a pending join request with a valid TTL
       })
       .toBe(true);
   } finally {
-    if (requester) void requester.context.close().catch(() => {});
+    if (requester) await requester.context.close();
     await adminApi.dispose();
   }
 });
@@ -553,7 +553,7 @@ test("4. company join request approval allows requester to access the company", 
     const requesterCompanies = await api<Company[]>(requester.context.request, "/companies");
     expect(requesterCompanies.some((entry) => entry.id === company.id)).toBe(true);
   } finally {
-    if (requester) void requester.context.close().catch(() => {});
+    if (requester) await requester.context.close();
     await adminApi.dispose();
   }
 });
@@ -593,7 +593,7 @@ test("5. company join rejection keeps requester blocked and surfaces no company 
     await expect(requester.page).toHaveURL(/\/onboarding$/);
     await expect(requester.page.getByText("Create your first company")).toBeVisible();
   } finally {
-    if (requester) void requester.context.close().catch(() => {});
+    if (requester) await requester.context.close();
     await adminApi.dispose();
   }
 });

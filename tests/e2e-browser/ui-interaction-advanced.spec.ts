@@ -488,7 +488,8 @@ test("dashboard active agents panel renders live agent runs", async ({ page }) =
     body: { issueId: issue.id },
   });
   expect(run.id).toBeTruthy();
-  expect(run.status).toBe("queued");
+  // The worker can start between enqueue and the response reaching the browser.
+  expect(run.status).toMatch(/^(queued|running)$/);
 
   await expect
     .poll(async () => {

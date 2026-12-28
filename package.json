@@ -20,7 +20,7 @@
     "test:release-smoke": "npx playwright test --config=tests/release-smoke/playwright.config.ts --reporter=list",
     "smoke": "pnpm test:release-smoke",
     "smoke:docker-auth": "npx playwright test --config=tests/release-smoke/playwright.config.ts tests/release-smoke/docker-auth-onboarding.spec.ts --reporter=list",
-    "e2e": "npx playwright test --config=tests/e2e-browser/playwright.config.ts --reporter=list",
+    "e2e": "node scripts/run-browser-tests.mjs",
     "e2e:headed": "npx playwright test --config=tests/e2e-browser/playwright.config.ts --headed",
     "release:gate": "pnpm test:matrix && pnpm typecheck && pnpm test:unit && pnpm test:integration && pnpm test:workflow && pnpm test:ui && CI=1 pnpm e2e && pnpm build && if [ \"${RELEASE_WITH_DOCKER:-0}\" = \"1\" ]; then CI=1 pnpm smoke:docker-auth; fi",
     "release:gate:docker": "RELEASE_WITH_DOCKER=1 pnpm release:gate",

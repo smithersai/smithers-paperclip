@@ -38,6 +38,30 @@ describe("paperclip MCP tools", () => {
     vi.unstubAllGlobals();
   });
 
+  it("reports malformed success responses as tool errors", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("<html>bad gateway</html>")));
+    const result = await getTool("paperclipMe").execute({});
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toEqual({ error: "Invalid JSON response from Paperclip" });
+  });
+
+  it("accepts JSON strings and empty successful responses", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockJsonResponse("ready"))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = makeClient();
+    await expect(client.requestJson("GET", "/status")).resolves.toBe("ready");
+    await expect(client.requestJson("DELETE", "/issues/PAP-1")).resolves.toBeNull();
+  });
+
+  it("preserves plain text from HTTP errors", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("upstream failed", { status: 500 })));
+    await expect(makeClient().requestJson("GET", "/agents/me")).rejects.toMatchObject({
+      name: "PaperclipApiError", status: 500, body: "upstream failed",
+    });
+  });
+
   it("delivers the tool error flag to an MCP client", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(mockJsonResponse({ error: "busy" }, 409)));
     const { server } = createPaperclipMcpServer({

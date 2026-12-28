@@ -43,7 +43,8 @@ async function parseResponseBody(response: Response): Promise<unknown> {
   if (!text) return null;
   try {
     return JSON.parse(text) as unknown;
-  } catch {
+  } catch (cause) {
+    if (response.ok) throw new Error("Invalid JSON response from Paperclip", { cause });
     return text;
   }
 }

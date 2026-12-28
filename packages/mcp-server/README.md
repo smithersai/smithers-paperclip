@@ -31,6 +31,10 @@ node packages/mcp-server/dist/stdio.js
 ## Tool Surface
 
 Failed calls set `isError: true` and include error details as JSON text.
+An empty successful response yields `null`. A nonempty successful response
+must contain valid JSON. HTTP errors retain the response body even when it
+is plain text.
+
 For `paperclipGetProject`, a short project name uses `PAPERCLIP_COMPANY_ID`
 when available. An explicit `companyId` takes precedence. UUID lookups do
 not require a default company.

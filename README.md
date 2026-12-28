@@ -140,7 +140,9 @@ bun src/cli/index.ts hostnames remove api.internal
 
 ## Health and Observability
 
-`GET /api/health` reports:
+Use `GET /health` for process liveness and `GET /api/health` for readiness. A working storage fallback can report `degraded` and still serve traffic. A failed database, schema or hard provider check returns 503. Authenticated deployments also check the session, board key, agent key and company membership tables. The private hostname guard still applies.
+
+The readiness response includes
 
 - deployment mode/exposure
 - bootstrap status
@@ -149,7 +151,13 @@ bun src/cli/index.ts hostnames remove api.internal
 - storage provider readiness
 - secrets provider readiness
 
-Request logs, health payloads, and CLI env exports redact secret-like fields.
+Use the response's server-generated `X-Request-Id` to find its `request_id` in the JSON completion log. Completion logs omit request bodies, query strings, headers and exception details. The `path` field and API metric label now use the registered route template (for example, `/api/invites/:token`) or `unmatched` for catch-alls and early guards. Update dashboards that filter by literal resource IDs. Unrecognized methods map to `OTHER`. Request IDs never enter metric labels.
+
+A WebSocket upgrade records the handshake status. A 101 confirms the upgrade. It says nothing about subsequent delivery. The event bridge counts failed sends separately, including dropped messages. Queued backpressure alone does not count as a drop.
+
+`GET /api/metrics` requires instance administrator access or the local trusted board. The `paperclip_smithers_metrics_available` gauge falls to zero if the optional renderer is absent, returns empty output or throws. Local API counters and histograms remain available. Check the first `Smithers metrics unavailable` warning and look for `Smithers metrics recovered` after repair. A missing module requires a restart. The `paperclip_event_bridge_failures_total` counter records failures by stage. A missing heartbeat row is a normal miss. Counters reset when the process restarts.
+
+See [Prometheus alerts and diagnostic queries](ops/observability/README.md) for the restricted scrape requirements, offline rule tests and response procedures. Health payloads and CLI env exports redact secret-like fields.
 
 ## CLI Operations
 

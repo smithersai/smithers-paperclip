@@ -10,6 +10,8 @@ import { getSecretsHealth } from "../../secrets/index.js";
 import { getStorageHealth } from "../../storage/index.js";
 import type { AppEnv } from "../types.js";
 
+const AUTH_TABLES = ["sessions", "board_api_keys", "agent_api_keys", "company_memberships"];
+
 export function healthRoutes(config: ServerConfig) {
   const app = new Hono<AppEnv>();
 
@@ -19,7 +21,7 @@ export function healthRoutes(config: ServerConfig) {
       const db = getSqlite();
       const row = db.prepare("SELECT COUNT(*) as cnt FROM companies").get() as { cnt: number };
       const bootstrapStatus = row.cnt > 0 ? "ready" : "needs_setup";
-      const schema = databaseSchemaCompatibility(db);
+      const schema = databaseSchemaCompatibility(db, config.deploymentMode === "authenticated" ? AUTH_TABLES : []);
       const storage = getStorageHealth();
       const secrets = getSecretsHealth();
       const dependencies = {
@@ -44,7 +46,7 @@ export function healthRoutes(config: ServerConfig) {
         deploymentMode: config.deploymentMode,
         deploymentExposure: config.exposure,
         databaseMode: config.databaseMode,
-        authReady: true,
+        authReady: schema.compatible,
         bootstrapStatus,
         database: dependencies.database,
         schema: dependencies.schema,
@@ -59,7 +61,7 @@ export function healthRoutes(config: ServerConfig) {
         deploymentMode: config.deploymentMode,
         deploymentExposure: config.exposure,
         databaseMode: config.databaseMode,
-        authReady: true,
+        authReady: false,
         bootstrapStatus: "needs_setup",
         database: { status: "error", message: "Database probe failed" },
         schema: { status: "error", message: "Database schema check unavailable" },
@@ -76,13 +78,9 @@ export function healthRoutes(config: ServerConfig) {
     }
   };
 
-  app.get("/", (c) => {
+  app.on("GET", ["/", "/status"], (c) => {
     const payload = handleHealth();
-    return c.json(payload, payload.status === "ok" ? 200 : 503);
-  });
-
-  app.get("/status", (c) => {
-    const payload = handleHealth();
+    c.header("Cache-Control", "no-store");
     return c.json(payload, payload.status === "ok" ? 200 : 503);
   });
 

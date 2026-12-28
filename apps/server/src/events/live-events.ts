@@ -1,6 +1,8 @@
 import type { LiveEventType } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
 import type { ServerConfig } from "../config.js";
+import { startRequestObservation } from "../api/middleware/request-logger.js";
+import { recordBridgeFailure } from "../observability/metrics.js";
 import { getSqlite } from "../domain/db/client.js";
 import { allCompanyIds, companyIdsForUser, isInstanceAdminUser } from "../api/access-control.js";
 import { verifyLocalAgentJwt } from "../api/local-agent-jwt.js";
@@ -289,8 +291,8 @@ export function publishLiveEvent(
   for (const listener of [...subscribers]) {
     try {
       listener(event);
-    } catch (error) {
-      console.warn("[paperclip-smithers] live event subscriber failed", error);
+    } catch {
+      recordBridgeFailure("subscriber");
     }
   }
 
@@ -348,7 +350,33 @@ export function handleLiveEventsUpgrade(
   const match = url.pathname.match(/^\/api\/companies\/([^/]+)\/events\/ws$/);
   if (!match) return null;
 
-  const companyId = decodeURIComponent(match[1] ?? "");
+  const observation = startRequestObservation(request.method);
+  let response: Response | undefined;
+  try {
+    response = upgradeCompanyEvents(request, server, config, url, match[1] ?? "", observation.requestId);
+  } catch {
+    response = new Response("Internal Server Error", { status: 500 });
+  }
+  // Bun sends the 101 response itself on a successful upgrade.
+  response?.headers.set("X-Request-Id", observation.requestId);
+  observation.complete("/api/companies/:companyId/events/ws", response?.status ?? 101, true);
+  return response;
+}
+
+function upgradeCompanyEvents(
+  request: Request,
+  server: Bun.Server<LiveEventsSocketData>,
+  config: Pick<ServerConfig, "deploymentMode">,
+  url: URL,
+  segment: string,
+  requestId: string,
+): Response | undefined {
+  let companyId: string;
+  try {
+    companyId = decodeURIComponent(segment);
+  } catch {
+    return new Response("Invalid companyId", { status: 400 });
+  }
   if (!companyId) {
     return new Response("Missing companyId", { status: 400 });
   }
@@ -357,6 +385,7 @@ export function handleLiveEventsUpgrade(
   if (!access.ok) return access.response;
 
   const upgraded = server.upgrade(request, {
+    headers: { "X-Request-Id": requestId },
     data: {
       companyId,
       actorType: access.actor.type,
@@ -380,9 +409,10 @@ export function openLiveEventsSocket(ws: Bun.ServerWebSocket<LiveEventsSocketDat
   ws.data.isAlive = true;
   ws.data.unsubscribe = subscribeLiveEvents(companyId, (event) => {
     try {
-      ws.send(JSON.stringify(event));
-    } catch (error) {
-      console.warn("[paperclip-smithers] failed to send live websocket event", error);
+      // Bun returns 0 for a dropped non-empty payload and -1 for queued backpressure.
+      if (ws.send(JSON.stringify(event)) === 0) recordBridgeFailure("send");
+    } catch {
+      recordBridgeFailure("send");
     }
   });
   ws.data.heartbeat = setInterval(() => {

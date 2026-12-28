@@ -65,7 +65,11 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
   // Authenticated/private deployments only accept private hostnames.
   app.use("*", privateHostnameGuard(config));
 
-  // ── Auth middleware (runs on all routes) ──────────────────────────
+  // Public readiness must still run when the local board cannot query companies.
+  app.route("/health", healthRoutes(config));
+  app.route("/status", healthRoutes(config));
+
+  // Metrics and application routes require the normal actor and mutation guards.
   app.use("*", authMiddleware(config));
   app.use("*", trustedOriginBoardMutationGuard(config));
   app.use("*", agentMutationScopeGuard());
@@ -86,9 +90,6 @@ export function createApiApp(_db: AppDatabase, config: ServerConfig): Hono<AppEn
     );
   });
 
-  // ── Public routes ─────────────────────────────────────────────────
-  app.route("/health", healthRoutes(config));
-  app.route("/status", healthRoutes(config));
   app.route("/metrics", metricsRoutes());
 
   // ── Authenticated routes ──────────────────────────────────────────

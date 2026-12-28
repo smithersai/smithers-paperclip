@@ -33,12 +33,12 @@ export async function migrateDatabase(db: Database) {
   ensurePaperclipCompatibilitySchema(db);
 }
 
-export function databaseSchemaCompatibility(db: Database) {
+export function databaseSchemaCompatibility(db: Database, additionalTables: readonly string[] = []) {
   const rows = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
     .all() as { name: string }[];
   const present = new Set(rows.map((row) => row.name));
-  const missing = REQUIRED_BASE_TABLES.filter((table) => !present.has(table));
+  const missing = [...REQUIRED_BASE_TABLES, ...additionalTables].filter((table) => !present.has(table));
   return {
     compatible: missing.length === 0,
     missingTables: missing,

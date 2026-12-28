@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { recordBridgeFailure } from "../observability/metrics.js";
 import { getSqlite } from "../domain/db/client.js";
 import {
   publishActivityLogged,
@@ -40,6 +41,7 @@ function nextRunSeq(runId: string, preferred?: number): number {
         .get(runId) as { seq?: number } | undefined;
       current = typeof row?.seq === "number" ? row.seq : 0;
     } catch {
+      recordBridgeFailure("sequence");
       current = 0;
     }
   }
@@ -89,6 +91,7 @@ function resolveRunContext(runId: string): RunContext | null {
       source: row.source ?? null,
     };
   } catch {
+    recordBridgeFailure("lookup");
     return null;
   }
 }
@@ -597,12 +600,8 @@ export function publishSmithersProgress(event: SmithersEvent) {
       persistTokenUsage(context, event, timestampFromMs("timestampMs" in event ? event.timestampMs : undefined));
     }
     publishGatewayActivityEvent(event, context);
-  } catch (error) {
-    console.warn("[paperclip-smithers] failed to project smithers progress", {
-      runId: context.runId,
-      eventType: event.type,
-      error: error instanceof Error ? error.message : String(error),
-    });
+  } catch {
+    recordBridgeFailure("projection");
   }
 }
 
@@ -611,7 +610,7 @@ export function attachGatewayLiveEventBridge(gateway: unknown) {
   if (bridgedGateway.__paperclipLiveBridgeAttached) return;
   const originalHandler = bridgedGateway.handleSmithersEvent?.bind(gateway);
   if (typeof originalHandler !== "function") {
-    console.warn("[paperclip-smithers] Gateway live event bridge could not attach");
+    recordBridgeFailure("attach");
     return;
   }
 

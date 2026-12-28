@@ -10,7 +10,6 @@
 
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { logger } from "hono/logger";
 import { resolve } from "node:path";
 
 import { resolveConfig } from "./config.js";
@@ -18,6 +17,7 @@ import { resolveInstancePath } from "./instance.js";
 import { initDatabase, closeDatabase } from "./domain/db/client.js";
 import { assertDatabaseSchemaCompatibility, migrateDatabase } from "./domain/db/migrate.js";
 import { createApiApp } from "./api/app.js";
+import { requestLogger } from "./api/middleware/request-logger.js";
 import { initSecrets } from "./secrets/index.js";
 import { getRuntimeEnvValue } from "./runtime-env.js";
 import { initStorage } from "./storage/index.js";
@@ -105,14 +105,20 @@ export async function main(options: { registerSignalHandlers?: boolean } = {}): 
   // Create Hono app
   const app = new Hono();
 
-  // Global middleware
+  // CORS handles preflight before any API or page routes run.
+  const logNonApiRequest = requestLogger({ recordApiMetrics: false });
+  app.options("*", logNonApiRequest);
   app.use("*", cors({
     origin: (origin) => origin || "*",
     credentials: true,
     allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowHeaders: ["Content-Type", "Authorization", "X-Company-Id"],
+    exposeHeaders: ["X-Request-Id"],
   }));
-  app.use("*", logger());
+  // The API owns its logger and catch-all. Keep non-API requests out of API metrics.
+  app.route("/api", createApiApp(db, config));
+  app.use("*", logNonApiRequest);
+  app.onError((_error, c) => c.text("Internal Server Error", 500));
 
   // Static liveness endpoint for container checks.
   app.get("/health", (c) => c.json({ status: "ok" }));
@@ -133,10 +139,6 @@ export async function main(options: { registerSignalHandlers?: boolean } = {}): 
       },
     });
   });
-
-  // Mount API routes
-  const apiApp = createApiApp(db, config);
-  app.route("/api", apiApp);
 
   // Start server using Bun.serve
   const server = Bun.serve({

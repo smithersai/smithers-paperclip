@@ -3,6 +3,7 @@
  */
 
 import { Hono } from "hono";
+import { log } from "../../observability/logger.js";
 import { resolveConfig } from "../../config.js";
 import { getSqlite } from "../../domain/db/client.js";
 import {
@@ -203,11 +204,8 @@ export function runRoutes() {
       if (error instanceof WorkflowRunServiceError && error.code === "RUN_NOT_ACTIVE") {
         // Local projection-only cancellation still applies.
       } else {
-        gatewayCancelWarning = error instanceof Error ? error.message : String(error);
-        console.warn("[paperclip-smithers] cancel RPC failed; applying local cancellation projection", {
-          runId: id,
-          warning: gatewayCancelWarning,
-        });
+        gatewayCancelWarning = "Gateway cancellation could not be confirmed. Check the workflow before retrying.";
+        log.warn("Gateway cancellation unconfirmed", { operation: "cancel", fallback: "local" });
       }
     }
 

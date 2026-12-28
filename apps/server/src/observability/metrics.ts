@@ -1,24 +1,17 @@
-// Lazy-import smithers observability to avoid crashing when the
-// tsconfig path-mapping prevents Bun from resolving the real module.
-let _renderPrometheusMetrics: (() => string) | undefined;
-let _smithersMetrics: any;
+import { log } from "./logger.js";
 
-try {
-  // Use a variable so Bun doesn't statically analyze the import away
-  const modPath = "smthrs/observability";
-  const mod = await import(/* @vite-ignore */ modPath);
-  _renderPrometheusMetrics = mod.renderPrometheusMetrics;
-  _smithersMetrics = mod.smithersMetrics;
-} catch {
-  // Smithers observability not available — stub it out
-  _renderPrometheusMetrics = () => "";
-  _smithersMetrics = {};
-}
+// Some Bun bundles cannot resolve this optional module through the tsconfig paths.
+const modPath = "smthrs/observability";
+const smithers = await import(/* @vite-ignore */ modPath).catch(() => undefined);
+export const smithersMetrics = smithers?.smithersMetrics ?? {};
 
-function renderPrometheusMetrics(): string {
-  return _renderPrometheusMetrics ? _renderPrometheusMetrics() : "";
+const bridgeFailures = { sequence: 0, lookup: 0, projection: 0, attach: 0, subscriber: 0, send: 0 };
+
+export function recordBridgeFailure(stage: keyof typeof bridgeFailures) {
+  bridgeFailures[stage] += 1;
+  // Keep incident volume in the counter without a warning per incoming event.
+  if (bridgeFailures[stage] === 1) log.warn("Smithers event bridge failure", { stage });
 }
-export const smithersMetrics = _smithersMetrics;
 
 type MetricLabelValue = string | number | boolean | null | undefined;
 type MetricLabels = Record<string, MetricLabelValue>;
@@ -77,12 +70,45 @@ export function recordApiRequestDuration(labels: MetricLabels, seconds: number) 
   }
 }
 
-export function renderAllMetrics(): string {
-  return joinMetricDocuments(renderPrometheusMetrics(), renderProductMetrics());
+/** Preserve local counters when the optional renderer is missing or fails. */
+export function createMetricsRenderer(render?: () => string) {
+  let wasAvailable: boolean | undefined;
+  return (): string => {
+    let text = "";
+    try {
+      const value = render?.();
+      if (typeof value === "string") text = value.trim();
+    } catch {
+      // Surface the failure below without disclosing exception text.
+    }
+
+    const available = text.length > 0;
+    if (!available && wasAvailable !== false) {
+      log.warn("Smithers metrics unavailable", { stage: render ? "render" : "load" });
+    } else if (available && wasAvailable === false) {
+      log.info("Smithers metrics recovered");
+    }
+    wasAvailable = available;
+    return joinMetricDocuments(
+      text,
+      [
+        "# HELP paperclip_smithers_metrics_available Whether the Smithers renderer supplied metrics on this scrape.",
+        "# TYPE paperclip_smithers_metrics_available gauge",
+        `paperclip_smithers_metrics_available ${available ? 1 : 0}`,
+      ].join("\n"),
+      renderProductMetrics(),
+    );
+  };
 }
+
+export const renderAllMetrics = createMetricsRenderer(smithers?.renderPrometheusMetrics);
 
 export function renderProductMetrics(): string {
   return [
+    "# HELP paperclip_event_bridge_failures_total Failed Smithers event bridge operations by stage.",
+    "# TYPE paperclip_event_bridge_failures_total counter",
+    ...Object.entries(bridgeFailures).map(([stage, count]) =>
+      `paperclip_event_bridge_failures_total{stage="${stage}"} ${count}`),
     renderCounterMetric(
       "api_requests_total",
       "Total API requests handled by the Paperclip API.",
@@ -102,6 +128,7 @@ export function renderProductMetrics(): string {
 }
 
 export function resetApiMetricsForTest() {
+  for (const stage of Object.keys(bridgeFailures) as (keyof typeof bridgeFailures)[]) bridgeFailures[stage] = 0;
   api_requests_total.clear();
   api_errors_total.clear();
   api_request_duration_seconds.clear();

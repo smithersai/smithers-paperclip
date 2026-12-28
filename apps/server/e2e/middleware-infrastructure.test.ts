@@ -6,9 +6,13 @@ import { metricsRoutes } from "../src/api/compatibility-routes/metrics.js";
 import type { Actor } from "../src/api/middleware/auth.js";
 import { privateHostnameGuard, trustedOriginBoardMutationGuard } from "../src/api/middleware/request-guards.js";
 import { requestLogger } from "../src/api/middleware/request-logger.js";
-import { resetApiMetricsForTest } from "../src/observability/metrics.js";
-
-type JsonRecord = Record<string, unknown>;
+import {
+  api_errors_total,
+  api_request_duration_seconds,
+  api_requests_total,
+  renderProductMetrics,
+  resetApiMetricsForTest,
+} from "../src/observability/metrics.js";
 
 type TestRequest = {
   get: (url: string, opts?: { headers?: Record<string, string> }) => Promise<Response>;
@@ -31,19 +35,6 @@ const BASE_CONFIG: ServerConfig = {
   secretProvider: "local",
   telemetry: false,
 };
-
-function parseJsonRecord(value: unknown): JsonRecord | null {
-  if (typeof value !== "string") return null;
-  try {
-    const parsed = JSON.parse(value);
-    if (parsed && typeof parsed === "object") {
-      return parsed as JsonRecord;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
 
 function boardActor(overrides: Partial<Actor> = {}): Actor {
   return {
@@ -195,6 +186,7 @@ describe("Middleware & infrastructure e2e", () => {
       },
     });
 
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const host = `public-${randomBytes(4).toString("hex")}.example.com`;
     const response = await ctx.app.request(`http://${host}/api/health`);
     expect(response.status).toBe(403);
@@ -203,6 +195,12 @@ describe("Middleware & infrastructure e2e", () => {
     expect(body.error.code).toBe("PRIVATE_HOST_REQUIRED");
     expect(body.error.remediation.host).toBe(host);
     expect(body.error.remediation.allowlist).toContain("localhost");
+    expect(JSON.parse(warn.mock.calls[0][0])).toMatchObject({
+      status: 403,
+      path: "unmatched",
+      request_id: response.headers.get("X-Request-Id"),
+    });
+    expect(renderProductMetrics()).toContain('path="unmatched",status="403"');
   });
 
   it("board mutation guard blocks board mutations while read-only mode is enabled", async () => {
@@ -229,59 +227,106 @@ describe("Middleware & infrastructure e2e", () => {
     expect(String(body.error.message).toLowerCase()).toContain("read-only");
   });
 
-  it("request logging redacts sensitive payload/query values and never logs auth header secrets", async () => {
-    const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    vi.spyOn(console, "debug").mockImplementation(() => undefined);
-
+  it("logs only completion metadata and ignores caller-provided request IDs", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
     const ctx = setupMiddlewareTestApp();
-    const authToken = randomBytes(16).toString("hex");
-    const apiKeySecret = randomBytes(8).toString("hex");
-    const querySecret = randomBytes(10).toString("hex");
-    const bodySecret = randomBytes(10).toString("hex");
-
-    const response = await ctx.request.post(`/api/companies?apiToken=${querySecret}`, {
-      data: {
-        name: "Log Redaction Co",
-        password: bodySecret,
-        nested: { secretKey: bodySecret },
-      },
+    const sentinel = "private-sentinel";
+    const response = await ctx.request.post(`/api/companies?search=${sentinel}`, {
+      data: { name: sentinel, password: sentinel, nested: { secretKey: sentinel } },
       headers: {
-        Authorization: `Bearer ${authToken}`,
-        "X-Api-Key": apiKeySecret,
+        Authorization: `Bearer ${sentinel}`,
+        "X-Api-Key": sentinel,
+        "X-Request-Id": sentinel,
       },
     });
     expect(response.status).toBe(201);
+    expect((await response.json()).name).toBe(sentinel);
 
-    const requestLog = infoSpy.mock.calls
-      .map(([line]) => parseJsonRecord(line))
-      .find((record) => (
-        record?.message === "request completed"
-        && record.path === "/api/companies"
-        && record.method === "POST"
-      ));
+    const requestId = response.headers.get("X-Request-Id");
+    expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(info).toHaveBeenCalledTimes(1);
+    const entry = JSON.parse(info.mock.calls[0][0]);
+    expect(entry).toEqual({
+      timestamp: expect.any(String),
+      level: "info",
+      message: "request completed",
+      request_id: requestId,
+      method: "POST",
+      path: "/api/companies",
+      status: 201,
+      duration_ms: expect.any(Number),
+    });
+    expect(entry.duration_ms).toBeGreaterThanOrEqual(0);
+    expect(renderProductMetrics()).not.toContain(requestId);
+  });
 
-    expect(requestLog).toBeTruthy();
-    const query = (requestLog?.query ?? {}) as JsonRecord;
-    expect(query.apiToken).toBe("[REDACTED]");
-    const body = (requestLog?.body ?? {}) as JsonRecord;
-    expect(body.password).toBe("[REDACTED]");
-    expect(((body.nested as JsonRecord | undefined)?.secretKey)).toBe("[REDACTED]");
-    expect(requestLog?.authorization).toBeUndefined();
-    expect(requestLog?.headers).toBeUndefined();
+  it("bounds all metric maps for dynamic routes, unknown methods and unmatched requests", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { app } = setupMiddlewareTestApp();
+    app.get("/api/invites/:token", (c) => c.notFound());
+    app.all("*", (c) => c.notFound());
 
-    const output = [
-      ...infoSpy.mock.calls,
-      ...warnSpy.mock.calls,
-      ...errorSpy.mock.calls,
-    ]
-      .map(([line]) => String(line ?? ""))
-      .join("\n");
+    for (let i = 0; i < 32; i++) {
+      const token = `private-sentinel-${i}`;
+      await app.request(`/api/invites/${token}?q=${token}`);
+      await app.request(`/api/missing/${token}`, { method: i % 2 ? "PROPFIND" : "REPORT" });
+    }
 
-    expect(output).not.toContain(authToken);
-    expect(output).not.toContain(apiKeySecret);
-    expect(output).not.toContain(querySecret);
-    expect(output).not.toContain(bodySecret);
+    expect(warn).toHaveBeenCalledTimes(64);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("private-sentinel");
+    const metrics = renderProductMetrics();
+    expect(metrics).not.toContain("private-sentinel");
+    for (const map of [api_requests_total, api_errors_total, api_request_duration_seconds]) {
+      expect(map.size).toBe(2);
+    }
+    for (const name of ["api_requests_total", "api_errors_total", "api_request_duration_seconds_count"]) {
+      expect(metrics).toContain(`${name}{method="GET",path="/api/invites/:token",status="404"} 32`);
+      expect(metrics).toContain(`${name}{method="OTHER",path="unmatched",status="404"} 32`);
+    }
+  });
+
+  it("records the error response without the exception or its inputs", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { app } = setupMiddlewareTestApp();
+    app.get("/api/failure/:id", (c) => {
+      throw new Error(`private-sentinel-exception ${c.req.url}`);
+    });
+    const response = await app.request("/api/failure/private-sentinel-path?q=private-sentinel-query");
+    expect(response.status).toBe(500);
+    expect((await response.json()).error.code).toBe("INTERNAL_ERROR");
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(error.mock.calls[0][0])).toMatchObject({
+      message: "request completed",
+      request_id: response.headers.get("X-Request-Id"),
+      path: "/api/failure/:id",
+      status: 500,
+    });
+    expect(JSON.stringify(error.mock.calls)).not.toContain("private-sentinel");
+    const metrics = renderProductMetrics();
+    expect(metrics).not.toContain("private-sentinel");
+    expect(metrics).toContain('api_errors_total{method="GET",path="/api/failure/:id",status="500"} 1');
+  });
+
+  it("still emits one safe failure record when an exception escapes the handler", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const failure = new Error("private-sentinel-exception");
+    const app = new Hono();
+    app.use("*", requestLogger());
+    app.onError((cause) => {
+      throw cause;
+    });
+    app.get("/api/failure", () => {
+      throw failure;
+    });
+
+    await expect(app.request("/api/failure")).rejects.toBe(failure);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(error.mock.calls)).not.toContain("private-sentinel");
+    expect(JSON.parse(error.mock.calls[0][0])).toMatchObject({
+      message: "request completed",
+      path: "/api/failure",
+      status: 500,
+    });
+    expect(renderProductMetrics()).toContain('api_errors_total{method="GET",path="/api/failure",status="500"} 1');
   });
 });

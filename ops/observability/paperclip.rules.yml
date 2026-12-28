@@ -1,0 +1,53 @@
+groups:
+  - name: paperclip-api
+    interval: 1m
+    rules:
+      - alert: PaperclipScrapeUnavailable
+        expr: up{job="paperclip-api"} == 0 or absent(up{job="paperclip-api"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Paperclip metrics scrape failed or the job disappeared
+
+      - alert: PaperclipSmithersMetricsUnavailable
+        expr: |
+          (up{job="paperclip-api"} == 1)
+          unless on (job, instance) (paperclip_smithers_metrics_available{job="paperclip-api"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Paperclip scrape succeeded without a healthy Smithers renderer
+
+      - alert: PaperclipEventBridgeFailure
+        # Attachment runs once at startup, often before the first scrape.
+        expr: |
+          (
+            paperclip_event_bridge_failures_total{job="paperclip-api",stage="attach"} > 0
+            or increase(paperclip_event_bridge_failures_total{job="paperclip-api",stage!="attach"}[5m]) > 0
+          ) and on (job, instance) (up{job="paperclip-api"} == 1)
+        labels:
+          severity: warning
+        annotations:
+          summary: Paperclip event bridge failed at {{ $labels.stage }}
+
+      - record: job_instance_status:paperclip_api_requests:increase5m
+        expr: |
+          sum by (job, instance, status) (
+            increase(api_requests_total{job="paperclip-api",status=~"[1-5]..",path!~"/api/((health|status)(/status)?|metrics)"}[5m])
+          )
+
+      - alert: PaperclipHighApiErrorRate
+        expr: |
+          (
+            sum by (job, instance) (job_instance_status:paperclip_api_requests:increase5m{job="paperclip-api",status=~"5.."})
+            /
+            (sum by (job, instance) (job_instance_status:paperclip_api_requests:increase5m{job="paperclip-api"}) >= 100)
+          ) > 0.05
+          and on (job, instance) (up{job="paperclip-api"} == 1)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 5% of Paperclip API requests returned 5xx for 10 minutes

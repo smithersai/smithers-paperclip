@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { RunningServer } from "../src/index.js";
 
 const ENV_KEYS = [
@@ -75,6 +75,103 @@ describe("Foundation scaffold", () => {
     };
     expect(body.status).toBe("ok");
     expect(body.bootstrapStatus).toBe("needs_setup");
+  });
+
+  it("logs one safe completion per request across the server and mounted API", async () => {
+    const baseUrl = `http://127.0.0.1:${apiPort}`;
+    const output: string[] = [];
+    const capture = (...args: unknown[]) => {
+      output.push(args.join(" "));
+    };
+    const spies = (["log", "info", "warn", "error", "debug"] as const)
+      .map((level) => vi.spyOn(console, level).mockImplementation(capture));
+    try {
+      const sentinel = "private-sentinel";
+      const requests = [
+        ["GET", "/health", "/health", 200],
+        ["GET", "/api/health", "/api/health", 200],
+        ["GET", `/api/invites/${sentinel}`, "/api/invites/:token", 404],
+        ["POST", `/api/invites/${sentinel}/accept`, "/api/invites/:token/accept", 404],
+        ["OPTIONS", `/api/invites/${sentinel}`, "unmatched", 204],
+        ["GET", `/api/companies/${sentinel}/events/ws`, "/api/companies/:companyId/events/ws", 404],
+        ["GET", `/api/missing/${sentinel}`, "unmatched", 404],
+        ["GET", `/missing/${sentinel}`, "unmatched", 404],
+      ] as const;
+      const ids = new Set<string>();
+      for (const [method, url, path, status] of requests) {
+        const response = await fetch(`${baseUrl}${url}?search=${sentinel}`, {
+          method,
+          headers: { "X-Request-Id": sentinel, "Content-Type": "application/json" },
+          body: method === "POST" ? JSON.stringify({ name: sentinel }) : undefined,
+        });
+        expect(response.status).toBe(status);
+        await response.text();
+        const id = response.headers.get("X-Request-Id");
+        if (!id) throw new Error("Missing X-Request-Id");
+        ids.add(id);
+        expect(output).toHaveLength(1);
+        expect(output[0]).not.toContain(sentinel);
+        expect(JSON.parse(output[0])).toMatchObject({
+          message: "request completed",
+          request_id: id,
+          method,
+          path,
+          status,
+        });
+        output.length = 0;
+      }
+      expect(ids.size).toBe(requests.length);
+
+      const scrape = await fetch(`${baseUrl}/api/metrics`);
+      expect(scrape.status).toBe(200);
+      const metrics = await scrape.text();
+      expect(metrics).not.toContain(sentinel);
+      expect(metrics).toContain('api_requests_total{method="GET",path="/api/companies/:companyId/events/ws",status="404"} 1');
+      expect(scrape.headers.get("cache-control")).toBe("no-store");
+      expect(metrics).toMatch(/^paperclip_smithers_metrics_available [01]$/m);
+      expect(metrics).not.toContain('path="/health"');
+      expect(metrics).toContain('api_requests_total{method="GET",path="/api/invites/:token",status="404"} 1');
+      expect(metrics).toContain('api_requests_total{method="GET",path="unmatched",status="404"} 1');
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
+  it("records successful and refused WebSocket handshakes on the same route template", async () => {
+    const host = `127.0.0.1:${apiPort}`;
+    const created = await fetch(`http://${host}/api/companies`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "WebSocket observation" }),
+    });
+    expect(created.ok).toBe(true);
+    const { id } = await created.json() as { id: string };
+    const path = `/api/companies/${id}/events/ws`;
+    const template = "/api/companies/:companyId/events/ws";
+    const refused = await fetch(`http://${host}${path}`);
+    expect(refused.status).toBe(426);
+    expect(refused.headers.get("X-Request-Id")).toBeTruthy();
+    await refused.text();
+    const log = vi.spyOn(console, "info").mockImplementation(() => {});
+    const ws = new WebSocket(`ws://${host}${path}?key=private-sentinel`);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(new Error("WebSocket upgrade failed"));
+      });
+      const lines = log.mock.calls.map(([line]) => String(line));
+      expect(lines.some((line) => line.includes("private-sentinel") || line.includes(id))).toBe(false);
+      expect(lines.map((line) => JSON.parse(line))).toEqual([expect.objectContaining({
+        path: template, method: "GET", status: 101, request_id: expect.any(String),
+      })]);
+    } finally {
+      ws.close();
+      log.mockRestore();
+    }
+    const metrics = await (await fetch(`http://${host}/api/metrics`)).text();
+    expect(metrics).not.toContain(id);
+    for (const status of [101, 426]) {
+      expect(metrics).toContain(`api_requests_total{method="GET",path="${template}",status="${status}"} 1`);
+    }
   });
 
   it("creates Smithers internal tables and initial schema tables on empty instance", () => {

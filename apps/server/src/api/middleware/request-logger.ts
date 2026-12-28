@@ -1,108 +1,54 @@
 import { createMiddleware } from "hono/factory";
-import { log, redactSensitiveFields } from "../../observability/logger.js";
+import { matchedRoutes } from "hono/route";
+import { log } from "../../observability/logger.js";
 import {
   incrementApiErrors,
   incrementApiRequests,
   recordApiRequestDuration,
 } from "../../observability/metrics.js";
-import type { AppEnv } from "../types.js";
 
-const maxLoggedBodyBytes = 16 * 1024;
+const knownMethods = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 
-export function requestLogger() {
-  return createMiddleware<AppEnv>(async (c, next) => {
-    const startedAt = Date.now();
-    const method = c.req.method;
-    const path = c.req.path;
-    const query = redactedQuery(c.req.url);
-    const body = await redactedJsonBody(c.req.raw, method);
-    let thrown: unknown;
-
-    try {
-      await next();
-    } catch (error) {
-      thrown = error;
-      throw error;
-    } finally {
-      const durationMs = Date.now() - startedAt;
-      const status = thrown ? 500 : c.res.status;
-      const labels = {
-        method,
-        path,
-        status: String(status),
-      };
-
-      incrementApiRequests(labels);
-      recordApiRequestDuration(labels, durationMs / 1000);
-      if (status >= 400 || thrown) {
-        incrementApiErrors(labels);
+/** Share the same event contract with the Bun upgrade handler outside Hono. */
+export function startRequestObservation(rawMethod: string) {
+  const startedAt = performance.now();
+  const requestId = crypto.randomUUID();
+  const method = knownMethods.has(rawMethod) ? rawMethod : "OTHER";
+  return {
+    requestId,
+    complete(path: string, status: number, recordApiMetrics: boolean) {
+      const durationMs = performance.now() - startedAt;
+      if (recordApiMetrics) {
+        const labels = { method, path, status: String(status) };
+        incrementApiRequests(labels);
+        recordApiRequestDuration(labels, durationMs / 1000);
+        if (status >= 400) incrementApiErrors(labels);
       }
-
-      const context: Record<string, unknown> = {
+      const level = status >= 500 ? "error" : status >= 400 ? "warn" : "info";
+      log[level]("request completed", {
+        request_id: requestId,
         method,
         path,
         status,
         duration_ms: durationMs,
-      };
-      if (query && Object.keys(query).length > 0) {
-        context.query = query;
-      }
-      if (body !== undefined) {
-        context.body = body;
-      }
+      });
+    },
+  };
+}
 
-      if (thrown) {
-        log.error("request failed", { ...context, err: thrown });
-      } else if (status >= 500) {
-        log.error("request completed", context);
-      } else if (status >= 400) {
-        log.warn("request completed", context);
-      } else {
-        log.info("request completed", context);
-      }
+export function requestLogger({ recordApiMetrics = true } = {}) {
+  return createMiddleware(async (c, next) => {
+    const observation = startRequestObservation(c.req.method);
+    let status = 500;
+    try {
+      await next();
+      status = c.res.status;
+    } finally {
+      c.header("X-Request-Id", observation.requestId);
+      // Wildcard guards and catch-alls can respond before a more specific route runs.
+      const route = matchedRoutes(c)[c.req.routeIndex];
+      const path = route && route.method !== "ALL" ? route.path : "unmatched";
+      observation.complete(path, status, recordApiMetrics);
     }
   });
-}
-
-function redactedQuery(url: string): Record<string, unknown> | undefined {
-  const params = new URL(url).searchParams;
-  if ([...params.keys()].length === 0) {
-    return undefined;
-  }
-
-  const query: Record<string, string | string[]> = {};
-  for (const [key, value] of params.entries()) {
-    const existing = query[key];
-    if (existing === undefined) {
-      query[key] = value;
-    } else if (Array.isArray(existing)) {
-      existing.push(value);
-    } else {
-      query[key] = [existing, value];
-    }
-  }
-
-  return redactSensitiveFields(query) as Record<string, unknown>;
-}
-
-async function redactedJsonBody(request: Request, method: string): Promise<unknown> {
-  if (method === "GET" || method === "HEAD") {
-    return undefined;
-  }
-
-  const contentType = request.headers.get("content-type") ?? "";
-  if (!contentType.toLowerCase().includes("application/json")) {
-    return undefined;
-  }
-
-  const contentLength = request.headers.get("content-length");
-  if (contentLength && Number(contentLength) > maxLoggedBodyBytes) {
-    return "[omitted: body too large]";
-  }
-
-  try {
-    return redactSensitiveFields(await request.clone().json());
-  } catch {
-    return "[unparseable json body]";
-  }
 }

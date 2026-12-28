@@ -14,6 +14,7 @@ export function metricsRoutes() {
   const app = new Hono<AppEnv>();
 
   app.get("/", (c) => {
+    c.header("Cache-Control", "no-store");
     const actor = c.get("actor") as Actor | undefined;
     const access = canReadMetrics(actor);
     if (access !== true) {

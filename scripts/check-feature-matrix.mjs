@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 const FEATURE_SPEC_PATH = ".smithers/specs/features.md";
 const MATRIX_PATH = "tests/release-gate/feature-test-matrix.json";
@@ -24,7 +24,13 @@ const featuresMd = readFileSync(FEATURE_SPEC_PATH, "utf8");
 const matrix = JSON.parse(readFileSync(MATRIX_PATH, "utf8"));
 
 const featureGroups = parseFeatureGroups(featuresMd);
-const matrixGroups = new Map((matrix.groups ?? []).map((group) => [group.name, group]));
+const matrixGroups = new Map();
+for (const group of matrix.groups ?? []) {
+  if (matrixGroups.has(group.name)) {
+    fail(`duplicate matrix group "${group.name}"`);
+  }
+  matrixGroups.set(group.name, group);
+}
 const seenLayers = new Set();
 
 for (const group of featureGroups) {
@@ -55,7 +61,7 @@ for (const group of featureGroups) {
       fail(`feature group "${group}" has a verification path with an empty file path`);
       continue;
     }
-    if (!existsSync(verification.path)) {
+    if (!statSync(verification.path, { throwIfNoEntry: false })?.isFile()) {
       fail(
         `feature group "${group}" references missing verification file "${verification.path}"`,
       );

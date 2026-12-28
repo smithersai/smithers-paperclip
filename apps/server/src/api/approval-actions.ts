@@ -156,6 +156,14 @@ export async function applyApprovalDecision(params: DecisionParams): Promise<Dec
     return { ok: false, code: "NOT_FOUND", message: "Approval not found" };
   }
 
+  // A repeated approval must never rewrite the decision or replay its side effects.
+  if (current.status === "approved" && params.status === "approved") {
+    if (params.note != null && params.note !== current.decision_note) {
+      return { ok: false, code: "INVALID_STATE", message: "Cannot change an approved decision" };
+    }
+    return { ok: true, approval: current };
+  }
+
   if (!isTerminalTransitionAllowed(current.status, params.status)) {
     return {
       ok: false,

@@ -40,6 +40,7 @@ export interface TestContext {
 
 export async function setupTestApp(
   configOverrides: Partial<ServerConfig> = {},
+  databasePath = ":memory:",
 ): Promise<TestContext> {
   closeDatabase();
   const generatedInstanceDir = configOverrides.instanceDir ?? SHARED_INSTANCE_DIR;
@@ -49,7 +50,7 @@ export async function setupTestApp(
   process.env.SMITHERS_DB_PATH = SHARED_SMITHERS_DB_PATH;
   process.env.SMITHERS_GATEWAY_PORT = String(reservedGatewayPort);
 
-  const db = initDatabase({ path: ":memory:" });
+  const db = initDatabase({ path: databasePath });
   await migrateDatabase(db);
 
   const config: ServerConfig = {
@@ -87,27 +88,27 @@ export async function setupTestApp(
     post: (url, opts) =>
       app.request(url, {
         method: "POST",
-        body: opts?.data ? JSON.stringify(opts.data) : undefined,
+        body: opts?.data !== undefined ? JSON.stringify(opts.data) : undefined,
         headers: {
-          ...(opts?.data ? { "Content-Type": "application/json" } : {}),
+          ...(opts?.data !== undefined ? { "Content-Type": "application/json" } : {}),
           ...(opts?.headers ?? {}),
         },
       }),
     patch: (url, opts) =>
       app.request(url, {
         method: "PATCH",
-        body: opts?.data ? JSON.stringify(opts.data) : undefined,
+        body: opts?.data !== undefined ? JSON.stringify(opts.data) : undefined,
         headers: {
-          ...(opts?.data ? { "Content-Type": "application/json" } : {}),
+          ...(opts?.data !== undefined ? { "Content-Type": "application/json" } : {}),
           ...(opts?.headers ?? {}),
         },
       }),
     put: (url, opts) =>
       app.request(url, {
         method: "PUT",
-        body: opts?.data ? JSON.stringify(opts.data) : undefined,
+        body: opts?.data !== undefined ? JSON.stringify(opts.data) : undefined,
         headers: {
-          ...(opts?.data ? { "Content-Type": "application/json" } : {}),
+          ...(opts?.data !== undefined ? { "Content-Type": "application/json" } : {}),
           ...(opts?.headers ?? {}),
         },
       }),

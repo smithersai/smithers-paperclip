@@ -208,12 +208,12 @@ describe("Issue Lifecycle", () => {
     expect(body.status).toBe("todo");
   });
 
-  it("cannot checkout issue in backlog status", async () => {
+  it("rejects checkout when the expected statuses exclude backlog", async () => {
     // Issue2 is still in backlog
     const res = await ctx.request.post(
       `/api/companies/${companyId}/issues/${issueId2}/checkout`,
       {
-        data: { agentKey: agentId },
+        data: { agentKey: agentId, expectedStatuses: ["todo"] },
       }
     );
     expect(res.status).toBe(409);
@@ -244,7 +244,7 @@ describe("Issue Lifecycle", () => {
     expect(body.error.code).toBe("VALIDATION");
   });
 
-  it("invalid status transition returns 400", async () => {
+  it("rejects an invalid status transition as unprocessable", async () => {
     // issueId1 is currently in "todo", trying to go directly to "done" is invalid
     const res = await ctx.request.patch(
       `/api/companies/${companyId}/issues/${issueId1}`,
@@ -252,9 +252,10 @@ describe("Issue Lifecycle", () => {
         data: { status: "done" },
       }
     );
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(422);
     const body = await res.json();
-    expect(body.error.code).toBe("INVALID_TRANSITION");
+    expect(body.error.code).toBe("UNPROCESSABLE");
+    expect(body.error.message).toContain("Cannot transition from 'todo' to 'done'");
   });
 
   it("cleanup: delete company", async () => {

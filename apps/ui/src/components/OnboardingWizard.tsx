@@ -91,11 +91,12 @@ export function OnboardingWizard() {
     ? onboardingOptions
     : routeOnboardingOptions ?? {};
 
-  const initialStep = effectiveOnboardingOptions.initialStep ?? 1;
   const existingCompanyId = effectiveOnboardingOptions.companyId;
+  const initialStep = existingCompanyId ? 2 : 1;
 
   const [step, setStep] = useState<Step>(initialStep);
   const [loading, setLoading] = useState(false);
+  const submitting = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [modelOpen, setModelOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState("");
@@ -147,6 +148,10 @@ export function OnboardingWizard() {
   const [createdCompanyGoalId, setCreatedCompanyGoalId] = useState<string | null>(
     null
   );
+  const [savedCompanyName, setSavedCompanyName] = useState("");
+  const [savedGoal, setSavedGoal] = useState("");
+  const [savedAgentDraft, setSavedAgentDraft] = useState("");
+  const [taskConfirmed, setTaskConfirmed] = useState(false);
   const [createdAgentId, setCreatedAgentId] = useState<string | null>(null);
   const [createdProjectId, setCreatedProjectId] = useState<string | null>(null);
   const [createdIssueRef, setCreatedIssueRef] = useState<string | null>(null);
@@ -160,19 +165,18 @@ export function OnboardingWizard() {
   // doesn't get reset after creating a company.
   useEffect(() => {
     if (!effectiveOnboardingOpen) return;
-    const cId = effectiveOnboardingOptions.companyId ?? null;
-    setStep(effectiveOnboardingOptions.initialStep ?? 1);
-    setCreatedCompanyId(cId);
+    setStep(initialStep);
+    setCreatedCompanyId(existingCompanyId ?? null);
     setCreatedCompanyPrefix(null);
     setCreatedCompanyGoalId(null);
+    setSavedCompanyName("");
+    setSavedGoal("");
+    setSavedAgentDraft("");
+    setTaskConfirmed(false);
     setCreatedProjectId(null);
     setCreatedAgentId(null);
     setCreatedIssueRef(null);
-  }, [
-    effectiveOnboardingOpen,
-    effectiveOnboardingOptions.companyId,
-    effectiveOnboardingOptions.initialStep
-  ]);
+  }, [effectiveOnboardingOpen, existingCompanyId, initialStep]);
 
   // Backfill issue prefix for an existing company once companies are loaded.
   useEffect(() => {
@@ -300,6 +304,10 @@ export function OnboardingWizard() {
     setCreatedCompanyId(null);
     setCreatedCompanyPrefix(null);
     setCreatedCompanyGoalId(null);
+    setSavedCompanyName("");
+    setSavedGoal("");
+    setSavedAgentDraft("");
+    setTaskConfirmed(false);
     setCreatedAgentId(null);
     setCreatedProjectId(null);
     setCreatedIssueRef(null);
@@ -377,102 +385,132 @@ export function OnboardingWizard() {
     }
   }
 
-  async function handleStep1Next() {
-    setLoading(true);
+  const busy = loading || adapterEnvLoading || unsetAnthropicLoading;
+  const name = companyName.trim();
+  const goalText = companyGoal.trim();
+  const agentDraft = JSON.stringify([
+    agentName.trim(), adapterType, model, command, args, url, forceUnsetAnthropicApiKey
+  ]);
+  const companyReady = !!createdCompanyId && (
+    !!existingCompanyId || (name === savedCompanyName && goalText === savedGoal)
+  );
+  const agentReady = !!createdAgentId && agentDraft === savedAgentDraft;
+  const missingSavedGoal = !!createdCompanyGoalId && !goalText;
+
+  function canVisit(target: Step) {
+    if (target < initialStep) return false;
+    if (target >= 2 && !companyReady) return false;
+    if (target >= 3 && !agentReady) return false;
+    return target !== 4 || (taskConfirmed && !!taskTitle.trim());
+  }
+
+  const canSubmit = !busy && canVisit(step) && (
+    step === 1 ? !!name && !missingSavedGoal :
+    step === 2 ? !!agentName.trim() : !!taskTitle.trim()
+  );
+
+  function visit(target: Step) {
+    if (busy || !canVisit(target)) return;
     setError(null);
-    try {
-      const company = await companiesApi.create({ name: companyName.trim() });
-      setCreatedCompanyId(company.id);
+    setStep(target);
+  }
+
+  async function handleStep1Next() {
+    let companyId = createdCompanyId;
+    if (!companyId) {
+      const company = await companiesApi.create({ name });
+      companyId = company.id;
+      setCreatedCompanyId(companyId);
       setCreatedCompanyPrefix(company.issuePrefix);
-      setSelectedCompanyId(company.id);
+      setSavedCompanyName(name);
+      setSelectedCompanyId(companyId);
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
-
-      if (companyGoal.trim()) {
-        const parsedGoal = parseOnboardingGoalInput(companyGoal);
-        const goal = await goalsApi.create(company.id, {
-          title: parsedGoal.title,
-          ...(parsedGoal.description
-            ? { description: parsedGoal.description }
-            : {}),
-          level: "company",
-          status: "active"
-        });
-        setCreatedCompanyGoalId(goal.id);
-        queryClient.invalidateQueries({
-          queryKey: queryKeys.goals.list(company.id)
-        });
-      } else {
-        setCreatedCompanyGoalId(null);
-      }
-
-      setStep(2);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create company");
-    } finally {
-      setLoading(false);
+    } else if (name !== savedCompanyName) {
+      await companiesApi.update(companyId, { name });
+      setSavedCompanyName(name);
+      queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     }
+
+    if (goalText && goalText !== savedGoal) {
+      const parsed = parseOnboardingGoalInput(goalText);
+      try {
+        if (createdCompanyGoalId) {
+          await goalsApi.update(createdCompanyGoalId, parsed);
+        } else {
+          const goal = await goalsApi.create(companyId, {
+            ...parsed, level: "company", status: "active"
+          });
+          setCreatedCompanyGoalId(goal.id);
+        }
+        setSavedGoal(goalText);
+        queryClient.invalidateQueries({ queryKey: queryKeys.goals.list(companyId) });
+      } catch (err) {
+        const detail = err instanceof Error ? ` ${err.message}` : "";
+        setError(`Company saved. Could not save the goal. Select Next to retry.${detail}`);
+        return;
+      }
+    }
+    setStep(2);
   }
 
   async function handleStep2Next() {
     if (!createdCompanyId) return;
-    setLoading(true);
-    setError(null);
-    try {
-      if (adapterType === "opencode_local") {
-        const selectedModelId = model.trim();
-        if (!selectedModelId) {
-          setError(
-            "OpenCode requires an explicit model in provider/model format."
-          );
-          return;
-        }
-        if (adapterModelsError) {
-          setError(
-            adapterModelsError instanceof Error
-              ? adapterModelsError.message
-              : "Failed to load OpenCode models."
-          );
-          return;
-        }
-        if (adapterModelsLoading || adapterModelsFetching) {
-          setError(
-            "OpenCode models are still loading. Please wait and try again."
-          );
-          return;
-        }
-        const discoveredModels = adapterModels ?? [];
-        if (!discoveredModels.some((entry) => entry.id === selectedModelId)) {
-          setError(
-            discoveredModels.length === 0
-              ? "No OpenCode models discovered. Run `opencode models` and authenticate providers."
-              : `Configured OpenCode model is unavailable: ${selectedModelId}`
-          );
-          return;
-        }
+    if (agentReady) {
+      setStep(3);
+      return;
+    }
+    if (adapterType === "opencode_local") {
+      const selectedModelId = model.trim();
+      if (!selectedModelId) {
+        setError(
+          "OpenCode requires an explicit model in provider/model format."
+        );
+        return;
       }
-
-      if (isLocalAdapter) {
-        const result = adapterEnvResult ?? (await runAdapterEnvironmentTest());
-        if (!result) return;
+      if (adapterModelsError) {
+        setError(
+          adapterModelsError instanceof Error
+            ? adapterModelsError.message
+            : "Failed to load OpenCode models."
+        );
+        return;
       }
+      if (adapterModelsLoading || adapterModelsFetching) {
+        setError(
+          "OpenCode models are still loading. Please wait and try again."
+        );
+        return;
+      }
+      const discoveredModels = adapterModels ?? [];
+      if (!discoveredModels.some((entry) => entry.id === selectedModelId)) {
+        setError(
+          discoveredModels.length === 0
+            ? "No OpenCode models discovered. Run `opencode models` and authenticate providers."
+            : `Configured OpenCode model is unavailable: ${selectedModelId}`
+        );
+        return;
+      }
+    }
 
+    if (isLocalAdapter) {
+      const result = adapterEnvResult ?? (await runAdapterEnvironmentTest());
+      if (!result) return;
+    }
+
+    const settings = { name: agentName.trim(), adapterType, adapterConfig: buildAdapterConfig() };
+    if (createdAgentId) {
+      await agentsApi.update(createdAgentId, settings, createdCompanyId);
+    } else {
       const agent = await agentsApi.create(createdCompanyId, {
-        name: agentName.trim(),
+        ...settings,
         role: "ceo",
-        adapterType,
-        adapterConfig: buildAdapterConfig(),
         runtimeConfig: buildNewAgentRuntimeConfig()
       });
       setCreatedAgentId(agent.id);
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.agents.list(createdCompanyId)
-      });
-      setStep(3);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create agent");
-    } finally {
-      setLoading(false);
     }
+    setSavedAgentDraft(agentDraft);
+    queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(createdCompanyId) });
+    setStep(3);
   }
 
   async function handleUnsetAnthropicApiKey() {
@@ -524,67 +562,73 @@ export function OnboardingWizard() {
     }
   }
 
-  async function handleStep3Next() {
-    if (!createdCompanyId || !createdAgentId) return;
-    setError(null);
-    setStep(4);
-  }
-
   async function handleLaunch() {
     if (!createdCompanyId || !createdAgentId) return;
+    let goalId = createdCompanyGoalId;
+    if (!goalId) {
+      const goals = await goalsApi.list(createdCompanyId);
+      goalId = selectDefaultCompanyGoalId(goals);
+    }
+
+    let projectId = createdProjectId;
+    if (!projectId) {
+      const project = await projectsApi.create(
+        createdCompanyId,
+        buildOnboardingProjectPayload(goalId)
+      );
+      projectId = project.id;
+      setCreatedProjectId(projectId);
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.projects.list(createdCompanyId)
+      });
+    }
+
+    let issueRef = createdIssueRef;
+    if (!issueRef) {
+      const issue = await issuesApi.create(
+        createdCompanyId,
+        buildOnboardingIssuePayload({
+          title: taskTitle,
+          description: taskDescription,
+          assigneeAgentId: createdAgentId,
+          projectId,
+          goalId
+        })
+      );
+      issueRef = issue.identifier ?? issue.id;
+      setCreatedIssueRef(issueRef);
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.issues.list(createdCompanyId)
+      });
+    }
+
+    setSelectedCompanyId(createdCompanyId);
+    reset();
+    closeOnboarding();
+    navigate(
+      createdCompanyPrefix
+        ? `/${createdCompanyPrefix}/issues/${issueRef}`
+        : `/issues/${issueRef}`
+    );
+  }
+
+  async function submitStep() {
+    if (!canSubmit || submitting.current) return;
+    submitting.current = true;
     setLoading(true);
     setError(null);
     try {
-      let goalId = createdCompanyGoalId;
-      if (!goalId) {
-        const goals = await goalsApi.list(createdCompanyId);
-        goalId = selectDefaultCompanyGoalId(goals);
-        setCreatedCompanyGoalId(goalId);
-      }
-
-      let projectId = createdProjectId;
-      if (!projectId) {
-        const project = await projectsApi.create(
-          createdCompanyId,
-          buildOnboardingProjectPayload(goalId)
-        );
-        projectId = project.id;
-        setCreatedProjectId(projectId);
-        queryClient.invalidateQueries({
-          queryKey: queryKeys.projects.list(createdCompanyId)
-        });
-      }
-
-      let issueRef = createdIssueRef;
-      if (!issueRef) {
-        const issue = await issuesApi.create(
-          createdCompanyId,
-          buildOnboardingIssuePayload({
-            title: taskTitle,
-            description: taskDescription,
-            assigneeAgentId: createdAgentId,
-            projectId,
-            goalId
-          })
-        );
-        issueRef = issue.identifier ?? issue.id;
-        setCreatedIssueRef(issueRef);
-        queryClient.invalidateQueries({
-          queryKey: queryKeys.issues.list(createdCompanyId)
-        });
-      }
-
-      setSelectedCompanyId(createdCompanyId);
-      reset();
-      closeOnboarding();
-      navigate(
-        createdCompanyPrefix
-          ? `/${createdCompanyPrefix}/issues/${issueRef}`
-          : `/issues/${issueRef}`
-      );
+      if (step === 1) await handleStep1Next();
+      else if (step === 2) await handleStep2Next();
+      else if (step === 3) {
+        setTaskConfirmed(true);
+        setStep(4);
+      } else await handleLaunch();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create task");
+      const entity = step === 1 ? "company" : step === 2 ? "agent" : "task";
+      setError(err instanceof Error ? err.message : `Failed to save ${entity}`);
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   }
@@ -592,10 +636,7 @@ export function OnboardingWizard() {
   function handleKeyDown(e: React.KeyboardEvent) {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      if (step === 1 && companyName.trim()) handleStep1Next();
-      else if (step === 2 && agentName.trim()) handleStep2Next();
-      else if (step === 3 && taskTitle.trim()) handleStep3Next();
-      else if (step === 4) handleLaunch();
+      if (!e.repeat && !e.nativeEvent.isComposing) void submitStep();
     }
   }
 
@@ -647,9 +688,11 @@ export function OnboardingWizard() {
                   <button
                     key={s}
                     type="button"
-                    onClick={() => setStep(s)}
+                    aria-current={s === step ? "step" : undefined}
+                    disabled={busy || !canVisit(s)}
+                    onClick={() => visit(s)}
                     className={cn(
-                      "flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors cursor-pointer",
+                      "flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50",
                       s === step
                         ? "border-foreground text-foreground"
                         : "border-transparent text-muted-foreground hover:text-foreground/70 hover:border-border"
@@ -663,7 +706,7 @@ export function OnboardingWizard() {
 
               {/* Step content */}
               {step === 1 && (
-                <div className="space-y-5">
+                <fieldset disabled={busy} className="min-w-0 space-y-5">
                   <div className="flex items-center gap-3 mb-1">
                     <div className="bg-muted/50 p-2">
                       <Building2 className="h-5 w-5 text-muted-foreground" />
@@ -711,12 +754,20 @@ export function OnboardingWizard() {
                       value={companyGoal}
                       onChange={(e) => setCompanyGoal(e.target.value)}
                     />
+                    {missingSavedGoal && (
+                      <p className="text-xs text-destructive">
+                        This goal is already saved. Enter a title or{" "}
+                        <button type="button" className="underline" onClick={() => setCompanyGoal(savedGoal)}>
+                          restore the saved goal
+                        </button>
+                      </p>
+                    )}
                   </div>
-                </div>
+                </fieldset>
               )}
 
               {step === 2 && (
-                <div className="space-y-5">
+                <fieldset disabled={busy} className="min-w-0 space-y-5">
                   <div className="flex items-center gap-3 mb-1">
                     <div className="bg-muted/50 p-2">
                       <Bot className="h-5 w-5 text-muted-foreground" />
@@ -1083,7 +1134,7 @@ export function OnboardingWizard() {
                       />
                     </div>
                   )}
-                </div>
+                </fieldset>
               )}
 
               {step === 3 && (
@@ -1146,7 +1197,9 @@ export function OnboardingWizard() {
                       <Building2 className="h-4 w-4 text-muted-foreground shrink-0" />
                       <div className="flex-1 min-w-0">
                         <p className="text-sm font-medium truncate">
-                          {companyName}
+                          {existingCompanyId
+                            ? companies.find((company) => company.id === existingCompanyId)?.name
+                            : companyName}
                         </p>
                         <p className="text-xs text-muted-foreground">Company</p>
                       </div>
@@ -1188,74 +1241,26 @@ export function OnboardingWizard() {
               {/* Footer navigation */}
               <div className="flex items-center justify-between mt-8">
                 <div>
-                  {step > 1 && step > (onboardingOptions.initialStep ?? 1) && (
+                  {step > initialStep && (
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={() => setStep((step - 1) as Step)}
-                      disabled={loading}
+                      onClick={() => visit((step - 1) as Step)}
+                      disabled={busy}
                     >
                       <ArrowLeft className="h-3.5 w-3.5 mr-1" />
                       Back
                     </Button>
                   )}
                 </div>
-                <div className="flex items-center gap-2">
-                  {step === 1 && (
-                    <Button
-                      size="sm"
-                      disabled={!companyName.trim() || loading}
-                      onClick={handleStep1Next}
-                    >
-                      {loading ? (
-                        <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
-                      ) : (
-                        <ArrowRight className="h-3.5 w-3.5 mr-1" />
-                      )}
-                      {loading ? "Creating..." : "Next"}
-                    </Button>
+                <Button size="sm" disabled={!canSubmit} onClick={submitStep}>
+                  {loading ? (
+                    <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                  ) : (
+                    <ArrowRight className="h-3.5 w-3.5 mr-1" />
                   )}
-                  {step === 2 && (
-                    <Button
-                      size="sm"
-                      disabled={
-                        !agentName.trim() || loading || adapterEnvLoading
-                      }
-                      onClick={handleStep2Next}
-                    >
-                      {loading ? (
-                        <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
-                      ) : (
-                        <ArrowRight className="h-3.5 w-3.5 mr-1" />
-                      )}
-                      {loading ? "Creating..." : "Next"}
-                    </Button>
-                  )}
-                  {step === 3 && (
-                    <Button
-                      size="sm"
-                      disabled={!taskTitle.trim() || loading}
-                      onClick={handleStep3Next}
-                    >
-                      {loading ? (
-                        <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
-                      ) : (
-                        <ArrowRight className="h-3.5 w-3.5 mr-1" />
-                      )}
-                      {loading ? "Creating..." : "Next"}
-                    </Button>
-                  )}
-                  {step === 4 && (
-                    <Button size="sm" disabled={loading} onClick={handleLaunch}>
-                      {loading ? (
-                        <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
-                      ) : (
-                        <ArrowRight className="h-3.5 w-3.5 mr-1" />
-                      )}
-                      {loading ? "Creating..." : "Create & Open Issue"}
-                    </Button>
-                  )}
-                </div>
+                  {loading ? "Saving..." : step === 4 ? "Create & Open Issue" : "Next"}
+                </Button>
               </div>
             </div>
           </div>

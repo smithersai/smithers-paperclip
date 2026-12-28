@@ -59,8 +59,7 @@ program
   .description("Run diagnostic checks on your Paperclip setup")
   .option("-c, --config <path>", "Path to config file")
   .option("-d, --data-dir <path>", DATA_DIR_OPTION_HELP)
-  .option("--repair", "Attempt to repair issues automatically")
-  .alias("--fix")
+  .option("--fix, --repair", "Attempt to repair issues automatically")
   .option("-y, --yes", "Skip repair confirmation prompts")
   .action(async (opts) => {
     await doctor(opts);

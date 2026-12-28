@@ -6,11 +6,11 @@ import { resolveRuntimeLikePath } from "./path-resolver.js";
 export function storageCheck(config: PaperclipConfig, configPath?: string): CheckResult {
   if (config.storage.provider === "local_disk") {
     const baseDir = resolveRuntimeLikePath(config.storage.localDisk.baseDir, configPath);
-    if (!fs.existsSync(baseDir)) {
-      fs.mkdirSync(baseDir, { recursive: true });
-    }
-
     try {
+      if (!fs.existsSync(baseDir)) {
+        fs.mkdirSync(baseDir, { recursive: true });
+      }
+
       fs.accessSync(baseDir, fs.constants.W_OK);
       return {
         name: "Storage",

@@ -96,6 +96,22 @@ describe("cli telemetry", () => {
     expect(fs.existsSync(path.join(root, "home", "instances", "telemetry-test", "telemetry", "state.json"))).toBe(false);
   });
 
+  it("keeps telemetry off when the config file is invalid", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-cli-telemetry-"));
+    const configPath = makeConfigPath(root, false);
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    config.database.mode = "not-a-database-mode";
+    fs.writeFileSync(configPath, JSON.stringify(config));
+    process.env.PAPERCLIP_HOME = path.join(root, "home");
+    process.env.PAPERCLIP_INSTANCE_ID = "telemetry-test";
+
+    const { readConfig } = await import("../config/store.js");
+    const { initTelemetryFromConfigFile } = await import("../telemetry.js");
+
+    expect(() => readConfig(configPath)).toThrow();
+    expect(initTelemetryFromConfigFile(configPath)).toBeNull();
+  });
+
   it("creates telemetry state only after the first event is tracked", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-cli-telemetry-"));
     process.env.PAPERCLIP_HOME = path.join(root, "home");

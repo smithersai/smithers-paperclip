@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import * as p from "@clack/prompts";
+import { describe, expect, it, vi } from "vitest";
 import type { PaperclipConfig } from "../config/schema.js";
 import { addAllowedHostname } from "../commands/allowed-hostname.js";
 
@@ -67,6 +68,24 @@ function writeBaseConfig(configPath: string) {
 }
 
 describe("allowed-hostname command", () => {
+  it("sets a failing exit code when the config file is missing", async () => {
+    const configPath = createTempConfigPath();
+    const previousExitCode = process.exitCode;
+    const logError = vi.spyOn(p.log, "error").mockImplementation(() => undefined);
+    process.exitCode = undefined;
+
+    try {
+      await addAllowedHostname("foo", { config: configPath });
+
+      expect(process.exitCode).toBe(1);
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining("paperclipai onboard"));
+      expect(fs.existsSync(configPath)).toBe(false);
+    } finally {
+      process.exitCode = previousExitCode;
+      logError.mockRestore();
+    }
+  });
+
   it("adds and normalizes hostnames", async () => {
     const configPath = createTempConfigPath();
     writeBaseConfig(configPath);

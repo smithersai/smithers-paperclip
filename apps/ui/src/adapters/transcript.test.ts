@@ -70,4 +70,44 @@ describe("buildTranscript", () => {
     expect(first).toEqual([]);
     expect(second).toEqual([{ kind: "stdout", ts, text: "literal:finish" }]);
   });
+
+  it("keeps the parser instance when createStdoutParser returns a class", () => {
+    class PrefixParser {
+      private prefix = "parsed:";
+      resetCount = 0;
+      parseLine(line: string, entryTs: string) {
+        return [{ kind: "stdout" as const, ts: entryTs, text: `${this.prefix}${line}` }];
+      }
+      reset() {
+        this.resetCount += 1;
+      }
+    }
+    const parser = new PrefixParser();
+
+    const entries = buildTranscript([{ ts, stream: "stdout", chunk: "hello\n" }], {
+      parseStdoutLine: () => [],
+      createStdoutParser: () => parser,
+    });
+
+    expect(entries).toEqual([{ kind: "stdout", ts, text: "parsed:hello" }]);
+    expect(parser.resetCount).toBe(1);
+  });
+
+  it("redacts usernames in structured entry fields when enabled", () => {
+    const entries = buildTranscript(
+      [{ ts, stream: "stdout", chunk: "line\n" }],
+      () => [
+        { kind: "tool_call", ts, name: "read", input: { paths: ["/Users/dotta/a"], limit: 5 } },
+        { kind: "tool_result", ts, content: "/Users/dotta/x", isError: false },
+        { kind: "result", ts, text: "done", errors: ["missing /home/dotta/y"] },
+      ],
+      { censorUsernameInLogs: true },
+    );
+
+    expect(entries).toEqual([
+      { kind: "tool_call", ts, name: "read", input: { paths: ["~/a"], limit: 5 } },
+      { kind: "tool_result", ts, content: "~/x", isError: false },
+      { kind: "result", ts, text: "done", errors: ["missing ~/y"] },
+    ]);
+  });
 });

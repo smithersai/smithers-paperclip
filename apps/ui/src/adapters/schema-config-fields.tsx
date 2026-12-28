@@ -73,13 +73,22 @@ function ComboboxField({
   placeholder?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [filter, setFilter] = useState("");
+  // null means "not editing"; an empty draft is a real edit that clears the value.
+  const [draft, setDraft] = useState<string | null>(null);
+  // Mirrors `draft` so a blur triggered while selecting never commits a stale edit.
+  const draftRef = useRef<string | null>(null);
+  const filter = draft ?? "";
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Sync filter with external value when it changes (e.g. provider switch resets model)
+  const updateDraft = useCallback((next: string | null) => {
+    draftRef.current = next;
+    setDraft(next);
+  }, []);
+
+  // Drop the draft when the external value changes (e.g. provider switch resets model)
   useEffect(() => {
-    setFilter("");
-  }, [value]);
+    updateDraft(null);
+  }, [value, updateDraft]);
 
   const filtered = options.filter((opt) => {
     if (!filter) return true;
@@ -91,8 +100,7 @@ function ComboboxField({
     );
   });
 
-  const selectedOpt = options.find((o) => o.value === value);
-  const displayValue = filter || selectedOpt?.value || value || "";
+  const displayValue = draft ?? value;
 
   // Group filtered options by `group` field if present
   const grouped = new Map<string, typeof filtered>();
@@ -106,24 +114,27 @@ function ComboboxField({
     (val: string) => {
       onChange(val);
       setOpen(false);
-      setFilter("");
+      updateDraft(null);
       inputRef.current?.blur();
     },
-    [onChange],
+    [onChange, updateDraft],
   );
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      // If exactly one match, select it. Otherwise commit the typed value.
-      if (filtered.length === 1) {
+      // A cleared input commits an empty value. If exactly one match, select it.
+      // Otherwise commit the typed value.
+      if (draft === "") {
+        select("");
+      } else if (filtered.length === 1) {
         select(filtered[0].value);
       } else if (filter) {
         select(filter);
       }
     } else if (e.key === "Escape") {
       setOpen(false);
-      setFilter("");
+      updateDraft(null);
     } else if (e.key === "ArrowDown" && !open) {
       e.preventDefault();
       setOpen(true);
@@ -140,13 +151,16 @@ function ComboboxField({
           value={displayValue}
           placeholder={placeholder ?? "Type or select..."}
           onChange={(e) => {
-            setFilter(e.target.value);
+            updateDraft(e.target.value);
             if (!open) setOpen(true);
           }}
           onFocus={() => {
             if (!open) setOpen(true);
           }}
           onBlur={() => {
+            const pending = draftRef.current;
+            updateDraft(null);
+            if (pending !== null && pending !== value) onChange(pending);
             // Delay close to allow click on option to register
             setTimeout(() => setOpen(false), 150);
           }}
@@ -271,6 +285,7 @@ function useConfigSchema(adapterType: string): AdapterConfigSchema | null {
 function getDefaultValue(field: ConfigFieldSchema): unknown {
   if (field.default !== undefined) return field.default;
   switch (field.type) {
+    case "boolean":
     case "toggle":
       return false;
     case "number":
@@ -303,6 +318,8 @@ export function SchemaConfigFields({
     if (!schema || !isCreate || defaultsApplied) return;
     const defaults: Record<string, unknown> = {};
     for (const field of schema.fields) {
+      // Keep values that are already set; only fill in missing ones.
+      if (values?.adapterSchemaValues?.[field.key] != null) continue;
       const def = getDefaultValue(field);
       if (def !== undefined && def !== "") {
         defaults[field.key] = def;
@@ -384,6 +401,7 @@ export function SchemaConfigFields({
             );
           }
 
+          case "boolean":
           case "toggle":
             return (
               <ToggleField

@@ -7,11 +7,11 @@ export function logCheck(config: PaperclipConfig, configPath?: string): CheckRes
   const logDir = resolveRuntimeLikePath(config.logging.logDir, configPath);
   const reportedDir = logDir;
 
-  if (!fs.existsSync(logDir)) {
-    fs.mkdirSync(reportedDir, { recursive: true });
-  }
-
   try {
+    if (!fs.existsSync(logDir)) {
+      fs.mkdirSync(reportedDir, { recursive: true });
+    }
+
     fs.accessSync(reportedDir, fs.constants.W_OK);
     return {
       name: "Log directory",

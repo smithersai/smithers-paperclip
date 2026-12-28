@@ -99,7 +99,19 @@ export function redactHomePathUserSegmentsInValue<T>(
   value: T,
   opts?: { enabled?: boolean },
 ): T {
+  if (opts && !opts.enabled) return value;
   if (typeof value === "string") return redactHomePathUserSegments(value, opts) as T;
+  if (Array.isArray(value)) {
+    return value.map((item) => redactHomePathUserSegmentsInValue(item, opts)) as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype === Object.prototype || prototype === null) {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [key, redactHomePathUserSegmentsInValue(item, opts)]),
+      ) as T;
+    }
+  }
   return value;
 }
 
@@ -107,8 +119,7 @@ export function redactTranscriptEntryPaths(
   entry: TranscriptEntry,
   opts?: { enabled?: boolean },
 ): TranscriptEntry {
-  if (typeof entry.text !== "string") return entry;
-  return { ...entry, text: redactHomePathUserSegments(entry.text, opts) };
+  return { ...redactHomePathUserSegmentsInValue(entry, opts) };
 }
 
 // ---------------------------------------------------------------------------

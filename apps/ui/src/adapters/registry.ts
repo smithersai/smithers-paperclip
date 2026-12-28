@@ -26,6 +26,9 @@ const builtinAdaptersByType = new Map<string, UIAdapterModule>();
 // Tracks which builtin types currently have an active external override.
 const activeExternalOverrides = new Set<string>();
 
+// Non-builtin types seen in the last server sync, so removals can be unregistered.
+const syncedExternalTypes = new Set<string>();
+
 // Generation counter to discard stale dynamic parser loads. When an override
 // is deactivated while a load is in-flight, the generation is bumped and the
 // stale result is discarded in its .then() handler.
@@ -205,7 +208,8 @@ export function syncExternalAdapters(
     } else if ((!hasExternal || !externalEnabled) && wasOverridden) {
       // Deactivate: external disabled or removed → restore builtin.
       activeExternalOverrides.delete(builtinType);
-      overrideGeneration.delete(builtinType);
+      // Bump rather than reset so a later activation can't reuse this generation.
+      overrideGeneration.set(builtinType, (overrideGeneration.get(builtinType) ?? 0) + 1);
       invalidateDynamicParser(builtinType);
       registerUIAdapter(originalBuiltin);
     }
@@ -215,6 +219,7 @@ export function syncExternalAdapters(
 
   for (const { type, label } of serverAdapters) {
     if (builtinTypes.has(type)) continue; // handled above
+    syncedExternalTypes.add(type);
 
     const existing = adaptersByType.get(type);
 
@@ -228,14 +233,15 @@ export function syncExternalAdapters(
     // regress to the generic process parser while the dynamic one loads.
     const fallbackParser = existing?.parseStdoutLine ?? processUIAdapter.parseStdoutLine;
 
-    registerUIAdapter({
+    const bridge: UIAdapterModule = {
       type,
       label,
       parseStdoutLine: (line: string, ts: string) => {
         if (!loadStarted) {
           loadStarted = true;
           loadDynamicParser(type).then((parserModule) => {
-            if (parserModule) {
+            // Discard if this bridge was removed or replaced while loading.
+            if (parserModule && adaptersByType.get(type) === bridge) {
               registerUIAdapter({
                 type,
                 label,
@@ -251,7 +257,16 @@ export function syncExternalAdapters(
       },
       ConfigFields: existing?.ConfigFields ?? SchemaConfigFields,
       buildAdapterConfig: existing?.buildAdapterConfig ?? buildSchemaAdapterConfig,
-    });
+    };
+    registerUIAdapter(bridge);
+  }
+
+  for (const type of [...syncedExternalTypes]) {
+    if (allExternalTypes.has(type)) continue;
+    syncedExternalTypes.delete(type);
+    invalidateDynamicParser(type);
+    unregisterUIAdapter(type);
+    notifyAdapterChange();
   }
 }
 

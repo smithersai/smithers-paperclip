@@ -19,7 +19,7 @@ function nonEmpty(value: unknown): string | null {
 
 function isLoopbackHost(hostname: string): boolean {
   const value = hostname.trim().toLowerCase();
-  return value === "localhost" || value === "127.0.0.1" || value === "::1";
+  return value === "localhost" || value === "127.0.0.1" || value === "::1" || value === "[::1]";
 }
 
 function toStringRecord(value: unknown): Record<string, string> {
@@ -94,6 +94,7 @@ async function probeGateway(input: {
   url: string;
   headers: Record<string, string>;
   authToken: string | null;
+  password: string | null;
   role: string;
   scopes: string[];
   timeoutMs: number;
@@ -155,10 +156,11 @@ async function probeGateway(input: {
               },
               role: input.role,
               scopes: input.scopes,
-              ...(input.authToken
+              ...(input.authToken || input.password
                 ? {
                     auth: {
-                      token: input.authToken,
+                      ...(input.authToken ? { token: input.authToken } : {}),
+                      ...(input.password ? { password: input.password } : {}),
                     },
                   }
                 : {}),
@@ -273,6 +275,7 @@ export async function testEnvironment(
         url: url.toString(),
         headers,
         authToken,
+        password,
         role,
         scopes: scopes.length > 0 ? scopes : ["operator.admin"],
         timeoutMs: 3_000,

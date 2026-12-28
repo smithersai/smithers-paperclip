@@ -28,7 +28,8 @@ export function initTelemetryFromConfigFile(configPath?: string): TelemetryClien
   try {
     return initTelemetry(readConfig(configPath)?.telemetry);
   } catch {
-    return initTelemetry();
+    // The opt-out preference is unknown when the config cannot be read, so stay off.
+    return null;
   }
 }
 

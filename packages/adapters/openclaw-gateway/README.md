@@ -69,4 +69,6 @@ Structured gateway event logs use:
 - `[openclaw-gateway] ...` for lifecycle/system logs
 - `[openclaw-gateway:event] run=<id> stream=<stream> data=<json>` for `event agent` frames
 
+Event `data` longer than 8,000 characters is logged as a smaller, still valid JSON object with `truncated: true`, `originalChars`, and shortened text fields.
+
 UI/CLI parsers consume these lines to render transcript updates.

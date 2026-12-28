@@ -157,7 +157,7 @@ export function resolveSessionKey(input: {
 
 function isLoopbackHost(hostname: string): boolean {
   const value = hostname.trim().toLowerCase();
-  return value === "localhost" || value === "127.0.0.1" || value === "::1";
+  return value === "localhost" || value === "127.0.0.1" || value === "::1" || value === "[::1]";
 }
 
 function toStringRecord(value: unknown): Record<string, string> {
@@ -298,6 +298,47 @@ function stringifyForLog(value: unknown, maxChars: number): string {
   return `${text.slice(0, maxChars)}... [truncated ${text.length - maxChars} chars]`;
 }
 
+// Fields the transcript parser reads, in the order they should claim the log budget.
+const EVENT_LOG_TEXT_KEYS = ["phase", "delta", "error", "message", "text"];
+
+function truncateToJsonLength(value: string, maxJsonChars: number): string {
+  if (value.length <= maxJsonChars && JSON.stringify(value).length <= maxJsonChars) return value;
+  const marker = `... [truncated from ${value.length} chars]`;
+  let best = "";
+  let low = 0;
+  let high = Math.min(value.length, maxJsonChars);
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = `${value.slice(0, middle)}${marker}`;
+    if (JSON.stringify(candidate).length <= maxJsonChars) {
+      best = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return best;
+}
+
+function stringifyEventDataForLog(data: Record<string, unknown>, maxChars: number): string {
+  const full = JSON.stringify(data);
+  if (full.length <= maxChars) return full;
+
+  // Slicing the JSON itself would make the line unparseable, so shorten the values instead.
+  const out: Record<string, unknown> = { truncated: true, originalChars: full.length };
+  const candidates: [string, unknown][] = [
+    ...EVENT_LOG_TEXT_KEYS.map((key): [string, unknown] => [key, data[key]]),
+    ["preview", full],
+  ];
+  for (const [key, value] of candidates) {
+    if (typeof value !== "string") continue;
+    const remaining = maxChars - JSON.stringify(out).length - key.length - 4;
+    const fitted = truncateToJsonLength(value, remaining);
+    if (fitted) out[key] = fitted;
+  }
+  return JSON.stringify(out);
+}
+
 function buildWakePayload(ctx: AdapterExecutionContext): WakePayload {
   const { runId, agent, context } = ctx;
   return {
@@ -362,8 +403,8 @@ function buildWakeText(
   payload: WakePayload,
   paperclipEnv: Record<string, string>,
   structuredWakePrompt: string,
+  claimedApiKeyPath: string,
 ): string {
-  const claimedApiKeyPath = "~/.openclaw/workspace/paperclip-claimed-api-key.json";
   const orderedKeys = [
     "PAPERCLIP_RUN_ID",
     "PAPERCLIP_AGENT_ID",
@@ -1025,6 +1066,19 @@ function extractRuntimeServicesFromMeta(meta: Record<string, unknown> | null): A
   return reports;
 }
 
+// Each documented field falls back to result metadata when agentMeta does not report it.
+function collectRuntimeServices(
+  agentMeta: Record<string, unknown> | null,
+  resultMeta: Record<string, unknown>,
+): AdapterRuntimeServiceReport[] {
+  return ["runtimeServices", "previewUrl", "previewUrls"].flatMap((field) => {
+    const extractField = (meta: Record<string, unknown> | null) =>
+      extractRuntimeServicesFromMeta(meta && { [field]: meta[field], previewId: meta.previewId });
+    const agentReports = extractField(agentMeta);
+    return agentReports.length > 0 ? agentReports : extractField(resultMeta);
+  });
+}
+
 function extractResultText(value: unknown): string | null {
   const record = asRecord(value);
   if (!record) return null;
@@ -1109,6 +1163,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     structuredWakeJson
       ? joinWakePayloadSections(structuredWakePrompt, structuredWakeJson)
       : structuredWakePrompt,
+    resolveClaimedApiKeyPath(ctx.config.claimedApiKeyPath),
   );
 
   const sessionKeyStrategy = normalizeSessionKeyStrategy(ctx.config.sessionKeyStrategy);
@@ -1206,11 +1261,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const data = asRecord(payload.data) ?? {};
       await ctx.onLog(
         "stdout",
-        `[openclaw-gateway:event] run=${runId} stream=${stream} data=${stringifyForLog(data, 8_000)}\n`,
+        `[openclaw-gateway:event] run=${runId} stream=${stream} data=${stringifyEventDataForLog(data, 8_000)}\n`,
       );
 
       if (stream === "assistant") {
-        const delta = nonEmpty(data.delta);
+        const delta = typeof data.delta === "string" ? data.delta : "";
         const text = nonEmpty(data.text);
         if (delta) {
           assistantChunks.push(delta);
@@ -1382,16 +1437,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       const summaryFromEvents = assistantChunks.join("").trim();
-      const summaryFromPayload =
-        extractResultText(asRecord(acceptedPayload?.result)) ??
-        extractResultText(acceptedPayload) ??
-        extractResultText(asRecord(latestResultPayload)) ??
-        null;
-      const summary = summaryFromEvents || summaryFromPayload || null;
-
       const acceptedResult = asRecord(acceptedPayload?.result);
       const latestPayload = asRecord(latestResultPayload);
       const latestResult = asRecord(latestPayload?.result);
+      const summaryFromPayload =
+        extractResultText(latestResult) ??
+        extractResultText(latestPayload) ??
+        extractResultText(acceptedResult) ??
+        extractResultText(acceptedPayload) ??
+        null;
+      const summary = summaryFromEvents || summaryFromPayload || null;
+
       const acceptedMeta = asRecord(acceptedResult?.meta) ?? asRecord(acceptedPayload?.meta);
       const latestMeta = asRecord(latestResult?.meta) ?? asRecord(latestPayload?.meta);
       const mergedMeta = {
@@ -1403,7 +1459,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         asRecord(acceptedMeta?.agentMeta) ??
         asRecord(latestMeta?.agentMeta);
       const usage = parseUsage(agentMeta?.usage ?? mergedMeta.usage);
-      const runtimeServices = extractRuntimeServicesFromMeta(agentMeta ?? mergedMeta);
+      const runtimeServices = collectRuntimeServices(agentMeta, mergedMeta);
       const provider = nonEmpty(agentMeta?.provider) ?? nonEmpty(mergedMeta.provider) ?? "openclaw";
       const model = nonEmpty(agentMeta?.model) ?? nonEmpty(mergedMeta.model) ?? null;
       const costUsd = asNumber(agentMeta?.costUsd ?? mergedMeta.costUsd, 0);

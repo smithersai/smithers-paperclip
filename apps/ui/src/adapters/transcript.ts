@@ -10,7 +10,10 @@ function resolveStdoutParser(source: StdoutLineParser | TranscriptParserSource) 
   }
   if (source.createStdoutParser) {
     const parser = source.createStdoutParser();
-    return { parseLine: parser.parseLine, reset: parser.reset };
+    return {
+      parseLine: (line: string, ts: string) => parser.parseLine(line, ts),
+      reset: () => parser.reset?.(),
+    };
   }
   return { parseLine: source.parseStdoutLine, reset: null as (() => void) | null };
 }

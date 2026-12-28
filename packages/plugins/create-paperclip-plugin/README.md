@@ -58,3 +58,11 @@ pnpm dev       # watch worker + manifest + ui bundles
 pnpm dev:ui    # local UI preview server with hot-reload events
 pnpm test
 ```
+
+## Retrying a failed scaffold
+
+If the installed CLI cannot find the SDK, it exits with status 1 and leaves the destination absent. Check `--sdk-path` and retry. If packing the SDK fails, you can rerun the same command after fixing the build.
+
+The [scaffold tests](test/scaffold.node-test.mjs) run the compiled CLI, including its npm symlink. They simulate a failed pack and verify that retrying in the same directory succeeds. Run `pnpm test` from this package after installing workspace dependencies.
+
+Update this guide when a linked test changes. [Smithers dependency checks](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md)

@@ -1,0 +1,5 @@
+{
+  "packages/plugins/create-paperclip-plugin/README.md": [
+    "packages/plugins/create-paperclip-plugin/test/scaffold.node-test.mjs"
+  ]
+}

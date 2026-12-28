@@ -86,6 +86,7 @@ export function FeatureEnum({
                   existingFeatures={deps.previous.featureGroups}
                   lastCommitHash={deps.previous.lastCommitHash ?? lastCommitHash}
                   iteration={index + 1}
+                  additionalContext={additionalContext}
                 />
               )}
             </Task>
@@ -114,6 +115,7 @@ export function FeatureEnum({
               existingFeatures={existingFeatures ?? {}}
               lastCommitHash={lastCommitHash}
               iteration={index + 1}
+              additionalContext={additionalContext}
             />
           </Task>
         );

@@ -15,6 +15,7 @@ export type Ticket = {
   status: string | null;
   type: string | null;
   dependencies: string[];
+  unresolvedDependencies: string[];
 };
 
 type ParsedMetadata = {
@@ -49,7 +50,7 @@ function parseDependsOnLines(lines: string[], startIndex: number): { values: str
   return { values, nextIndex: index - 1 };
 }
 
-function normalizeDependencyTokens(rawDependency: string): string[] {
+function normalizeDependencyToken(rawDependency: string): string[] {
   const cleaned = rawDependency.replace(/`/g, "").trim();
   if (!cleaned || /^none$/i.test(cleaned)) return [];
   if (/^all implementation tickets$/i.test(cleaned)) return [allImplementationDependencyToken];
@@ -61,6 +62,10 @@ function normalizeDependencyTokens(rawDependency: string): string[] {
   if (ticketNumberMatch) return [`${dependencyPrefixToken}${ticketNumberMatch[1]}`];
 
   return [];
+}
+
+function normalizeDependencyTokens(rawDependencies: string): string[] {
+  return rawDependencies.split(/[,;]|\s+and\s+/i).flatMap((value) => normalizeDependencyToken(value));
 }
 
 function parseTicketMetadata(content: string): ParsedMetadata {
@@ -135,10 +140,14 @@ function sortByIndexOrder(tickets: TicketWithTokens[], order: string[]): TicketW
   });
 }
 
-function resolveDependencies(ticket: TicketWithTokens, allTickets: TicketWithTokens[]): string[] {
+function resolveDependencies(
+  ticket: TicketWithTokens,
+  allTickets: TicketWithTokens[],
+): Pick<Ticket, "dependencies" | "unresolvedDependencies"> {
   const byId = new Map<string, TicketWithTokens>(allTickets.map((value) => [value.id, value]));
   const byPrefix = new Map<string, string>(allTickets.map((value) => [value.id.slice(0, 3), value.id]));
   const resolved: string[] = [];
+  const unresolved = new Set<string>();
 
   const addDependency = (dependency: string) => {
     if (!dependency || dependency === ticket.id) return;
@@ -157,13 +166,15 @@ function resolveDependencies(ticket: TicketWithTokens, allTickets: TicketWithTok
       const prefix = dependencyToken.slice(dependencyPrefixToken.length);
       const dependency = byPrefix.get(prefix);
       if (dependency) addDependency(dependency);
+      else unresolved.add(prefix);
       continue;
     }
 
     if (byId.has(dependencyToken)) addDependency(dependencyToken);
+    else unresolved.add(dependencyToken);
   }
 
-  return resolved;
+  return { dependencies: resolved, unresolvedDependencies: [...unresolved] };
 }
 
 export function discoverTickets(ticketsDir = resolve(process.cwd(), ".smithers/tickets")): Ticket[] {
@@ -187,6 +198,7 @@ export function discoverTickets(ticketsDir = resolve(process.cwd(), ".smithers/t
       status: metadata.status,
       type: metadata.type,
       dependencies: [],
+      unresolvedDependencies: [],
       dependencyTokens: metadata.dependencyTokens,
     });
   }
@@ -201,6 +213,6 @@ export function discoverTickets(ticketsDir = resolve(process.cwd(), ".smithers/t
     content: ticket.content,
     status: ticket.status,
     type: ticket.type,
-    dependencies: resolveDependencies(ticket, orderedTickets),
+    ...resolveDependencies(ticket, orderedTickets),
   }));
 }

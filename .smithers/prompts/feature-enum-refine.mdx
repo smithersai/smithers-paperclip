@@ -8,10 +8,11 @@ Iteration: {props.iteration}
 
 {props.lastCommitHash ? `A previous inventory exists. Inspect repo deltas with:\ngit log --oneline ${props.lastCommitHash}..HEAD\n` : ""}
 
+{props.additionalContext ? `ADDITIONAL CONTEXT:\n${props.additionalContext}\n` : ""}
+
 CURRENT FEATURE GROUPS:
-```json
-{JSON.stringify(props.existingFeatures ?? {}, null, 2)}
-```
+
+{"```json\n" + JSON.stringify(props.existingFeatures ?? {}, null, 2) + "\n```"}
 
 Checklist:
 

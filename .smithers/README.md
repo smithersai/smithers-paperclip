@@ -11,6 +11,16 @@ bun test ./.smithers/lib/gather-diff.test.ts
 The three tests use temporary repositories. They do not start an agent or
 require a model account.
 
+The component, prompt and ticket tests need the workspace dependencies
+installed. Run them from `.smithers` so Bun loads the MDX preload.
+
+```sh
+bun test ./lib/tickets.test.ts ./components/components.test.ts
+```
+
+`discoverTickets` reports ticket filenames and numbers that match no ticket
+in `unresolvedDependencies`. Check it before treating a ticket as ready.
+
 ## Which changes reach Design Review?
 
 [Design Review](workflows/design-review.tsx) uses the same

@@ -9,11 +9,11 @@ import ValidatePrompt from "~/prompts/validate.mdx";
 export const implementOutputSchema = z.object({
   summary: z.string(),
   filesChanged: z.array(z.string()).default([]),
-  allTestsPassing: z.boolean().default(true),
+  allTestsPassing: z.boolean(),
 });
 export const validateOutputSchema = z.object({
   summary: z.string(),
-  allPassed: z.boolean().default(true),
+  allPassed: z.boolean(),
   failingSummary: z.string().nullable().default(null),
 });
 

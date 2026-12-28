@@ -66,7 +66,12 @@ export function WriteAPrd({
         output={prdOutputSchema}
         agent={agent}
       >
-        <WriteAPrdPrompt context={context} additionalInstructions={additionalInstructions} />
+        <WriteAPrdPrompt
+          context={context}
+          additionalInstructions={additionalInstructions}
+          exploreCodebase={exploreCodebase}
+          interviewFirst={interviewFirst}
+        />
       </Task>
     </Sequence>
   );

@@ -1,11 +1,12 @@
-# @paperclipai/ui
+# Inactive Paperclip UI copy
 
-Published static assets for the Paperclip board UI.
+The active `@paperclipai/ui` workspace is [apps/ui](../). Run
+`pnpm --filter @paperclipai/ui dev` from the repository root to start it.
 
-## What gets published
+This nested copy is private and excluded from the pnpm workspace. Its manifest
+retains workspace dependencies. A local pack is only a lifecycle check and
+does not produce an installable release.
 
-The npm package contains the production build under `dist/`. It does not ship the UI source tree or workspace-only dependencies.
-
-## Typical use
-
-Install the package, then serve or copy the built files from `node_modules/@paperclipai/ui/dist`.
+Run `node apps/ui/ui/pack-smoke.mjs` from the repository root to verify that
+an offline pack dry run preserves both manifests and excludes backups and
+source files. The check uses a temporary directory.

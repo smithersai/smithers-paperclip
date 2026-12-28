@@ -1,6 +1,8 @@
 {
   "name": "@paperclipai/ui",
   "version": "0.3.1",
+  "private": true,
+  "files": ["dist"],
   "description": "Prebuilt Paperclip board UI assets.",
   "license": "MIT",
   "homepage": "https://github.com/paperclipai/paperclip",
@@ -18,12 +20,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -b",
-    "clean": "rm -rf dist tsconfig.tsbuildinfo",
-    "prepack": "rm -f package.dev.json && cp package.json package.dev.json && node ../scripts/generate-ui-package-json.mjs",
-    "postpack": "if [ -f package.dev.json ]; then mv package.dev.json package.json; fi"
-  },
-  "publishConfig": {
-    "access": "public"
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
   },
   "dependencies": {
     "@assistant-ui/react": "0.12.23",

@@ -2,11 +2,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import type { AdapterExecutionContext, AdapterInvocationMeta } from "../adapter-utils/src/types.js";
+import type { AdapterExecutionContext, AdapterExecutionResult, AdapterInvocationMeta, AdapterSessionCodec } from "../adapter-utils/src/types.js";
 import type { runChildProcess } from "../adapter-utils/src/server-utils.js";
 
 export function sessionRetryContract(
-  load: () => Promise<{ execute: (ctx: AdapterExecutionContext) => Promise<unknown> }>,
+  load: () => Promise<{
+    execute: (ctx: AdapterExecutionContext) => Promise<AdapterExecutionResult>;
+    sessionCodec?: AdapterSessionCodec;
+  }>,
   run: typeof runChildProcess,
   replacement?: { id: string; event: Record<string, unknown> },
 ) {
@@ -21,7 +24,7 @@ export function sessionRetryContract(
     vi.stubEnv("USERPROFILE", home);
     try {
       vi.resetModules();
-      const { execute } = await load();
+      const { execute, sessionCodec } = await load();
       const attempts: AdapterInvocationMeta[] = [];
       const base = { timedOut: false, pid: null, startedAt: null, signal: null };
       const child = vi.mocked(run).mockReset();
@@ -37,7 +40,7 @@ export function sessionRetryContract(
         stdout: JSON.stringify(newSession?.event ?? { type: "result", result: retryExitCode ? "retry failed" : "done" }),
       });
 
-      const result = await execute({
+      const context: AdapterExecutionContext = {
         runId: "fixture",
         agent: { id: "a", companyId: "c", name: "test", adapterType: "local", adapterConfig: {} },
         runtime: { sessionId: "stale", sessionParams: null, sessionDisplayId: null, taskKey: null },
@@ -51,7 +54,8 @@ export function sessionRetryContract(
         context: wake ? { paperclipWake: { issue: { id: "i1", title: "Retry fixture" } } } : {},
         onLog: async () => {},
         onMeta: async (meta) => { attempts.push(meta); },
-      });
+      };
+      const result = await execute(context);
 
       expect(child).toHaveBeenCalledTimes(2);
       expect(attempts).toHaveLength(2);
@@ -86,6 +90,23 @@ export function sessionRetryContract(
         sessionParams: sessionId ? { sessionId, cwd: home } : null,
         clearSession: !sessionId,
       });
+
+      if (sessionId) {
+        // Resume using the stored parameters alone, without the legacy ID fallback.
+        if (!sessionCodec) throw new Error("Expected a codec for the replacement session");
+        const stored = sessionCodec.serialize(result.sessionParams ?? null);
+        const sessionParams = sessionCodec.deserialize(JSON.parse(JSON.stringify(stored)));
+        expect(sessionParams?.sessionId).toBe(sessionId);
+        child.mockResolvedValueOnce({ ...base, exitCode: 0, stdout: "", stderr: "" });
+        const next = await execute({
+          ...context,
+          runId: "next",
+          runtime: { ...context.runtime, sessionId: null, sessionParams },
+        });
+        expect(child).toHaveBeenCalledTimes(3);
+        expect(child.mock.calls[2]![2]).toContain(sessionId);
+        expect(next.sessionId).toBe(sessionId);
+      }
     } finally {
       vi.unstubAllEnvs();
       await rm(home, { recursive: true, force: true });

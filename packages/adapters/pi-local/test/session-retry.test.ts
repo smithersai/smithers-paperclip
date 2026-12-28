@@ -7,6 +7,9 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => ({
   readPaperclipRuntimeSkillEntries: async () => [],
   runChildProcess: vi.fn(),
 }));
-vi.mock("../src/server/models.js", () => ({ ensurePiModelConfiguredAndAvailable: async () => {} }));
+vi.mock("../src/server/models.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/server/models.js")>()),
+  ensurePiModelConfiguredAndAvailable: async () => {},
+}));
 
-sessionRetryContract(() => import("../src/server/execute.js"), runChildProcess);
+sessionRetryContract(() => import("../src/server/index.js"), runChildProcess);

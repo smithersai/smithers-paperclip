@@ -30,6 +30,9 @@ const dynamicParserCache = new Map<string, DynamicParserModule>();
 // Track which types we've already attempted to load (to avoid repeat 404s).
 const failedLoads = new Set<string>();
 
+// Bumped on invalidation so a load that started earlier cannot repopulate the caches.
+const loadGenerations = new Map<string, number>();
+
 /**
  * Dynamically load a UI parser for an adapter type from the server API.
  *
@@ -46,14 +49,20 @@ export async function loadDynamicParser(adapterType: string): Promise<DynamicPar
   // Don't retry types that previously 404'd
   if (failedLoads.has(adapterType)) return null;
 
+  const generation = loadGenerations.get(adapterType) ?? 0;
+  const isCurrent = () => (loadGenerations.get(adapterType) ?? 0) === generation;
+  let sourceLoaded = false;
+
   try {
     const response = await fetch(`/api/adapters/${encodeURIComponent(adapterType)}/ui-parser.js`);
     if (!response.ok) {
-      failedLoads.add(adapterType);
+      // Only a 404 is definitive; other statuses may recover.
+      if (response.status === 404 && isCurrent()) failedLoads.add(adapterType);
       return null;
     }
 
     const source = await response.text();
+    sourceLoaded = true;
 
     // Evaluate the module source using URL.createObjectURL + dynamic import().
     // This properly supports ESM modules with `export` statements.
@@ -89,12 +98,14 @@ export async function loadDynamicParser(adapterType: string): Promise<DynamicPar
         };
       } else {
         console.warn(`[adapter-ui-loader] Module for "${adapterType}" exports neither parseStdoutLine nor createStdoutParser`);
-        failedLoads.add(adapterType);
+        if (isCurrent()) failedLoads.add(adapterType);
         return null;
       }
     } finally {
       URL.revokeObjectURL(blobUrl);
     }
+
+    if (!isCurrent()) return null;
 
     // Cache for reuse
     dynamicParserCache.set(adapterType, parserModule);
@@ -102,7 +113,7 @@ export async function loadDynamicParser(adapterType: string): Promise<DynamicPar
     return parserModule;
   } catch (err) {
     console.warn(`[adapter-ui-loader] Failed to load UI parser for "${adapterType}":`, err);
-    failedLoads.add(adapterType);
+    if (sourceLoaded && isCurrent()) failedLoads.add(adapterType);
     return null;
   }
 }
@@ -115,6 +126,7 @@ export function invalidateDynamicParser(adapterType: string): boolean {
   const wasCached = dynamicParserCache.has(adapterType);
   dynamicParserCache.delete(adapterType);
   failedLoads.delete(adapterType);
+  loadGenerations.set(adapterType, (loadGenerations.get(adapterType) ?? 0) + 1);
   if (wasCached) {
     console.info(`[adapter-ui-loader] Invalidated dynamic UI parser for "${adapterType}"`);
   }

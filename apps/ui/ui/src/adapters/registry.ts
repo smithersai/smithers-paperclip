@@ -31,6 +31,9 @@ const activeExternalOverrides = new Set<string>();
 // stale result is discarded in its .then() handler.
 const overrideGeneration = new Map<string, number>();
 
+// Non-builtin types seen in the last server sync, so removed ones can be dropped.
+const syncedExternalTypes = new Set<string>();
+
 // Subscriber list — components can register to be notified when adapters change
 // (e.g., when a dynamic parser replaces a placeholder).
 const adapterChangeListeners = new Set<() => void>();
@@ -184,6 +187,7 @@ export function syncExternalAdapters(
           if (!loadStarted) {
             loadStarted = true;
             loadDynamicParser(builtinType).then((parserModule) => {
+              if (!parserModule) loadStarted = false; // allow a later retry
               // Discard if the override was torn down while the load was in-flight.
               if (parserModule && overrideGeneration.get(builtinType) === gen) {
                 registerUIAdapter({
@@ -205,7 +209,7 @@ export function syncExternalAdapters(
     } else if ((!hasExternal || !externalEnabled) && wasOverridden) {
       // Deactivate: external disabled or removed → restore builtin.
       activeExternalOverrides.delete(builtinType);
-      overrideGeneration.delete(builtinType);
+      overrideGeneration.set(builtinType, (overrideGeneration.get(builtinType) ?? 0) + 1);
       invalidateDynamicParser(builtinType);
       registerUIAdapter(originalBuiltin);
     }
@@ -213,8 +217,19 @@ export function syncExternalAdapters(
 
   // ── Non-builtin externals ───────────────────────────────────────────────
 
+  let removedExternal = false;
+  for (const type of syncedExternalTypes) {
+    if (allExternalTypes.has(type)) continue;
+    syncedExternalTypes.delete(type);
+    invalidateDynamicParser(type);
+    unregisterUIAdapter(type);
+    removedExternal = true;
+  }
+  if (removedExternal) notifyAdapterChange();
+
   for (const { type, label } of serverAdapters) {
     if (builtinTypes.has(type)) continue; // handled above
+    syncedExternalTypes.add(type);
 
     const existing = adaptersByType.get(type);
 
@@ -235,6 +250,7 @@ export function syncExternalAdapters(
         if (!loadStarted) {
           loadStarted = true;
           loadDynamicParser(type).then((parserModule) => {
+            if (!parserModule) loadStarted = false; // allow a later retry
             if (parserModule) {
               registerUIAdapter({
                 type,

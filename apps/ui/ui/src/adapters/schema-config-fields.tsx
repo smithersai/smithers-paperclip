@@ -38,10 +38,10 @@ function SelectField({
       <PopoverContent className="w-[var(--radix-popover-trigger-width)] p-1" align="start">
         {options.map((opt) => (
           <button
+            type="button"
             key={opt.value}
             className={`flex items-center w-full px-2 py-1.5 text-sm rounded hover:bg-accent/50 ${opt.value === value ? "bg-accent" : ""}`}
-            onMouseDown={(e) => {
-              e.preventDefault();
+            onClick={() => {
               onChange(opt.value);
               setOpen(false);
             }}
@@ -61,6 +61,22 @@ const inputClass =
 // Combobox: type-to-filter dropdown with free text fallback
 // ---------------------------------------------------------------------------
 
+/**
+ * Value to commit for a combobox draft, or null when there is nothing to commit.
+ * A null draft means the user has not edited the text; "" means they cleared it.
+ */
+export function resolveComboboxCommit(
+  trigger: "enter" | "blur",
+  draft: string | null,
+  value: string,
+  matches: string[],
+): string | null {
+  if (trigger === "blur") return draft === value ? null : draft;
+  if (draft === "") return value === "" ? null : "";
+  // Enter autocompletes a single match; otherwise it commits the typed text.
+  return matches.length === 1 ? matches[0]! : draft;
+}
+
 function ComboboxField({
   value,
   options,
@@ -73,13 +89,19 @@ function ComboboxField({
   placeholder?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [filter, setFilter] = useState("");
+  const [filter, setFilterState] = useState<string | null>(null);
+  // Mirrors `filter` so blur handlers never read a stale draft.
+  const filterRef = useRef<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const setFilter = useCallback((next: string | null) => {
+    filterRef.current = next;
+    setFilterState(next);
+  }, []);
 
   // Sync filter with external value when it changes (e.g. provider switch resets model)
   useEffect(() => {
-    setFilter("");
-  }, [value]);
+    setFilter(null);
+  }, [value, setFilter]);
 
   const filtered = options.filter((opt) => {
     if (!filter) return true;
@@ -91,8 +113,7 @@ function ComboboxField({
     );
   });
 
-  const selectedOpt = options.find((o) => o.value === value);
-  const displayValue = filter || selectedOpt?.value || value || "";
+  const displayValue = filter ?? value;
 
   // Group filtered options by `group` field if present
   const grouped = new Map<string, typeof filtered>();
@@ -106,24 +127,20 @@ function ComboboxField({
     (val: string) => {
       onChange(val);
       setOpen(false);
-      setFilter("");
+      setFilter(null);
       inputRef.current?.blur();
     },
-    [onChange],
+    [onChange, setFilter],
   );
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      // If exactly one match, select it. Otherwise commit the typed value.
-      if (filtered.length === 1) {
-        select(filtered[0].value);
-      } else if (filter) {
-        select(filter);
-      }
+      const next = resolveComboboxCommit("enter", filter, value, filtered.map((opt) => opt.value));
+      if (next !== null) select(next);
     } else if (e.key === "Escape") {
       setOpen(false);
-      setFilter("");
+      setFilter(null);
     } else if (e.key === "ArrowDown" && !open) {
       e.preventDefault();
       setOpen(true);
@@ -149,6 +166,9 @@ function ComboboxField({
           onBlur={() => {
             // Delay close to allow click on option to register
             setTimeout(() => setOpen(false), 150);
+            const next = resolveComboboxCommit("blur", filterRef.current, value, []);
+            setFilter(null);
+            if (next !== null) onChange(next);
           }}
           onKeyDown={handleKeyDown}
         />
@@ -207,7 +227,7 @@ const schemaCache = new Map<string, AdapterConfigSchema | null>();
 const schemaFetchInflight = new Map<string, Promise<AdapterConfigSchema | null>>();
 const failedSchemaTypes = new Set<string>();
 
-async function fetchConfigSchema(adapterType: string): Promise<AdapterConfigSchema | null> {
+export async function fetchConfigSchema(adapterType: string): Promise<AdapterConfigSchema | null> {
   const cached = schemaCache.get(adapterType);
   if (cached !== undefined) return cached;
   if (failedSchemaTypes.has(adapterType)) return null;
@@ -219,14 +239,15 @@ async function fetchConfigSchema(adapterType: string): Promise<AdapterConfigSche
     try {
       const res = await fetch(`/api/adapters/${encodeURIComponent(adapterType)}/config-schema`);
       if (!res.ok) {
-        failedSchemaTypes.add(adapterType);
+        // Only a 404 is definitive; other statuses may recover.
+        if (res.status === 404) failedSchemaTypes.add(adapterType);
         return null;
       }
       const schema = (await res.json()) as AdapterConfigSchema;
       schemaCache.set(adapterType, schema);
       return schema;
     } catch {
-      failedSchemaTypes.add(adapterType);
+      // Network failures are transient; let a later mount retry.
       return null;
     } finally {
       schemaFetchInflight.delete(adapterType);
@@ -247,21 +268,21 @@ export function invalidateConfigSchemaCache(adapterType: string): void {
 // ---------------------------------------------------------------------------
 
 function useConfigSchema(adapterType: string): AdapterConfigSchema | null {
-  const [schema, setSchema] = useState<AdapterConfigSchema | null>(
-    schemaCache.get(adapterType) ?? null,
-  );
+  const [loaded, setLoaded] = useState<{ adapterType: string; schema: AdapterConfigSchema | null } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     fetchConfigSchema(adapterType).then((s) => {
-      if (!cancelled) setSchema(s);
+      if (!cancelled) setLoaded({ adapterType, schema: s });
     });
     return () => {
       cancelled = true;
     };
   }, [adapterType]);
 
-  return schema;
+  // Never pair a newly selected adapter type with the previous type's schema.
+  if (loaded?.adapterType === adapterType) return loaded.schema;
+  return schemaCache.get(adapterType) ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -283,6 +304,20 @@ function getDefaultValue(field: ConfigFieldSchema): unknown {
   }
 }
 
+/** Create-mode values with missing defaults filled in, or null when nothing is missing. */
+export function fillSchemaDefaults(
+  fields: ConfigFieldSchema[],
+  existing: Record<string, unknown> = {},
+): Record<string, unknown> | null {
+  const defaults: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (existing[field.key] != null) continue;
+    const def = getDefaultValue(field);
+    if (def !== undefined && def !== "") defaults[field.key] = def;
+  }
+  return Object.keys(defaults).length > 0 ? { ...existing, ...defaults } : null;
+}
+
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
@@ -298,23 +333,13 @@ export function SchemaConfigFields({
 }: AdapterConfigFieldsProps) {
   const schema = useConfigSchema(adapterType);
 
-  const [defaultsApplied, setDefaultsApplied] = useState(false);
+  const [defaultsAppliedFor, setDefaultsAppliedFor] = useState<string | null>(null);
   useEffect(() => {
-    if (!schema || !isCreate || defaultsApplied) return;
-    const defaults: Record<string, unknown> = {};
-    for (const field of schema.fields) {
-      const def = getDefaultValue(field);
-      if (def !== undefined && def !== "") {
-        defaults[field.key] = def;
-      }
-    }
-    if (Object.keys(defaults).length > 0) {
-      set?.({
-        adapterSchemaValues: { ...values?.adapterSchemaValues, ...defaults },
-      });
-    }
-    setDefaultsApplied(true);
-  }, [schema, isCreate, defaultsApplied, set, values?.adapterSchemaValues]);
+    if (!schema || !isCreate || defaultsAppliedFor === adapterType) return;
+    const next = fillSchemaDefaults(schema.fields, values?.adapterSchemaValues ?? {});
+    if (next) set?.({ adapterSchemaValues: next });
+    setDefaultsAppliedFor(adapterType);
+  }, [schema, isCreate, adapterType, defaultsAppliedFor, set, values?.adapterSchemaValues]);
 
   if (!schema || schema.fields.length === 0) return null;
 

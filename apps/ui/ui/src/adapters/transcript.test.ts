@@ -70,4 +70,40 @@ describe("buildTranscript", () => {
     expect(first).toEqual([]);
     expect(second).toEqual([{ kind: "stdout", ts, text: "literal:finish" }]);
   });
+
+  it("redacts every field of structured entries", () => {
+    const entries = buildTranscript(
+      [{ ts, stream: "stdout", chunk: "tool\n" }],
+      () => [
+        { kind: "tool_call", ts, name: "read", input: { paths: ["/Users/dotta/a"], limit: 2 } },
+        { kind: "tool_result", ts, content: "read /home/dotta/a", isError: false },
+      ],
+      { censorUsernameInLogs: true },
+    );
+
+    expect(entries).toEqual([
+      { kind: "tool_call", ts, name: "read", input: { paths: ["~/a"], limit: 2 } },
+      { kind: "tool_result", ts, content: "read ~/a", isError: false },
+    ]);
+  });
+
+  it("keeps `this` for class-based stateful parsers", () => {
+    class CountingParser {
+      private count = 0;
+      parseLine(line: string, entryTs: string) {
+        this.count += 1;
+        return [{ kind: "stdout", ts: entryTs, text: `${this.count}:${line}` }];
+      }
+      reset() {
+        this.count = 0;
+      }
+    }
+
+    const entries = buildTranscript([{ ts, stream: "stdout", chunk: "a\nb\n" }], {
+      parseStdoutLine: () => [],
+      createStdoutParser: () => new CountingParser(),
+    });
+
+    expect(entries.map((entry) => entry.text)).toEqual(["1:a", "2:b"]);
+  });
 });

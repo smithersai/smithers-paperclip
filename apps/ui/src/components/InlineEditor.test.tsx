@@ -61,6 +61,83 @@ describe("InlineEditor", () => {
 
   afterEach(() => {
     container.remove();
+    vi.useRealTimers();
+  });
+
+  it("offers a button in the heading and restores focus after Escape or Enter", async () => {
+    const root = createRoot(container);
+    const onSave = vi.fn();
+    act(() => root.render(<InlineEditor as="h2" value="Title" onSave={onSave} />));
+    const trigger = () => container.querySelector<HTMLButtonElement>("h2 > button")!;
+    expect(trigger()?.type).toBe("button");
+    expect(trigger().tabIndex).toBe(0);
+    expect(trigger().textContent).toBe("Title");
+
+    for (const key of ["Escape", "Enter"]) {
+      act(() => trigger().click());
+      const input = container.querySelector("textarea")!;
+      expect(document.activeElement).toBe(input);
+      expect(input.getAttribute("aria-label")).toBe("Edit Title");
+      expect(input.value).toBe("Title");
+      expect([input.selectionStart, input.selectionEnd]).toEqual([0, 5]);
+      act(() => setNativeTextareaValue(input, "Edited"));
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      });
+      expect(document.activeElement).toBe(trigger());
+      expect(onSave).toHaveBeenCalledTimes(key === "Escape" ? 0 : 1);
+    }
+    expect(onSave).toHaveBeenCalledWith("Edited");
+    act(() => root.unmount());
+  });
+
+  it("labels an empty field, ignores IME keys and leaves focus at the blur destination", async () => {
+    const root = createRoot(container);
+    const onSave = vi.fn();
+    act(() => root.render(<>
+      <InlineEditor value="" placeholder="Add title" onSave={onSave} />
+      <button type="button">Next</button>
+    </>));
+    const [trigger, next] = container.querySelectorAll("button");
+    expect(trigger.textContent).toBe("Add title");
+    act(() => trigger.click());
+    const input = container.querySelector("textarea")!;
+    expect(input.getAttribute("aria-label")).toBe("Add title");
+    act(() => setNativeTextareaValue(input, "Title"));
+    for (const key of ["Escape", "Enter"]) {
+      act(() => {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, isComposing: true }));
+      });
+      expect(document.activeElement).toBe(input);
+      expect(onSave).not.toHaveBeenCalled();
+    }
+    await act(async () => next.focus());
+    expect(onSave).toHaveBeenCalledExactlyOnceWith("Title");
+    expect(document.activeElement).toBe(next);
+    act(() => root.unmount());
+  });
+
+  it("discards a pending multiline change without saving on blur or debounce", async () => {
+    vi.useFakeTimers();
+    const root = createRoot(container);
+    const onSave = vi.fn();
+    act(() => root.render(<InlineEditor multiline value="Original" onSave={onSave} />));
+    const input = container.querySelector("textarea")!;
+    act(() => input.focus());
+    act(() => setNativeTextareaValue(input, "Discard"));
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(onSave).not.toHaveBeenCalled();
+    expect(input.value).toBe("Original");
+    expect(document.activeElement).toBe(input);
+
+    act(() => setNativeTextareaValue(input, "Keep"));
+    act(() => input.blur());
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(onSave).toHaveBeenCalledExactlyOnceWith("Keep");
+    act(() => root.unmount());
   });
 
   it("calls onSave with empty string when nullable and the field is cleared (single-line)", () => {
@@ -71,7 +148,7 @@ describe("InlineEditor", () => {
       root.render(<InlineEditor value="hello" nullable onSave={onSave} />);
     });
 
-    const display = container.querySelector("span");
+    const display = container.querySelector("button");
     expect(display).not.toBeNull();
     expect(display?.textContent).toBe("hello");
 
@@ -105,7 +182,7 @@ describe("InlineEditor", () => {
       root.render(<InlineEditor value="hello" onSave={onSave} />);
     });
 
-    const display = container.querySelector("span");
+    const display = container.querySelector("button");
     expect(display).not.toBeNull();
 
     act(() => {

@@ -883,7 +883,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
 
           if (initialChildOnChangeRef.current) {
             initialChildOnChangeRef.current = false;
-            if (next === "" && value !== "") {
+            // An unfocused editor can emit an empty reset on mount. A focused
+            // editor's first change may be a deliberate Select All and Delete.
+            if (next === "" && value !== "" && !containerRef.current?.contains(document.activeElement)) {
               echoIgnoreMarkdownRef.current = value;
               ref.current?.setMarkdown(value);
               return;

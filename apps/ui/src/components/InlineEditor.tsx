@@ -55,6 +55,8 @@ export function InlineEditor({
   const [multilineFocused, setMultilineFocused] = useState(false);
   const [draft, setDraft] = useState(value);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const restoreFocusRef = useRef(false);
   const markdownRef = useRef<MarkdownEditorRef>(null);
   const autosaveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const blurCommitFrameRef = useRef<(() => void) | null>(null);
@@ -89,6 +91,11 @@ export function InlineEditor({
   }, []);
 
   useEffect(() => {
+    if (!editing && restoreFocusRef.current) {
+      restoreFocusRef.current = false;
+      // A pending save may have finished after the user moved elsewhere.
+      if (document.activeElement === document.body) triggerRef.current?.focus();
+    }
     if (editing && inputRef.current) {
       inputRef.current.focus();
       inputRef.current.select();
@@ -97,14 +104,6 @@ export function InlineEditor({
       }
     }
   }, [editing, autoSize]);
-
-  useEffect(() => {
-    if (!editing || !multiline) return;
-    const frame = requestAnimationFrame(() => {
-      markdownRef.current?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [editing, multiline]);
 
   const commit = useCallback(async (nextValue = draft) => {
     const valueToSave = nextValue.trim();
@@ -157,22 +156,29 @@ export function InlineEditor({
   }, [cancelPendingBlurCommit, finalizeMultilineBlurOrSubmit]);
 
   function handleKeyDown(e: React.KeyboardEvent) {
+    if (e.defaultPrevented || e.nativeEvent.isComposing) return;
     if (e.key === "Enter" && !multiline) {
       e.preventDefault();
-      void commit();
+      restoreFocusRef.current = true;
+      inputRef.current?.blur(); // Use the same commit path as Tab.
     }
     if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelPendingBlurCommit();
       if (autosaveDebounceRef.current) {
         clearTimeout(autosaveDebounceRef.current);
       }
       reset();
       setDraft(value);
       if (multiline) {
-        setMultilineFocused(false);
-        if (document.activeElement instanceof HTMLElement) {
-          document.activeElement.blur();
-        }
+        // Blurring now would queue a save of the discarded draft. MDXEditor can
+        // lose focus when it replaces the content, so restore it after the reset.
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body) markdownRef.current?.focus();
+        });
       } else {
+        restoreFocusRef.current = true;
         setEditing(false);
       }
     }
@@ -263,6 +269,7 @@ export function InlineEditor({
     return (
       <textarea
         ref={inputRef}
+        aria-label={value ? `Edit ${value}` : placeholder}
         value={draft}
         rows={1}
         onChange={(e) => {
@@ -282,21 +289,16 @@ export function InlineEditor({
     );
   }
 
-  // Use div instead of Tag when rendering markdown to avoid invalid nesting
-  // (e.g. <p> cannot contain the <div>/<p> elements that markdown produces)
-  const DisplayTag = value && multiline ? "div" : Tag;
-
   return (
-    <DisplayTag
-      className={cn(
-        "cursor-pointer rounded hover:bg-accent/50 transition-colors overflow-hidden",
-        pad,
-        !value && "text-muted-foreground italic",
-        className,
-      )}
-      onClick={() => setEditing(true)}
-    >
-      {value || placeholder}
-    </DisplayTag>
+    <Tag className={cn("-mx-1", !value && "text-muted-foreground italic", className)}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="w-full cursor-pointer rounded px-1 text-start hover:bg-accent/50 transition-colors overflow-hidden focus-visible:outline-2 focus-visible:outline-ring"
+        onClick={() => setEditing(true)}
+      >
+        {value || placeholder}
+      </button>
+    </Tag>
   );
 }

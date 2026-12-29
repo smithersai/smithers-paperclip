@@ -64,7 +64,15 @@ vi.mock("@mdxeditor/editor", async () => {
       };
     }, []);
 
-    return <div data-testid="mdx-editor">{content || placeholder || ""}</div>;
+    return (
+      <div
+        data-testid="mdx-editor"
+        tabIndex={-1}
+        onInput={(event) => onChange?.(event.currentTarget.textContent ?? "")}
+      >
+        {content || placeholder || ""}
+      </div>
+    );
   });
 
   return {
@@ -170,6 +178,21 @@ describe("MarkdownEditor", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("accepts clearing all text as the first change while focused", async () => {
+    const handleChange = vi.fn();
+    const root = createRoot(container);
+    act(() => root.render(<MarkdownEditor value="Original" onChange={handleChange} />));
+    await flush();
+    const editor = container.querySelector<HTMLElement>('[data-testid="mdx-editor"]')!;
+    act(() => {
+      editor.focus();
+      editor.textContent = "";
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(handleChange).toHaveBeenCalledExactlyOnceWith("");
+    act(() => root.unmount());
   });
 
   it("anchors the mention menu inside the visual viewport when mobile offsets are present", () => {

@@ -179,6 +179,11 @@ npx paperclipai onboard --yes
 
 If you already have Paperclip configured, rerunning `onboard` keeps the existing config in place. Use `paperclipai configure` to edit settings.
 
+The CLI checks that generated `.env` entries read back with their original
+values before writing. If a setting cannot be represented, the CLI leaves the
+file unchanged. For example, `LABEL='red #2'` preserves the hash as text.
+Comments and formatting may change when the CLI rewrites a file.
+
 Or manually:
 
 ```bash

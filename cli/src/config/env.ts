@@ -23,10 +23,27 @@ function parseEnvFile(contents: string) {
 }
 
 function formatEnvValue(value: string): string {
-  if (/^[A-Za-z0-9_./:@-]+$/.test(value)) {
+  if (/^[A-Za-z0-9_./:@\\-]+$/.test(value)) {
     return value;
   }
-  return JSON.stringify(value);
+
+  // dotenv only expands \n and \r inside double quotes. JSON escapes for
+  // tabs, quotes and backslashes can otherwise accumulate on every merge.
+  const json = JSON.stringify(value);
+  if (parseEnvFileContents(`VALUE=${json}`).VALUE === value) {
+    return json;
+  }
+  // A final backslash can escape a closing quote into the following record.
+  if (!value.endsWith("\\")) {
+    for (const quote of ["'", '"', "`"]) {
+      if (value.includes(quote)) continue;
+      const literal = quote + value + quote;
+      if (parseEnvFileContents(`VALUE=${literal}`).VALUE === value) {
+        return literal;
+      }
+    }
+  }
+  throw new Error("Cannot represent a setting in dotenv without changing its value.");
 }
 
 function renderEnvFile(entries: Record<string, string>) {
@@ -36,7 +53,15 @@ function renderEnvFile(entries: Record<string, string>) {
     ...Object.entries(entries).map(([key, value]) => `${key}=${formatEnvValue(value)}`),
     "",
   ];
-  return lines.join("\n");
+  const text = lines.join("\n");
+  const parsed = parseEnvFileContents(text);
+  if (
+    Object.keys(parsed).length !== Object.keys(entries).length ||
+    Object.entries(entries).some(([key, value]) => parsed[key] !== value)
+  ) {
+    throw new Error("Cannot save the settings without changing the parsed entries.");
+  }
+  return text;
 }
 
 export function resolvePaperclipEnvFile(configPath?: string): string {

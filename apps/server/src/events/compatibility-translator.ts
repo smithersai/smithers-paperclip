@@ -140,27 +140,34 @@ function persistRunStatus(
 ) {
   const db = getSqlite();
   const now = createdAtEpoch(options.createdAt);
-  const terminal = status === "succeeded" || status === "failed" || status === "cancelled" || status === "timed_out";
+  // A workflow can finish normally after its preflight rejected a heartbeat.
+  // The first terminal heartbeat outcome wins. Matching follow-up events may
+  // still supply the result of a preceding RunStatusChanged event.
+  const written = status === "running"
+    ? db.prepare(
+        `UPDATE heartbeat_runs
+         SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
+         WHERE id = ? AND status NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out')`,
+      ).run(now, now, context.runId)
+    : db.prepare(
+        `UPDATE heartbeat_runs
+         SET status = ?, error = COALESCE(?, error),
+             finished_at = COALESCE(finished_at, ?), updated_at = ?
+         WHERE id = ? AND (status = ? OR status NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out'))`,
+      ).run(status, options.error ?? null, now, now, context.runId, status);
+  if (written.changes > 0) return true;
 
-  if (status === "running") {
-    db.prepare(
-      `UPDATE heartbeat_runs
-       SET status = 'running',
-           started_at = COALESCE(started_at, ?),
-           updated_at = ?
-       WHERE id = ? AND status NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out')`,
-    ).run(now, now, context.runId);
-    return;
+  // Refresh live listeners from the committed row. Do not record a conflicting
+  // result, completion event or log entry from the enclosing workflow.
+  const current = db.prepare("SELECT status, error, finished_at FROM heartbeat_runs WHERE id = ?")
+    .get(context.runId);
+  if (current) {
+    publishRunStatus(context.companyId, runStatusPayload(context, current.status, {
+      error: current.error,
+      finishedAt: current.finished_at == null ? null : new Date(current.finished_at * 1000).toISOString(),
+    }), options.createdAt);
   }
-
-  db.prepare(
-    `UPDATE heartbeat_runs
-     SET status = ?,
-         error = CASE WHEN ? IS NULL THEN error ELSE ? END,
-         finished_at = CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END,
-         updated_at = ?
-     WHERE id = ?`,
-  ).run(status, options.error ?? null, options.error ?? null, terminal ? 1 : 0, now, now, context.runId);
+  return false;
 }
 
 function persistRunEvent(
@@ -314,7 +321,7 @@ function publishRunLifecycleEvent(event: SmithersEvent, context: RunContext) {
   const createdAt = timestampFromMs("timestampMs" in event ? event.timestampMs : undefined);
 
   if (event.type === "RunStarted") {
-    persistRunStatus(context, "running", { createdAt });
+    if (!persistRunStatus(context, "running", { createdAt })) return;
     const seq = nextRunSeq(context.runId, event.seq);
     persistRunEvent(context, {
       seq,
@@ -334,7 +341,7 @@ function publishRunLifecycleEvent(event: SmithersEvent, context: RunContext) {
   if (event.type === "RunStatusChanged") {
     const status = mapSmithersRunStatus(event.status);
     if (!status) return;
-    persistRunStatus(context, status, { createdAt });
+    if (!persistRunStatus(context, status, { createdAt })) return;
     const seq = nextRunSeq(context.runId, event.seq);
     persistRunEvent(context, {
       seq,
@@ -350,7 +357,7 @@ function publishRunLifecycleEvent(event: SmithersEvent, context: RunContext) {
   }
 
   if (event.type === "RunFinished") {
-    persistRunStatus(context, "succeeded", { createdAt });
+    if (!persistRunStatus(context, "succeeded", { createdAt })) return;
     persistRunResult(context, {
       status: "succeeded",
       payload: "result" in event && event.result && typeof event.result === "object" ? event.result as Record<string, unknown> : null,
@@ -373,7 +380,7 @@ function publishRunLifecycleEvent(event: SmithersEvent, context: RunContext) {
 
   if (event.type === "RunFailed") {
     const error = errorMessage(event.error);
-    persistRunStatus(context, "failed", { createdAt, error });
+    if (!persistRunStatus(context, "failed", { createdAt, error })) return;
     persistRunResult(context, {
       status: "failed",
       error,
@@ -397,7 +404,7 @@ function publishRunLifecycleEvent(event: SmithersEvent, context: RunContext) {
   }
 
   if (event.type === "RunCancelled") {
-    persistRunStatus(context, "cancelled", { createdAt });
+    if (!persistRunStatus(context, "cancelled", { createdAt })) return;
     persistRunResult(context, { status: "cancelled" }, createdAt);
     const seq = nextRunSeq(context.runId, event.seq);
     persistRunEvent(context, {

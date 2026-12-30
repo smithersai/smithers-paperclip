@@ -361,6 +361,27 @@ function ensureInboxSchema(db: Database) {
   db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_archives_user_issue ON inbox_archives(user_id, issue_id)");
 }
 
+// SQLite can store a view with unresolved columns. A later table rename then
+// fails even when the renamed table has nothing to do with the broken view.
+function ensureReadableView(db: Database, name: "issue_comments" | "plugin_config", query: string) {
+  const existing = db.prepare("SELECT type FROM sqlite_master WHERE name = ?").get(name);
+  if (existing) {
+    // Some installations still have the original table or a working view.
+    if (existing.type !== "view") return;
+    try {
+      db.prepare(`SELECT * FROM ${name} LIMIT 0`).all();
+      return;
+    } catch (error) {
+      if (!(error instanceof Error && /no such column/i.test(error.message))) throw error;
+    }
+  }
+  db.transaction(() => {
+    if (existing) db.exec(`DROP VIEW ${name}`);
+    db.exec(`CREATE VIEW ${name} AS ${query}`);
+    db.prepare(`SELECT * FROM ${name} LIMIT 0`).all();
+  })();
+}
+
 function ensurePaperclipCompatibilitySchema(db: Database) {
   // Legacy BetterAuth and auth-adjacent tables that exist in the original Paperclip DB package.
   db.exec(`
@@ -615,17 +636,12 @@ function ensurePaperclipCompatibilitySchema(db: Database) {
     FROM attachments
   `);
 
-  db.exec(`
-    CREATE VIEW IF NOT EXISTS issue_comments AS
-    SELECT
-      id,
-      company_id,
-      issue_id,
-      author_agent_id,
-      author_user_id,
-      body,
-      created_at,
-      updated_at
+  const commentAuthors = columns(db, "comments").has("author_type")
+    ? `CASE WHEN author_type = 'agent' THEN author_id END AS author_agent_id,
+       CASE WHEN author_type != 'agent' THEN author_id END AS author_user_id`
+    : "author_agent_id, author_user_id";
+  ensureReadableView(db, "issue_comments", `
+    SELECT id, company_id, issue_id, ${commentAuthors}, body, created_at, updated_at
     FROM comments
   `);
 
@@ -687,17 +703,12 @@ function ensurePaperclipCompatibilitySchema(db: Database) {
     FROM work_products
   `);
 
-  db.exec(`
-    CREATE VIEW IF NOT EXISTS plugin_config AS
-    SELECT
-      id,
-      plugin_id,
-      config_json,
-      last_error,
-      created_at,
-      updated_at
-    FROM plugin_configs
-  `);
+  // Match GET /plugins/:id/config on both supported storage layouts.
+  const configuration = columns(db, "plugin_configs").has("config_json")
+    ? "SELECT id, plugin_id, config_json, last_error, created_at, updated_at FROM plugin_configs"
+    : `SELECT id, plugin_id, value AS config_json, NULL AS last_error, created_at, updated_at
+       FROM plugin_configs WHERE key = 'default'`;
+  ensureReadableView(db, "plugin_config", configuration);
 
   db.exec(`
     CREATE VIEW IF NOT EXISTS principal_permission_grants AS
@@ -765,6 +776,14 @@ function getCreateTableStatements(): string[] {
       is_instance_admin INTEGER DEFAULT 0,
       created_at INTEGER DEFAULT (unixepoch()),
       updated_at INTEGER DEFAULT (unixepoch())
+    )`,
+
+    `CREATE TABLE IF NOT EXISTS instance_user_role_grants (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      role TEXT NOT NULL,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
     )`,
 
     `CREATE TABLE IF NOT EXISTS sessions (

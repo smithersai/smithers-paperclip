@@ -45,7 +45,9 @@ export async function setupTestApp(
   closeDatabase();
   const generatedInstanceDir = configOverrides.instanceDir ?? SHARED_INSTANCE_DIR;
   const reservedApiPort = await freePort();
-  const reservedGatewayPort = reservedApiPort + 1;
+  // An available API port says nothing about whether its neighbor is free.
+  let reservedGatewayPort = await freePort();
+  while (reservedGatewayPort === reservedApiPort) reservedGatewayPort = await freePort();
   process.env.INSTANCE_DIR = generatedInstanceDir;
   process.env.SMITHERS_DB_PATH = SHARED_SMITHERS_DB_PATH;
   process.env.SMITHERS_GATEWAY_PORT = String(reservedGatewayPort);

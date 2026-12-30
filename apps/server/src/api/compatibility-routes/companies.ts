@@ -2,7 +2,8 @@
  * Company CRUD routes.
  */
 
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { companyPortabilityImportSchema } from "@paperclipai/shared";
 import { randomUUID } from "node:crypto";
 import { getSqlite } from "../../domain/db/client.js";
 import { toJson, enrichRow, httpError, paginate, nowEpoch, canActorAccessCompany } from "../helpers.js";
@@ -13,6 +14,32 @@ import type { AppEnv } from "../types.js";
 import { publishActivityLogged } from "../../events/live-events.js";
 import { portabilityService } from "../../domain/services/portability-service.js";
 import { companyPortabilityMarkdownService } from "../../domain/services/company-portability-markdown-service.js";
+
+// A scoped import adds records to the selected company. Its name and settings stay intact.
+async function importIntoCompany(c: Context<AppEnv>, operation: "preview" | "apply") {
+  const companyId = c.get("companyId");
+  const body = await c.req.json().catch(() => null);
+  const parsed = companyPortabilityImportSchema.strict().safeParse(body);
+  if (!parsed.success || parsed.data.target.mode !== "existing_company" || parsed.data.target.companyId !== companyId) {
+    return httpError(c, 400, "VALIDATION", "Expected a company package targeting the company in the URL");
+  }
+
+  const input = parsed.data;
+  if (operation === "preview") {
+    const preview = companyPortabilityMarkdownService.previewImport(input);
+    // Report the child-record merge separately from the global API's company action.
+    if (preview.plan.companyAction === "update") preview.plan.companyAction = "none";
+    return c.json(preview, preview.errors.length > 0 ? 400 : 200);
+  }
+
+  try {
+    const result = companyPortabilityMarkdownService.importBundle(input);
+    if (result.company.action === "updated") result.company.action = "unchanged";
+    return c.json(result);
+  } catch (error) {
+    return httpError(c, 400, "VALIDATION", error instanceof Error ? error.message : "Import failed");
+  }
+}
 
 export function companyRoutes() {
   const app = new Hono<AppEnv>();
@@ -108,6 +135,9 @@ export function companyRoutes() {
     publishCompanyActivity(id, c.get("actor") as Actor, "company.created", row);
     return c.json(toJson(enrichRow(row, "company")), 201);
   });
+
+  app.post("/:companyId/imports/preview", companyScopeMiddleware(), (c) => importIntoCompany(c, "preview"));
+  app.post("/:companyId/imports/apply", companyScopeMiddleware(), (c) => importIntoCompany(c, "apply"));
 
   // POST /import/preview — validate and summarize a portable company package
   app.post("/import/preview", async (c) => {

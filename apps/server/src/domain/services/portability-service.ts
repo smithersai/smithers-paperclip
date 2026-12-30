@@ -344,6 +344,9 @@ export const portabilityService = {
         ? safeGet(db, "SELECT * FROM companies WHERE id = ?", [targetCompanyId])
         : null;
 
+      // A company can disappear between preview and apply. Never turn a
+      // targeted import into a new-company request.
+      if (targetCompanyId && !companyRow) throw new Error("Target company not found");
       if (companyRow) {
         companyResult = {
           id: companyRow.id,

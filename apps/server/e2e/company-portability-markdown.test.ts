@@ -194,4 +194,114 @@ describe("Company markdown portability", () => {
     expect(detail.triggers.length).toBeGreaterThan(0);
     expect(detail.triggers[0].enabled).toBeFalsy();
   });
+
+  it("rejects missing and conflicting targets without creating a company", async () => {
+    const source = { type: "inline", files: exportedFiles };
+    const target = { mode: "existing_company", companyId: importedCompanyId };
+    const before = await (await ctx.request.get("/api/companies")).json();
+    for (const operation of ["preview", "apply"]) {
+      const url = `/api/companies/${importedCompanyId}/imports/${operation}`;
+      for (const data of [
+        { source },
+        { target },
+        { source, target: { mode: "new_company" } },
+        { source, target: { ...target, companyId: sourceCompanyId } },
+        { source, target, targetCompanyId: sourceCompanyId },
+      ]) {
+        expect((await ctx.request.post(url, { data })).status).toBe(400);
+      }
+      const absent = crypto.randomUUID();
+      const missing = await ctx.request.post(`/api/companies/${absent}/imports/${operation}`, {
+        data: { source, target: { ...target, companyId: absent } },
+      });
+      expect(missing.status).toBe(404);
+    }
+    expect(await (await ctx.request.get("/api/companies")).json()).toEqual(before);
+  });
+
+  it("reserves names requested by later agents before assigning rename suffixes", async () => {
+    const files = {
+      ...exportedFiles,
+      "agents/second/AGENT.md": '---\nname: "Markdown Agent (2)"\n---\n',
+    };
+    const preview = await ctx.request.post(`/api/companies/${importedCompanyId}/imports/preview`, {
+      data: {
+        source: { type: "inline", files },
+        target: { mode: "existing_company", companyId: importedCompanyId },
+        collisionStrategy: "rename",
+      },
+    });
+    expect(preview.status).toBe(200);
+    const { plan } = await preview.json();
+    expect(plan.agentPlans).toMatchObject([
+      { slug: "markdown-agent", plannedName: "Markdown Agent (3)" },
+      { slug: "second", plannedName: "Markdown Agent (2)" },
+    ]);
+  });
+
+  it("keeps preview, response and stored names aligned across repeated imports", async () => {
+    const url = `/api/companies/${importedCompanyId}`;
+    const data = {
+      source: { type: "inline", files: exportedFiles },
+      target: { mode: "existing_company", companyId: importedCompanyId },
+      include: { agents: true, projects: false, issues: false, skills: false },
+      collisionStrategy: "rename",
+    };
+    const listNames = async () => {
+      const agents = await (await ctx.request.get(`${url}/agents`)).json();
+      return agents.map((agent: { name: string }) => agent.name).sort();
+    };
+    const expected = ["Markdown Agent"];
+    for (const name of ["Markdown Agent (2)", "Markdown Agent (3)"]) {
+      const preview = await ctx.request.post(`${url}/imports/preview`, { data });
+      expect(preview.status).toBe(200);
+      const { plan } = await preview.json();
+      expect(plan.companyAction).toBe("none");
+      expect(plan.agentPlans[0].plannedName).toBe(name);
+      expect(await listNames()).toEqual(expected);
+
+      const apply = await ctx.request.post(`${url}/imports/apply`, { data });
+      expect(apply.status).toBe(200);
+      const result = await apply.json();
+      expect(result.company).toMatchObject({ action: "unchanged", id: importedCompanyId });
+      expect(result.agents[0]).toMatchObject({ action: "created", name });
+      expected.push(name);
+      expect(await listNames()).toEqual(expected);
+    }
+    const skipped = await ctx.request.post(`${url}/imports/apply`, {
+      data: { ...data, collisionStrategy: "skip" },
+    });
+    expect(skipped.status).toBe(200);
+    expect((await skipped.json()).agents[0].action).toBe("skipped");
+    expect(await listNames()).toEqual(expected);
+  });
+
+  it("renames a different slug with an existing name and preserves the company record", async () => {
+    const url = `/api/companies/${importedCompanyId}`;
+    const before = await (await ctx.request.get(url)).json();
+    const data = {
+      source: {
+        type: "inline",
+        files: {
+          ...exportedFiles,
+          "agents/second/AGENT.md": '---\nname: "Markdown Agent"\n---\n',
+        },
+      },
+      agents: ["second"],
+      target: { mode: "existing_company", companyId: importedCompanyId },
+      include: { company: true, agents: true, projects: false, issues: false, skills: false },
+      collisionStrategy: "rename",
+    };
+    const preview = await ctx.request.post(`${url}/imports/preview`, { data });
+    expect(preview.status).toBe(200);
+    const { plan } = await preview.json();
+    expect(plan.agentPlans).toMatchObject([{ slug: "second", plannedName: "Markdown Agent (4)" }]);
+    const applied = await ctx.request.post(`${url}/imports/apply`, { data });
+    expect(applied.status).toBe(200);
+    const { agents } = await applied.json();
+    expect(agents).toMatchObject([{ slug: "second", name: plan.agentPlans[0].plannedName }]);
+    const stored = await (await ctx.request.get(`${url}/agents/${agents[0].id}`)).json();
+    expect(stored.name).toBe(agents[0].name);
+    expect(await (await ctx.request.get(url)).json()).toEqual(before);
+  });
 });

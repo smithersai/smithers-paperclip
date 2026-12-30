@@ -182,8 +182,29 @@ function parseAgents(input: string | undefined): "all" | string[] {
 }
 
 function parseCsvValues(input: string | undefined): string[] {
-  if (!input || !input.trim()) return [];
-  return Array.from(new Set(input.split(",").map((part) => part.trim()).filter(Boolean)));
+  if (input === undefined) return [];
+  const values = input.split(",").map((part) => part.trim()).filter(Boolean);
+  if (!values.length) throw new Error("Expected at least one value for each export selector.");
+  return Array.from(new Set(values));
+}
+
+export function buildCompanyExportRequest(opts: CompanyExportOptions) {
+  const selections = {
+    skills: parseCsvValues(opts.skills),
+    projects: parseCsvValues(opts.projects),
+    issues: parseCsvValues(opts.issues),
+    projectIssues: parseCsvValues(opts.projectIssues),
+  };
+  const expandReferencedSkills = Boolean(opts.expandReferencedSkills);
+  // Older fork servers drop item selectors in Markdown mode. Keep the original
+  // request for servers that support selection, and require a bundle in response.
+  const filtered = expandReferencedSkills || Object.values(selections).some((items) => items.length > 0);
+  return {
+    include: parseInclude(opts.include),
+    ...selections,
+    expandReferencedSkills,
+    ...(filtered ? {} : { format: "markdown" }),
+  };
 }
 
 function isInteractiveTerminal(): boolean {
@@ -1224,20 +1245,16 @@ export function registerCompanyCommands(program: Command): void {
       .action(async (companyId: string, opts: CompanyExportOptions) => {
         try {
           const ctx = resolveCommandContext(opts);
-          const include = parseInclude(opts.include);
+          const request = buildCompanyExportRequest(opts);
           const exported = await ctx.api.post<CompanyPortabilityExportResult>(
             `/api/companies/${companyId}/export`,
-            {
-              include,
-              skills: parseCsvValues(opts.skills),
-              projects: parseCsvValues(opts.projects),
-              issues: parseCsvValues(opts.issues),
-              projectIssues: parseCsvValues(opts.projectIssues),
-              expandReferencedSkills: Boolean(opts.expandReferencedSkills),
-            },
+            request,
           );
-          if (!exported) {
-            throw new Error("Export request returned no data");
+          if (!exported?.files || typeof exported.files !== "object" || Array.isArray(exported.files)
+              || !Array.isArray(exported.warnings)) {
+            throw new Error(request.format
+              ? "Server did not return a Markdown package. No files written."
+              : "Server did not return a package for the requested selection. No files written.");
           }
           await confirmOverwriteExportDirectory(opts.out!);
           await writeExportToFolder(opts.out!, exported);

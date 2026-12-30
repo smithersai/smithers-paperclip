@@ -185,10 +185,34 @@ bun src/cli/index.ts env --raw
 
 ## Import/Export
 
-Company portability APIs and workflows:
+Run the CLI round trip from the repository root after installing dependencies.
+It needs Bun on your path and starts the fork's server on loopback with a temporary
+SQLite instance. It exports a company, imports from a directory and a ZIP,
+previews a merge and verifies the stored agents, projects and issues.
 
-- Export: `apps/server/src/workflows/company-export.workflow.tsx`
-- Import preview/apply: `apps/server/src/workflows/company-import-preview.workflow.tsx`, `apps/server/src/workflows/company-import-apply.workflow.tsx`
+```bash
+PAPERCLIP_ENABLE_COMPANY_IMPORT_EXPORT_E2E=1 pnpm --filter paperclipai exec vitest run src/__tests__/company-import-export-e2e.test.ts
+```
+
+The CLI uses Markdown packages. Use `--include company,agents,projects,issues`
+to choose whole categories. The fork does not support individual record filters
+or expanding referenced skills through this CLI. If the server cannot return a
+bundle for that selection, the command fails before touching the output directory.
+
+An existing-company import uses `/api/companies/:companyId/imports/preview` and
+`/api/companies/:companyId/imports/apply`. The target in the request must match
+the URL. The merge keeps the company's name and settings. Importing another
+agent with the same slug and name under `--collision rename` produces a distinct
+display name, such as `Editor (2)`. Preview shows the planned name.
+
+The legacy test mode `PAPERCLIP_ENABLE_COMPANY_IMPORT_EXPORT_E2E=postgres`
+requires a compatible Node server exporting `startServer()` and embedded Postgres.
+The Bun entry point in this checkout uses SQLite.
+
+The [export workflow](apps/server/src/workflows/company-export.workflow.tsx),
+[import preview](apps/server/src/workflows/company-import-preview.workflow.tsx)
+and [import application](apps/server/src/workflows/company-import-apply.workflow.tsx)
+are separate from this HTTP test.
 
 ## Release Smoke
 

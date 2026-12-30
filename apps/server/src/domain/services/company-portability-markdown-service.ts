@@ -397,6 +397,16 @@ export const companyPortabilityMarkdownService = {
 
     const nameOverrides = normalizeNameOverrides(input.nameOverrides);
 
+    const occupied = new Set<string>();
+    const requested = new Set<string>();
+    if (targetCompanyId && collisionStrategy === "rename" && parse.manifest.agents.length > 0) {
+      const rows = getSqlite().prepare("SELECT name FROM agents WHERE company_id = ?")
+        .all(targetCompanyId) as { name: string }[];
+      for (const row of rows) occupied.add(row.name);
+      // Never claim a later agent's explicit choice as an automatic suffix.
+      for (const agent of parse.manifest.agents) requested.add(nameOverrides[agent.slug] ?? agent.name);
+    }
+
     const agentPlans = parse.manifest.agents.map((agent) => {
       const collision = collisionsByTypeAndKey.get(`agent:${agent.slug}`);
       const action: CompanyPortabilityPreviewResult["plan"]["agentPlans"][number]["action"] = collision
@@ -406,14 +416,22 @@ export const companyPortabilityMarkdownService = {
             ? "update"
             : "create"
         : "create";
-      const plannedName = nameOverrides[agent.slug] ?? agent.name;
+      const requestedName = nameOverrides[agent.slug] ?? agent.name;
+      let plannedName = requestedName;
+      if (targetCompanyId && collisionStrategy === "rename" && occupied.has(plannedName)) {
+        let suffix = 2;
+        do {
+          plannedName = `${requestedName} (${suffix++})`;
+        } while (occupied.has(plannedName) || requested.has(plannedName));
+      }
+      occupied.add(plannedName);
       const reason = collision
         ? collisionStrategy === "skip"
           ? "Existing agent kept"
           : collisionStrategy === "replace"
             ? "Existing agent will be replaced"
             : "Agent will be imported with a unique slug"
-        : null;
+        : plannedName !== requestedName ? "Agent will be imported with a unique name" : null;
 
       return {
         slug: agent.slug,
@@ -506,6 +524,7 @@ export const companyPortabilityMarkdownService = {
       selectedAgentSlugs: new Set(preview.selectedAgentSlugs),
       selectedFiles: normalizeSelectedFiles(input.selectedFiles),
       nameOverrides: normalizeNameOverrides(input.nameOverrides),
+      agentNames: new Map(preview.plan.agentPlans.map((plan) => [plan.slug, plan.plannedName])),
       adapterOverrides: input.adapterOverrides ?? {},
     });
 
@@ -817,6 +836,7 @@ function parseBundleFromSource(
     selectedAgentSlugs: Set<string>;
     selectedFiles: Set<string> | null;
     nameOverrides?: Record<string, string>;
+    agentNames?: ReadonlyMap<string, string>;
     adapterOverrides?: Record<string, { adapterType: string; adapterConfig?: Record<string, unknown> }>;
   },
 ): ParsedPortableBundle {
@@ -995,7 +1015,7 @@ function parseBundleFromSource(
     const adapterConfig = adapterOverride?.adapterConfig ?? agent.adapterConfig;
     return {
       id,
-      name: options.nameOverrides?.[agent.slug] ?? agent.name,
+      name: options.agentNames?.get(agent.slug) ?? options.nameOverrides?.[agent.slug] ?? agent.name,
       urlKey: agent.slug,
       role: agent.role,
       title: agent.title,

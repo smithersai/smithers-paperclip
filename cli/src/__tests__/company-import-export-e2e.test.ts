@@ -35,20 +35,13 @@ async function getAvailablePort(): Promise<number> {
   });
 }
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const runCompanyImportExportE2E = process.env.PAPERCLIP_ENABLE_COMPANY_IMPORT_EXPORT_E2E === "1";
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported && runCompanyImportExportE2E
-  ? describe
-  : describe.skip;
+const mode = process.env.PAPERCLIP_ENABLE_COMPANY_IMPORT_EXPORT_E2E;
+const legacy = mode === "postgres";
+const support = legacy ? await getEmbeddedPostgresTestSupport() : undefined;
+const describeTransfer = mode === "1" || legacy ? describe : describe.skip;
 
-if (!embeddedPostgresSupport.supported) {
-  console.warn(
-    `Skipping embedded Postgres company import/export e2e tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
-  );
-} else if (!runCompanyImportExportE2E) {
-  console.warn(
-    "Skipping company import/export CLI e2e by default. Set PAPERCLIP_ENABLE_COMPANY_IMPORT_EXPORT_E2E=1 to run it.",
-  );
+if (support && !support.supported) {
+  throw new Error(`Cannot run the requested Postgres company import/export test: ${support.reason}`);
 }
 
 function writeTestConfig(configPath: string, tempRoot: string, port: number, connectionString: string) {
@@ -169,15 +162,14 @@ function collectTextFiles(root: string, current: string, files: Record<string, s
 }
 
 async function stopServerProcess(child: ServerProcess | null) {
-  if (!child || child.exitCode !== null) return;
-  child.kill("SIGTERM");
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
-    setTimeout(() => {
-      if (child.exitCode === null) {
-        child.kill("SIGKILL");
-      }
-    }, 5_000);
+    const timer = setTimeout(() => child.kill("SIGKILL"), 5_000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    child.kill("SIGTERM");
   });
 }
 
@@ -209,7 +201,7 @@ async function runCliJson<T>(args: string[], opts: { apiBase: string; configPath
     ],
     {
       cwd: repoRoot,
-      env: createCliEnv(),
+      env: { ...createCliEnv(), HOME: path.dirname(opts.configPath), DO_NOT_TRACK: "1" },
       maxBuffer: 10 * 1024 * 1024,
     },
   );
@@ -228,9 +220,9 @@ async function waitForServer(
 ) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < 30_000) {
-    if (child.exitCode !== null) {
+    if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(
-        `paperclipai run exited before healthcheck succeeded.\nstdout:\n${output.stdout.join("")}\nstderr:\n${output.stderr.join("")}`,
+        `Company server exited before healthcheck succeeded.\nstdout:\n${output.stdout.join("")}\nstderr:\n${output.stderr.join("")}`,
       );
     }
 
@@ -249,7 +241,7 @@ async function waitForServer(
   );
 }
 
-describeEmbeddedPostgres("paperclipai company import/export e2e", () => {
+describeTransfer("paperclipai company import/export e2e", () => {
   let tempRoot = "";
   let configPath = "";
   let exportDir = "";
@@ -262,23 +254,38 @@ describeEmbeddedPostgres("paperclipai company import/export e2e", () => {
     configPath = path.join(tempRoot, "config", "config.json");
     exportDir = path.join(tempRoot, "exported-company");
 
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-company-cli-db-");
-
     const port = await getAvailablePort();
-    writeTestConfig(configPath, tempRoot, port, tempDb.connectionString);
     apiBase = `http://127.0.0.1:${port}`;
 
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
     const output = { stdout: [] as string[], stderr: [] as string[] };
-    const child = spawn(
-      "pnpm",
-      ["--filter", "paperclipai", "exec", "tsx", "src/index.ts", "run", "--config", configPath],
-      {
+    let child: ServerProcess;
+    if (legacy) {
+      tempDb = await startEmbeddedPostgresTestDatabase("paperclip-company-cli-db-");
+      writeTestConfig(configPath, tempRoot, port, tempDb.connectionString);
+      child = spawn("pnpm", ["--filter", "paperclipai", "exec", "tsx", "src/index.ts", "run", "--config", configPath], {
         cwd: repoRoot,
         env: createServerEnv(configPath, port, tempDb.connectionString),
         stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
+      });
+    } else {
+      // Run the same Bun entrypoint as pnpm start, isolated from developer data.
+      let gatewayPort = await getAvailablePort();
+      while (gatewayPort === port) gatewayPort = await getAvailablePort();
+      child = spawn("bun", ["--no-env-file", path.join(repoRoot, "apps/server/src/index.ts")], {
+        cwd: tempRoot,
+        env: {
+          PATH: process.env.PATH,
+          HOME: tempRoot,
+          INSTANCE_DIR: path.join(tempRoot, "instance"),
+          HOST: "127.0.0.1",
+          PORT: String(port),
+          SMITHERS_GATEWAY_PORT: String(gatewayPort),
+          TELEMETRY: "false",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    }
     serverProcess = child;
     child.stdout?.on("data", (chunk) => {
       output.stdout.push(String(chunk));
@@ -287,6 +294,10 @@ describeEmbeddedPostgres("paperclipai company import/export e2e", () => {
       output.stderr.push(String(chunk));
     });
 
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("spawn", resolve);
+    });
     await waitForServer(apiBase, child, output);
   }, 60_000);
 
@@ -376,6 +387,16 @@ describeEmbeddedPostgres("paperclipai company import/export e2e", () => {
     expect(exportResult.filesWritten).toBeGreaterThan(0);
     expect(readFileSync(path.join(exportDir, "COMPANY.md"), "utf8")).toContain(sourceCompany.name);
     expect(readFileSync(path.join(exportDir, ".paperclip.yaml"), "utf8")).toContain('schema: "paperclip/v1"');
+
+    if (!legacy) {
+      // This server can export categories, but cannot select individual records.
+      const filteredDir = path.join(tempRoot, "selected-issues");
+      await expect(runCliJson(
+        ["company", "export", sourceCompany.id, "--out", filteredDir, "--issues", sourceIssue.id],
+        { apiBase, configPath },
+      )).rejects.toThrow("No files written");
+      expect(() => readdirSync(filteredDir)).toThrow(/ENOENT/);
+    }
 
     const importedNew = await runCliJson<{
       company: { id: string; name: string; action: string };
@@ -488,6 +509,9 @@ describeEmbeddedPostgres("paperclipai company import/export e2e", () => {
 
     expect(twiceImportedAgents).toHaveLength(2);
     expect(new Set(twiceImportedAgents.map((agent) => agent.name)).size).toBe(2);
+    expect(twiceImportedAgents.map((agent) => agent.name)).toContain(importedExisting.agents[0]?.name);
+    const target = await api<{ name: string }>(apiBase, `/api/companies/${importedNew.company.id}`);
+    expect(target.name).toBe(importedNew.company.name);
     expect(twiceImportedProjects).toHaveLength(2);
     expect(twiceImportedIssues).toHaveLength(2);
 

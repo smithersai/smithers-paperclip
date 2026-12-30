@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CompanyPortabilityPreviewResult } from "@paperclipai/shared";
 import {
   buildCompanyDashboardUrl,
+  buildCompanyExportRequest,
   buildDefaultImportAdapterOverrides,
   buildDefaultImportSelectionState,
   buildImportSelectionCatalog,
@@ -11,6 +12,27 @@ import {
   resolveCompanyImportApplyConfirmationMode,
   resolveCompanyImportApiPath,
 } from "../commands/client/company.js";
+
+describe("buildCompanyExportRequest", () => {
+  it("requests Markdown with only the selected categories", () => {
+    const body = buildCompanyExportRequest({ include: "company,agents" });
+    expect(body.format).toBe("markdown");
+    expect(body.include).toEqual({ company: true, agents: true, projects: false, issues: false, skills: false });
+  });
+
+  it.each(["skills", "projects", "issues", "projectIssues"] as const)("preserves %s selections", (field) => {
+    const body = buildCompanyExportRequest({ [field]: " first,second, first " });
+    expect(body).not.toHaveProperty("format");
+    expect(body[field]).toEqual(["first", "second"]);
+    expect(() => buildCompanyExportRequest({ [field]: ", " })).toThrow("at least one value");
+  });
+
+  it("keeps the request for vendored skill contents", () => {
+    const body = buildCompanyExportRequest({ expandReferencedSkills: true });
+    expect(body).not.toHaveProperty("format");
+    expect(body.expandReferencedSkills).toBe(true);
+  });
+});
 
 describe("resolveCompanyImportApiPath", () => {
   it("uses company-scoped preview route for existing-company dry runs", () => {
